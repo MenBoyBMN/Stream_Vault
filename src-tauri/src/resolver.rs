@@ -1,0 +1,714 @@
+use crate::models::{Channel, EnginePreference, Platform, PlatformConfig};
+use crate::tools::apply_no_window_tokio;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::Path;
+
+#[derive(Debug, Clone)]
+pub struct ResolvedStream {
+    pub stream_url: String,
+    pub http_headers: HashMap<String, String>,
+    pub audio_url: Option<String>,
+    pub audio_headers: HashMap<String, String>,
+    pub resolution_label: Option<String>,
+    #[allow(dead_code)]
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ProbeResult {
+    Live(ResolvedStream),
+    Offline,
+    AwayOrPrivate(String),
+    RateLimited(String),
+    LoginRequired(String),
+    GeoBlocked(String),
+    Error(String),
+}
+
+pub fn classify_probe_error(stderr: &str) -> ProbeResult {
+    let lower = stderr.to_lowercase();
+
+    // 1. Geo-blocked
+    if lower.contains("not available in your country")
+        || lower.contains("geo-restricted")
+        || lower.contains("geo restricted")
+        || lower.contains("region locked")
+        || lower.contains("not available in your region")
+    {
+        return ProbeResult::GeoBlocked(
+            "Luồng bị giới hạn theo vùng địa lý (hãy thử cấu hình Proxy)".to_string(),
+        );
+    }
+
+    // 2. Login / Cookie required
+    if lower.contains("login required")
+        || lower.contains("sign in to confirm")
+        || lower.contains("members-only")
+        || lower.contains("subscriber-only")
+        || lower.contains("use --cookies")
+        || lower.contains("requires authentication")
+        || lower.contains("this video is only available for registered users")
+        || lower.contains("age-restricted")
+    {
+        return ProbeResult::LoginRequired(
+            "Kênh yêu cầu đăng nhập / Cookie trình duyệt (vào Cài đặt để chọn Cookie)".to_string(),
+        );
+    }
+
+    // 3. Rate-limit / Cloudflare / bot challenge -> never attempt bypass, report cleanly
+    if lower.contains("429")
+        || lower.contains("too many requests")
+        || lower.contains("cloudflare")
+        || lower.contains("captcha")
+        || lower.contains("challenge")
+        || lower.contains("http error 403")
+        || lower.contains("access denied")
+        || lower.contains("blocked")
+    {
+        return ProbeResult::RateLimited(
+            "Bị giới hạn tốc độ hoặc yêu cầu xác minh từ nền tảng".to_string(),
+        );
+    }
+
+    // 4. Room states: private, away, group, hidden, ticket, password
+    if lower.contains("private show")
+        || lower.contains("room is currently private")
+        || lower.contains("is private")
+        || lower.contains("away")
+        || lower.contains("group show")
+        || lower.contains("hidden")
+        || lower.contains("ticket show")
+        || lower.contains("password")
+        || lower.contains("spy")
+    {
+        let reason = if lower.contains("away") {
+            "Streamer đang tạm vắng (Away)".to_string()
+        } else if lower.contains("private") {
+            "Phòng đang ở chế độ riêng tư (Private)".to_string()
+        } else {
+            "Phòng đang tạm ẩn / yêu cầu quyền xem".to_string()
+        };
+        return ProbeResult::AwayOrPrivate(reason);
+    }
+
+    // 5. Offline / scheduled / not live
+    if lower.contains("offline")
+        || lower.contains("not live")
+        || lower.contains("is not currently live")
+        || lower.contains("is not live")
+        || lower.contains("no playable streams found")
+        || lower.contains("this live event will begin")
+        || lower.contains("premieres in")
+        || lower.contains("room is offline")
+        || lower.contains("no video formats")
+        || lower.contains("live has ended")
+        || lower.contains("unable to extract") && lower.contains("offline")
+    {
+        return ProbeResult::Offline;
+    }
+
+    let first_line = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .last()
+        .unwrap_or("Không kiểm tra được trạng thái luồng");
+
+    let shortened: String = first_line.chars().take(160).collect();
+    ProbeResult::Error(shortened)
+}
+
+fn extract_headers(val: &Value) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if let Some(obj) = val.as_object() {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                let clean_k = k.replace(['\r', '\n'], "");
+                let clean_v = s.replace(['\r', '\n'], "");
+                map.insert(clean_k, clean_v);
+            }
+        }
+    }
+    map
+}
+
+fn merge_headers(top: &HashMap<String, String>, fmt: &Value) -> HashMap<String, String> {
+    let mut headers = top.clone();
+    if let Some(fh) = fmt.get("http_headers") {
+        for (k, v) in extract_headers(fh) {
+            headers.insert(k, v);
+        }
+    }
+    headers
+}
+
+fn is_h264_codec(vcodec: &str) -> bool {
+    let lower = vcodec.to_lowercase();
+    lower.starts_with("avc") || lower.contains("h264") || lower.contains("h.264")
+}
+
+#[derive(Debug)]
+struct CandidateVideo<'a> {
+    url: &'a str,
+    height: u32,
+    fps: f64,
+    tbr: f64,
+    is_m3u8: bool,
+    is_h264: bool,
+    has_muxed_audio: bool,
+    headers: HashMap<String, String>,
+}
+
+#[derive(Debug)]
+struct CandidateAudio<'a> {
+    url: &'a str,
+    abr: f64,
+    tbr: f64,
+    is_high_note: bool,
+    is_m3u8: bool,
+    headers: HashMap<String, String>,
+}
+
+pub fn select_best_stream_from_json(
+    json: &Value,
+    platform: Platform,
+    max_height: u32,
+) -> Result<ResolvedStream, String> {
+    // Reject non-live VODs on livestream platforms (allow Generic / DirectStream)
+    if !matches!(platform, Platform::Generic | Platform::DirectStream) {
+        if let Some(false) = json.get("is_live").and_then(Value::as_bool) {
+            return Err("__OFFLINE__".to_string());
+        }
+    }
+
+    let top_headers = json
+        .get("http_headers")
+        .map(extract_headers)
+        .unwrap_or_default();
+
+    // 1. Prefer yt-dlp's own `requested_formats` when `-f` resolved video + audio cleanly
+    if let Some(req) = json.get("requested_formats").and_then(Value::as_array) {
+        if req.len() >= 2 {
+            let mut vid_fmt: Option<&Value> = None;
+            let mut aud_fmt: Option<&Value> = None;
+            for item in req {
+                let vcodec = item.get("vcodec").and_then(Value::as_str).unwrap_or("");
+                if vcodec != "none" && vid_fmt.is_none() {
+                    vid_fmt = Some(item);
+                } else if (vcodec == "none" || vid_fmt.is_some()) && aud_fmt.is_none() {
+                    aud_fmt = Some(item);
+                }
+            }
+            if let (Some(v), Some(a)) = (vid_fmt, aud_fmt) {
+                if let (Some(v_url), Some(a_url)) = (
+                    v.get("url").and_then(Value::as_str),
+                    a.get("url").and_then(Value::as_str),
+                ) {
+                    if !v_url.trim().is_empty() && !a_url.trim().is_empty() {
+                        let h = v.get("height").and_then(Value::as_u64).map(|x| x as u32);
+                        return Ok(ResolvedStream {
+                            stream_url: v_url.to_string(),
+                            http_headers: merge_headers(&top_headers, v),
+                            audio_url: Some(a_url.to_string()),
+                            audio_headers: merge_headers(&top_headers, a),
+                            resolution_label: h.map(|x| format!("{}p", x)),
+                            height: h,
+                        });
+                    }
+                }
+            }
+        } else if req.len() == 1 {
+            let item = &req[0];
+            if let Some(url) = item.get("url").and_then(Value::as_str) {
+                if !url.trim().is_empty() {
+                    let h = item.get("height").and_then(Value::as_u64).map(|x| x as u32);
+                    return Ok(ResolvedStream {
+                        stream_url: url.to_string(),
+                        http_headers: merge_headers(&top_headers, item),
+                        audio_url: None,
+                        audio_headers: HashMap::new(),
+                        resolution_label: h.map(|x| format!("{}p", x)),
+                        height: h,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Manual scan of `formats` (preferring H.264 for hls.js & MP4 compatibility)
+    let mut video_candidates: Vec<CandidateVideo<'_>> = Vec::new();
+    let mut audio_candidates: Vec<CandidateAudio<'_>> = Vec::new();
+
+    if let Some(formats) = json.get("formats").and_then(Value::as_array) {
+        let has_separate_audio_tracks = formats.iter().any(|fmt| {
+            let vcodec = fmt.get("vcodec").and_then(Value::as_str).unwrap_or("");
+            let url_ok = fmt
+                .get("url")
+                .and_then(Value::as_str)
+                .map(|u| !u.trim().is_empty())
+                .unwrap_or(false);
+            vcodec == "none" && url_ok
+        });
+
+        for fmt in formats {
+            let Some(url) = fmt.get("url").and_then(Value::as_str) else {
+                continue;
+            };
+            if url.trim().is_empty() {
+                continue;
+            }
+            let vcodec = fmt.get("vcodec").and_then(Value::as_str).unwrap_or("unknown");
+            let acodec_opt = fmt.get("acodec").and_then(Value::as_str);
+            let protocol = fmt.get("protocol").and_then(Value::as_str).unwrap_or("");
+            let ext = fmt.get("ext").and_then(Value::as_str).unwrap_or("");
+            let is_m3u8 = protocol.contains("m3u8") || url.contains(".m3u8") || ext == "m3u8";
+            let headers = merge_headers(&top_headers, fmt);
+
+            if vcodec == "none" {
+                let abr = fmt.get("abr").and_then(Value::as_f64).unwrap_or(0.0);
+                let tbr = fmt.get("tbr").and_then(Value::as_f64).unwrap_or(0.0);
+                let note = fmt
+                    .get("format_note")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_lowercase();
+                audio_candidates.push(CandidateAudio {
+                    url,
+                    abr,
+                    tbr,
+                    is_high_note: note.contains("high"),
+                    is_m3u8,
+                    headers,
+                });
+                continue;
+            }
+
+            let has_muxed_audio = match acodec_opt {
+                Some("none") => false,
+                Some("unknown") | None => !has_separate_audio_tracks,
+                Some(_) => true,
+            };
+
+            let height = fmt
+                .get("height")
+                .and_then(Value::as_u64)
+                .map(|h| h as u32)
+                .unwrap_or(0);
+            let fps = fmt.get("fps").and_then(Value::as_f64).unwrap_or(0.0);
+            let tbr = fmt.get("tbr").and_then(Value::as_f64).unwrap_or(0.0);
+
+            video_candidates.push(CandidateVideo {
+                url,
+                height,
+                fps,
+                tbr,
+                is_m3u8,
+                is_h264: is_h264_codec(vcodec),
+                has_muxed_audio,
+                headers,
+            });
+        }
+    }
+
+    if !audio_candidates.is_empty() {
+        audio_candidates.sort_by(|a, b| {
+            b.is_high_note
+                .cmp(&a.is_high_note)
+                .then_with(|| {
+                    b.abr
+                        .partial_cmp(&a.abr)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| {
+                    b.tbr
+                        .partial_cmp(&a.tbr)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| b.is_m3u8.cmp(&a.is_m3u8))
+        });
+    }
+
+    if !video_candidates.is_empty() {
+        let mut within_cap: Vec<&CandidateVideo<'_>> = video_candidates
+            .iter()
+            .filter(|c| c.height == 0 || c.height <= max_height)
+            .collect();
+
+        let chosen: &CandidateVideo<'_> = if within_cap.is_empty() {
+            video_candidates.sort_by(|a, b| {
+                a.height
+                    .cmp(&b.height)
+                    .then_with(|| b.has_muxed_audio.cmp(&a.has_muxed_audio))
+                    .then_with(|| b.is_h264.cmp(&a.is_h264))
+                    .then_with(|| b.is_m3u8.cmp(&a.is_m3u8))
+            });
+            &video_candidates[0]
+        } else {
+            let has_audio_fallback = !audio_candidates.is_empty();
+            within_cap.sort_by(|a, b| {
+                let a_playable = a.has_muxed_audio || has_audio_fallback;
+                let b_playable = b.has_muxed_audio || has_audio_fallback;
+                b_playable
+                    .cmp(&a_playable)
+                    .then_with(|| b.height.cmp(&a.height))
+                    .then_with(|| b.is_h264.cmp(&a.is_h264))
+                    .then_with(|| b.has_muxed_audio.cmp(&a.has_muxed_audio))
+                    .then_with(|| b.is_m3u8.cmp(&a.is_m3u8))
+                    .then_with(|| {
+                        b.fps
+                            .partial_cmp(&a.fps)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .then_with(|| {
+                        b.tbr
+                            .partial_cmp(&a.tbr)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            });
+            within_cap[0]
+        };
+
+        let (audio_url, audio_headers) = if !chosen.has_muxed_audio {
+            if let Some(best_a) = audio_candidates.first() {
+                (Some(best_a.url.to_string()), best_a.headers.clone())
+            } else {
+                (None, HashMap::new())
+            }
+        } else {
+            (None, HashMap::new())
+        };
+
+        let label = if chosen.height > 0 {
+            Some(format!("{}p", chosen.height))
+        } else {
+            None
+        };
+
+        return Ok(ResolvedStream {
+            stream_url: chosen.url.to_string(),
+            http_headers: chosen.headers.clone(),
+            audio_url,
+            audio_headers,
+            resolution_label: label,
+            height: if chosen.height > 0 {
+                Some(chosen.height)
+            } else {
+                None
+            },
+        });
+    }
+
+    // 3. Fallback to top-level url
+    if let Some(url) = json.get("url").and_then(Value::as_str) {
+        if !url.trim().is_empty() {
+            let h = json
+                .get("height")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32);
+            return Ok(ResolvedStream {
+                stream_url: url.to_string(),
+                http_headers: top_headers,
+                audio_url: None,
+                audio_headers: HashMap::new(),
+                resolution_label: h.map(|v| format!("{}p", v)),
+                height: h,
+            });
+        }
+    }
+
+    Err("Không tìm thấy luồng video hợp lệ trong phản hồi yt-dlp".to_string())
+}
+
+pub fn streamlink_quality_chain(max_height: u32) -> &'static str {
+    match max_height {
+        0..=360 => "360p60,360p,240p,worst,best",
+        361..=480 => "480p60,480p,360p60,360p,worst,best",
+        481..=720 => "720p60,720p,480p60,480p,360p,best",
+        _ => "1080p60,1080p,720p60,720p,480p,best",
+    }
+}
+
+async fn probe_via_ytdlp(
+    ytdlp_path: &Path,
+    channel: &Channel,
+    max_height: u32,
+    platform_cfg: Option<&PlatformConfig>,
+) -> ProbeResult {
+    // Prefer H.264 (avc) within cap for maximum hls.js & MP4 compatibility, falling back gracefully
+    let format_spec = format!(
+        "bv*[height<={0}][vcodec^=avc]+ba/bv*[height<={0}]+ba/b[height<={0}][vcodec^=avc]/b[height<={0}]/best[height<={0}]/best",
+        max_height
+    );
+
+    let mut cmd = tokio::process::Command::new(ytdlp_path);
+    cmd.arg("--dump-single-json")
+        .arg("--no-playlist")
+        .arg("--no-warnings")
+        .arg("--socket-timeout")
+        .arg("15")
+        .arg("-f")
+        .arg(&format_spec);
+
+    let use_impersonate = platform_cfg
+        .map(|c| c.impersonate_browser)
+        .unwrap_or_else(|| channel.platform.default_impersonate());
+    if use_impersonate {
+        cmd.arg("--impersonate").arg("chrome");
+    }
+
+    if let Some(cfg) = platform_cfg {
+        let mut applied_cookie_file = false;
+        if let Some(ref cookies) = cfg.cookies_path {
+            let trimmed = cookies.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+                cmd.arg("--cookies").arg(trimmed);
+                applied_cookie_file = true;
+            }
+        }
+        if !applied_cookie_file {
+            if let Some(ref browser) = cfg.cookies_from_browser {
+                let b = browser.trim().to_lowercase();
+                if matches!(b.as_str(), "chrome" | "edge" | "firefox" | "brave") {
+                    cmd.arg("--cookies-from-browser").arg(&b);
+                }
+            }
+        }
+        if let Some(ref proxy) = cfg.proxy_url {
+            let trimmed = proxy.trim();
+            if !trimmed.is_empty() {
+                cmd.arg("--proxy").arg(trimmed);
+            }
+        }
+    }
+
+    cmd.arg(&channel.url);
+    apply_no_window_tokio(&mut cmd);
+
+    let output = match tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await
+    {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => return ProbeResult::Error(format!("Không chạy được yt-dlp: {}", e)),
+        Err(_) => return ProbeResult::Error("Quá thời gian kiểm tra kênh (30s)".to_string()),
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return classify_probe_error(&stderr);
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json: Value = match serde_json::from_str(&stdout) {
+        Ok(v) => v,
+        Err(e) => return ProbeResult::Error(format!("Lỗi phân tích JSON luồng: {}", e)),
+    };
+
+    match select_best_stream_from_json(&json, channel.platform, max_height) {
+        Ok(stream) => ProbeResult::Live(stream),
+        Err(msg) if msg == "__OFFLINE__" => ProbeResult::Offline,
+        Err(msg) => ProbeResult::Error(msg),
+    }
+}
+
+async fn probe_via_streamlink(
+    streamlink_path: &Path,
+    channel: &Channel,
+    max_height: u32,
+    platform_cfg: Option<&PlatformConfig>,
+) -> ProbeResult {
+    let quality = streamlink_quality_chain(max_height);
+    let mut cmd = tokio::process::Command::new(streamlink_path);
+    cmd.arg("--stream-url");
+
+    if let Some(cfg) = platform_cfg {
+        if let Some(ref proxy) = cfg.proxy_url {
+            let trimmed = proxy.trim();
+            if !trimmed.is_empty() {
+                cmd.arg("--http-proxy").arg(trimmed);
+            }
+        }
+    }
+
+    cmd.arg(&channel.url).arg(quality);
+    apply_no_window_tokio(&mut cmd);
+
+    let output = match tokio::time::timeout(std::time::Duration::from_secs(25), cmd.output()).await
+    {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => return ProbeResult::Error(format!("Không chạy được Streamlink: {}", e)),
+        Err(_) => return ProbeResult::Error("Streamlink quá thời gian kiểm tra (25s)".to_string()),
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+
+    if output.status.success() && !stdout.is_empty() {
+        let stream_url = stdout
+            .lines()
+            .rev()
+            .find(|l| {
+                let t = l.trim();
+                t.starts_with("http://") || t.starts_with("https://") || t.starts_with("rtmp://")
+            })
+            .unwrap_or(stdout.as_str())
+            .trim()
+            .to_string();
+
+        if !stream_url.is_empty() {
+            return ProbeResult::Live(ResolvedStream {
+                stream_url,
+                http_headers: HashMap::new(),
+                audio_url: None,
+                audio_headers: HashMap::new(),
+                resolution_label: Some(format!("≤{}p", max_height)),
+                height: Some(max_height),
+            });
+        }
+    }
+
+    let combined = if stderr.is_empty() { stdout } else { stderr };
+    classify_probe_error(&combined)
+}
+
+pub async fn probe_channel(
+    ytdlp_path: Option<&Path>,
+    streamlink_path: Option<&Path>,
+    channel: &Channel,
+    max_height: u32,
+    platform_cfg: Option<&PlatformConfig>,
+) -> ProbeResult {
+    let pref = channel.engine_override.unwrap_or(EnginePreference::Auto);
+
+    // 1. Direct FFmpeg / raw stream URL
+    if channel.platform == Platform::DirectStream || pref == EnginePreference::DirectFfmpeg {
+        return ProbeResult::Live(ResolvedStream {
+            stream_url: channel.url.clone(),
+            http_headers: HashMap::new(),
+            audio_url: None,
+            audio_headers: HashMap::new(),
+            resolution_label: Some("Gốc".to_string()),
+            height: None,
+        });
+    }
+
+    // 2. Explicit Streamlink override
+    if pref == EnginePreference::Streamlink {
+        return match streamlink_path {
+            Some(sl) => probe_via_streamlink(sl, channel, max_height, platform_cfg).await,
+            None => ProbeResult::Error(
+                "Kênh đang chọn Streamlink nhưng máy chưa cài streamlink.exe".to_string(),
+            ),
+        };
+    }
+
+    // 3. Explicit yt-dlp override
+    if pref == EnginePreference::YtDlp {
+        return match ytdlp_path {
+            Some(yt) => probe_via_ytdlp(yt, channel, max_height, platform_cfg).await,
+            None => ProbeResult::Error(
+                "Chưa có yt-dlp.exe (vào Cài đặt để tải tự động)".to_string(),
+            ),
+        };
+    }
+
+    // 4. Auto mode: smart routing + fallback
+    if channel.platform.prefers_streamlink_first() {
+        if let Some(sl) = streamlink_path {
+            let res = probe_via_streamlink(sl, channel, max_height, platform_cfg).await;
+            if !matches!(res, ProbeResult::Error(_)) {
+                return res;
+            }
+        }
+    }
+
+    if let Some(yt) = ytdlp_path {
+        let res = probe_via_ytdlp(yt, channel, max_height, platform_cfg).await;
+        match res {
+            ProbeResult::Error(ref _e)
+                if channel.platform.supports_streamlink() && streamlink_path.is_some() =>
+            {
+                if let Some(sl) = streamlink_path {
+                    return probe_via_streamlink(sl, channel, max_height, platform_cfg).await;
+                }
+                res
+            }
+            other => other,
+        }
+    } else if let Some(sl) = streamlink_path {
+        probe_via_streamlink(sl, channel, max_height, platform_cfg).await
+    } else {
+        ProbeResult::Error("Chưa có yt-dlp.exe hoặc streamlink.exe".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn classifies_all_probe_errors_correctly() {
+        assert!(matches!(
+            classify_probe_error("ERROR: [Chaturbate] alice: Room is currently offline"),
+            ProbeResult::Offline
+        ));
+        assert!(matches!(
+            classify_probe_error("error: No playable streams found on this URL"),
+            ProbeResult::Offline
+        ));
+        assert!(matches!(
+            classify_probe_error("ERROR: [Chaturbate] alice: Room is in a private show"),
+            ProbeResult::AwayOrPrivate(_)
+        ));
+        assert!(matches!(
+            classify_probe_error("ERROR: HTTP Error 429: Too Many Requests / Cloudflare challenge"),
+            ProbeResult::RateLimited(_)
+        ));
+        assert!(matches!(
+            classify_probe_error("ERROR: [TikTok] Login required. Use --cookies-from-browser"),
+            ProbeResult::LoginRequired(_)
+        ));
+        assert!(matches!(
+            classify_probe_error("ERROR: This stream is not available in your country"),
+            ProbeResult::GeoBlocked(_)
+        ));
+    }
+
+    #[test]
+    fn prefers_h264_over_hevc_at_same_resolution() {
+        let sample = json!({
+            "is_live": true,
+            "formats": [
+                { "url": "https://cdn/1080_hevc.flv", "height": 1080, "fps": 60.0, "tbr": 6000.0, "protocol": "https", "vcodec": "hev1", "acodec": "mp4a" },
+                { "url": "https://cdn/1080_h264.flv", "height": 1080, "fps": 60.0, "tbr": 5500.0, "protocol": "https", "vcodec": "avc1.64002a", "acodec": "mp4a" }
+            ]
+        });
+
+        let chosen = select_best_stream_from_json(&sample, Platform::TikTok, 1080).unwrap();
+        assert_eq!(chosen.stream_url, "https://cdn/1080_h264.flv");
+    }
+
+    #[test]
+    fn pairs_youtube_live_separate_video_and_audio_streams() {
+        let yt_sample = json!({
+            "is_live": true,
+            "requested_formats": [
+                { "format_id": "312", "url": "https://yt/1080_video.m3u8", "height": 1080, "vcodec": "avc1", "acodec": "none" },
+                { "format_id": "234", "url": "https://yt/high_audio.m3u8", "vcodec": "none", "acodec": null, "format_note": "Default, high" }
+            ]
+        });
+
+        let res = select_best_stream_from_json(&yt_sample, Platform::YouTube, 1080).unwrap();
+        assert_eq!(res.stream_url, "https://yt/1080_video.m3u8");
+        assert_eq!(res.audio_url.as_deref(), Some("https://yt/high_audio.m3u8"));
+        assert_eq!(res.resolution_label.as_deref(), Some("1080p"));
+    }
+
+    #[test]
+    fn streamlink_quality_chains_respect_cap() {
+        assert!(streamlink_quality_chain(1080).starts_with("1080p60"));
+        assert!(streamlink_quality_chain(720).starts_with("720p60"));
+        assert!(streamlink_quality_chain(480).starts_with("480p60"));
+        assert!(streamlink_quality_chain(360).starts_with("360p60"));
+    }
+}

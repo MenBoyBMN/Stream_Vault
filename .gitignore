@@ -1,0 +1,103 @@
+# ==============================================================================
+# Dependencies & Package Managers
+# ==============================================================================
+node_modules/
+.pnp
+.pnp.*
+.pnpm-store/
+
+# ==============================================================================
+# Build Outputs & Bundlers
+# ==============================================================================
+dist/
+dist-ssr/
+*.local
+
+# Rust / Tauri build artifacts & generated files
+src-tauri/target/
+src-tauri/gen/
+**/*.rs.bk
+*.pdb
+
+# Installer & portable binaries
+*.exe
+*.msi
+*.appimage
+*.deb
+*.dmg
+*.AppImage
+
+# ==============================================================================
+# Environment, Secrets, Keys & Sensitive User Data
+# (Never commit credentials, cookies, signing keys, or local databases)
+# ==============================================================================
+.env
+.env.*
+!.env.example
+
+# Tauri updater / code signing keys & certificates
+*.key
+*.pem
+*.pfx
+*.p12
+*.crt
+*.cer
+tauri.signing.key*
+
+# Cookies & auth files
+*cookies*.txt
+cookies/
+auth.json
+credentials.json
+
+# Local databases & runtime data
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# External CLI tools & downloaded binaries
+tools/
+ffmpeg.exe
+ffprobe.exe
+yt-dlp.exe
+streamlink.exe
+
+# Recorded media & temporary HLS sessions
+recordings/
+.tmp_sessions/
+*.mp4
+*.mkv
+seg_*.ts
+*.flv
+*.m3u8
+
+# ==============================================================================
+# Logs & Debug Outputs
+# ==============================================================================
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ==============================================================================
+# IDE, Editor & OS Files
+# ==============================================================================
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.swp
+*.swo
+*~
+
+.DS_Store
+Thumbs.db
+ehthumbs.db
+Desktop.ini

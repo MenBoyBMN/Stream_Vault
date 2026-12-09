@@ -1,0 +1,432 @@
+use crate::models::{
+    AppSettings, Channel, ChannelStatus, EnginePreference, Platform, RecordingEntry, ResolutionCap,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
+use std::sync::Mutex;
+
+pub struct Database {
+    conn: Mutex<Connection>,
+}
+
+impl Database {
+    pub fn open(db_path: &Path) -> Result<Self, String> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Không tạo được thư mục DB: {}", e))?;
+        }
+        let conn = Connection::open(db_path)
+            .map_err(|e| format!("Không mở được SQLite: {}", e))?;
+        let db = Self {
+            conn: Mutex::new(conn),
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self, String> {
+        let conn = Connection::open_in_memory()
+            .map_err(|e| format!("Không mở được SQLite in-memory: {}", e))?;
+        let db = Self {
+            conn: Mutex::new(conn),
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    fn init_schema(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS channels (
+                id TEXT PRIMARY KEY,
+                url TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                streamer_slug TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                enabled INTEGER NOT NULL,
+                resolution_override TEXT,
+                engine_override TEXT,
+                status TEXT NOT NULL,
+                status_detail TEXT,
+                current_part INTEGER NOT NULL DEFAULT 0,
+                last_checked_at TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS recordings (
+                id TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL,
+                channel_name TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                streamer_slug TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                part_number INTEGER NOT NULL,
+                duration_secs INTEGER NOT NULL,
+                file_size_bytes INTEGER NOT NULL,
+                resolution TEXT,
+                started_at TEXT NOT NULL,
+                ended_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS kv_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            "#,
+        )
+        .map_err(|e| format!("Lỗi tạo schema SQLite: {}", e))?;
+
+        // Safe migration for existing databases created before `engine_override` existed
+        let has_engine_col = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(channels)")
+                .map_err(|e| e.to_string())?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .collect();
+            cols.iter().any(|c| c == "engine_override")
+        };
+        if !has_engine_col {
+            conn.execute("ALTER TABLE channels ADD COLUMN engine_override TEXT", [])
+                .map_err(|e| format!("Lỗi nâng cấp schema channels: {}", e))?;
+        }
+
+        Ok(())
+    }
+
+    pub fn load_settings(&self, default_save_dir: &str) -> Result<AppSettings, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM kv_settings WHERE key = 'app_settings'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        match raw {
+            Some(json_str) => {
+                let mut parsed: AppSettings = serde_json::from_str(&json_str).unwrap_or_else(|_| {
+                    AppSettings::default_with_save_dir(default_save_dir.to_string())
+                });
+                if parsed.save_dir.trim().is_empty() {
+                    parsed.save_dir = default_save_dir.to_string();
+                }
+                parsed.ensure_all_platforms();
+                Ok(parsed)
+            }
+            None => Ok(AppSettings::default_with_save_dir(
+                default_save_dir.to_string(),
+            )),
+        }
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let json_str = serde_json::to_string(settings).map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO kv_settings (key, value) VALUES ('app_settings', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![json_str],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_channels(&self) -> Result<Vec<Channel>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, url, platform, streamer_slug, display_name, enabled, resolution_override,
+                        engine_override, status, status_detail, current_part, last_checked_at, created_at
+                 FROM channels
+                 ORDER BY created_at ASC",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                let platform_str: String = row.get(2)?;
+                let res_opt: Option<String> = row.get(6)?;
+                let eng_opt: Option<String> = row.get(7)?;
+                let status_str: String = row.get(8)?;
+                let enabled_i: i64 = row.get(5)?;
+                let stored_status = ChannelStatus::from_str_lossy(&status_str);
+                let startup_status = if enabled_i == 0 {
+                    ChannelStatus::Idle
+                } else if stored_status == ChannelStatus::PausedByUser {
+                    ChannelStatus::PausedByUser
+                } else {
+                    ChannelStatus::Monitoring
+                };
+
+                Ok(Channel {
+                    id: row.get(0)?,
+                    url: row.get(1)?,
+                    platform: Platform::from_str_lossy(&platform_str),
+                    streamer_slug: row.get(3)?,
+                    display_name: row.get(4)?,
+                    enabled: enabled_i != 0,
+                    resolution_override: ResolutionCap::from_str_opt(res_opt.as_deref()),
+                    engine_override: EnginePreference::from_str_opt(eng_opt.as_deref()),
+                    status: startup_status,
+                    status_detail: if startup_status == ChannelStatus::PausedByUser {
+                        Some("Đã tạm ngừng".to_string())
+                    } else if startup_status == ChannelStatus::Idle {
+                        Some("Đang tắt theo dõi".to_string())
+                    } else {
+                        None
+                    },
+                    active_session_id: None,
+                    current_part: row.get::<_, u32>(10).unwrap_or(0),
+                    recording_started_at: None,
+                    recorded_bytes: 0,
+                    recorded_duration_secs: 0,
+                    resolved_resolution: None,
+                    grace_until: None,
+                    last_checked_at: row.get(11)?,
+                    created_at: row.get(12)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(list)
+    }
+
+    pub fn upsert_channel(&self, ch: &Channel) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO channels (id, url, platform, streamer_slug, display_name, enabled, resolution_override,
+                                   engine_override, status, status_detail, current_part, last_checked_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(id) DO UPDATE SET
+                url = excluded.url,
+                platform = excluded.platform,
+                streamer_slug = excluded.streamer_slug,
+                display_name = excluded.display_name,
+                enabled = excluded.enabled,
+                resolution_override = excluded.resolution_override,
+                engine_override = excluded.engine_override,
+                status = excluded.status,
+                status_detail = excluded.status_detail,
+                current_part = excluded.current_part,
+                last_checked_at = excluded.last_checked_at",
+            params![
+                ch.id,
+                ch.url,
+                ch.platform.as_str(),
+                ch.streamer_slug,
+                ch.display_name,
+                if ch.enabled { 1 } else { 0 },
+                ch.resolution_override.map(|r| r.as_str().to_string()),
+                ch.engine_override.map(|e| e.as_str().to_string()),
+                ch.status.as_str(),
+                ch.status_detail,
+                ch.current_part,
+                ch.last_checked_at,
+                ch.created_at,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_channel(&self, id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM channels WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn insert_recording(&self, rec: &RecordingEntry) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO recordings (id, channel_id, channel_name, platform, streamer_slug,
+                                     file_path, file_name, part_number, duration_secs,
+                                     file_size_bytes, resolution, started_at, ended_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                rec.id,
+                rec.channel_id,
+                rec.channel_name,
+                rec.platform.as_str(),
+                rec.streamer_slug,
+                rec.file_path,
+                rec.file_name,
+                rec.part_number,
+                rec.duration_secs as i64,
+                rec.file_size_bytes as i64,
+                rec.resolution,
+                rec.started_at,
+                rec.ended_at,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_recordings(&self) -> Result<Vec<RecordingEntry>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, channel_id, channel_name, platform, streamer_slug,
+                        file_path, file_name, part_number, duration_secs,
+                        file_size_bytes, resolution, started_at, ended_at
+                 FROM recordings
+                 ORDER BY started_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                let platform_str: String = row.get(3)?;
+                Ok(RecordingEntry {
+                    id: row.get(0)?,
+                    channel_id: row.get(1)?,
+                    channel_name: row.get(2)?,
+                    platform: Platform::from_str_lossy(&platform_str),
+                    streamer_slug: row.get(4)?,
+                    file_path: row.get(5)?,
+                    file_name: row.get(6)?,
+                    part_number: row.get(7)?,
+                    duration_secs: row.get::<_, i64>(8).unwrap_or(0).max(0) as u64,
+                    file_size_bytes: row.get::<_, i64>(9).unwrap_or(0).max(0) as u64,
+                    resolution: row.get(10)?,
+                    started_at: row.get(11)?,
+                    ended_at: row.get(12)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(list)
+    }
+
+    pub fn get_recording(&self, id: &str) -> Result<Option<RecordingEntry>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, channel_id, channel_name, platform, streamer_slug,
+                    file_path, file_name, part_number, duration_secs,
+                    file_size_bytes, resolution, started_at, ended_at
+             FROM recordings WHERE id = ?1",
+            params![id],
+            |row| {
+                let platform_str: String = row.get(3)?;
+                Ok(RecordingEntry {
+                    id: row.get(0)?,
+                    channel_id: row.get(1)?,
+                    channel_name: row.get(2)?,
+                    platform: Platform::from_str_lossy(&platform_str),
+                    streamer_slug: row.get(4)?,
+                    file_path: row.get(5)?,
+                    file_name: row.get(6)?,
+                    part_number: row.get(7)?,
+                    duration_secs: row.get::<_, i64>(8).unwrap_or(0).max(0) as u64,
+                    file_size_bytes: row.get::<_, i64>(9).unwrap_or(0).max(0) as u64,
+                    resolution: row.get(10)?,
+                    started_at: row.get(11)?,
+                    ended_at: row.get(12)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn delete_recording(&self, id: &str) -> Result<Option<String>, String> {
+        let rec = self.get_recording(id)?;
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM recordings WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(rec.map(|r| r.file_path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_crud_and_legacy_migration() {
+        let db = Database::open_in_memory().unwrap();
+        let settings = AppSettings::default_with_save_dir("C:\\Videos\\StreamVault".to_string());
+        db.save_settings(&settings).unwrap();
+        let loaded = db.load_settings("fallback").unwrap();
+        assert_eq!(loaded.save_dir, "C:\\Videos\\StreamVault");
+        assert!(loaded.platforms.contains_key(&Platform::Kick));
+        assert!(loaded.platforms.contains_key(&Platform::TikTok));
+
+        let ch = Channel {
+            id: "ch1".into(),
+            url: "https://kick.com/test".into(),
+            platform: Platform::Kick,
+            streamer_slug: "test".into(),
+            display_name: "Test".into(),
+            enabled: true,
+            resolution_override: Some(ResolutionCap::P720),
+            engine_override: Some(EnginePreference::Streamlink),
+            status: ChannelStatus::Monitoring,
+            status_detail: None,
+            active_session_id: None,
+            current_part: 1,
+            recording_started_at: None,
+            recorded_bytes: 0,
+            recorded_duration_secs: 0,
+            resolved_resolution: None,
+            grace_until: None,
+            last_checked_at: None,
+            created_at: "2026-12-09T00:00:00Z".into(),
+        };
+        db.upsert_channel(&ch).unwrap();
+        let list = db.list_channels().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].engine_override, Some(EnginePreference::Streamlink));
+    }
+
+    #[test]
+    fn migrates_legacy_channels_table_without_engine_override() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE channels (
+                id TEXT PRIMARY KEY,
+                url TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                streamer_slug TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                enabled INTEGER NOT NULL,
+                resolution_override TEXT,
+                status TEXT NOT NULL,
+                status_detail TEXT,
+                current_part INTEGER NOT NULL DEFAULT 0,
+                last_checked_at TEXT,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO channels VALUES (
+                'old1','https://chaturbate.com/a/','chaturbate','a','a',1,NULL,'monitoring',NULL,0,NULL,'2026-01-01T00:00:00Z'
+            );
+            "#,
+        )
+        .unwrap();
+        let db = Database {
+            conn: Mutex::new(conn),
+        };
+        db.init_schema().unwrap();
+        let channels = db.list_channels().unwrap();
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].engine_override, None);
+    }
+}

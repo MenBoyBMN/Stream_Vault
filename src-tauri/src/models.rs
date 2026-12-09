@@ -1,0 +1,470 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Platform {
+    // Cam / 18+
+    Chaturbate,
+    Stripchat,
+    BongaCams,
+    Cam4,
+    CamSoda,
+    // Global & Gaming
+    #[serde(rename = "youtube")]
+    YouTube,
+    Twitch,
+    Kick,
+    Rumble,
+    Trovo,
+    VkPlay,
+    // Social
+    #[serde(rename = "tiktok")]
+    TikTok,
+    Facebook,
+    Instagram,
+    Twitter,
+    // Asian
+    Bigo,
+    Bilibili,
+    Douyin,
+    Huya,
+    Douyu,
+    Soop,
+    TwitCasting,
+    NicoNico,
+    // Direct & Other
+    DirectStream,
+    Generic,
+}
+
+impl Platform {
+    pub const ALL: &'static [Platform] = &[
+        Platform::Chaturbate,
+        Platform::Stripchat,
+        Platform::BongaCams,
+        Platform::Cam4,
+        Platform::CamSoda,
+        Platform::YouTube,
+        Platform::Twitch,
+        Platform::Kick,
+        Platform::Rumble,
+        Platform::Trovo,
+        Platform::VkPlay,
+        Platform::TikTok,
+        Platform::Facebook,
+        Platform::Instagram,
+        Platform::Twitter,
+        Platform::Bigo,
+        Platform::Bilibili,
+        Platform::Douyin,
+        Platform::Huya,
+        Platform::Douyu,
+        Platform::Soop,
+        Platform::TwitCasting,
+        Platform::NicoNico,
+        Platform::DirectStream,
+        Platform::Generic,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Platform::Chaturbate => "chaturbate",
+            Platform::Stripchat => "stripchat",
+            Platform::BongaCams => "bongaCams",
+            Platform::Cam4 => "cam4",
+            Platform::CamSoda => "camSoda",
+            Platform::YouTube => "youtube",
+            Platform::Twitch => "twitch",
+            Platform::Kick => "kick",
+            Platform::Rumble => "rumble",
+            Platform::Trovo => "trovo",
+            Platform::VkPlay => "vkPlay",
+            Platform::TikTok => "tiktok",
+            Platform::Facebook => "facebook",
+            Platform::Instagram => "instagram",
+            Platform::Twitter => "twitter",
+            Platform::Bigo => "bigo",
+            Platform::Bilibili => "bilibili",
+            Platform::Douyin => "douyin",
+            Platform::Huya => "huya",
+            Platform::Douyu => "douyu",
+            Platform::Soop => "soop",
+            Platform::TwitCasting => "twitCasting",
+            Platform::NicoNico => "nicoNico",
+            Platform::DirectStream => "directStream",
+            Platform::Generic => "generic",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.to_lowercase().as_str() {
+            "chaturbate" => Platform::Chaturbate,
+            "stripchat" => Platform::Stripchat,
+            "bongacams" => Platform::BongaCams,
+            "cam4" => Platform::Cam4,
+            "camsoda" => Platform::CamSoda,
+            "youtube" => Platform::YouTube,
+            "twitch" => Platform::Twitch,
+            "kick" => Platform::Kick,
+            "rumble" => Platform::Rumble,
+            "trovo" => Platform::Trovo,
+            "vkplay" => Platform::VkPlay,
+            "tiktok" => Platform::TikTok,
+            "facebook" => Platform::Facebook,
+            "instagram" => Platform::Instagram,
+            "twitter" | "x" => Platform::Twitter,
+            "bigo" => Platform::Bigo,
+            "bilibili" => Platform::Bilibili,
+            "douyin" => Platform::Douyin,
+            "huya" => Platform::Huya,
+            "douyu" => Platform::Douyu,
+            "soop" | "afreecatv" => Platform::Soop,
+            "twitcasting" => Platform::TwitCasting,
+            "niconico" => Platform::NicoNico,
+            "directstream" | "direct" => Platform::DirectStream,
+            _ => Platform::Generic,
+        }
+    }
+
+    pub fn default_impersonate(&self) -> bool {
+        matches!(
+            self,
+            Platform::Chaturbate
+                | Platform::Stripchat
+                | Platform::Kick
+                | Platform::TikTok
+                | Platform::Facebook
+                | Platform::Douyin
+        )
+    }
+
+    pub fn min_poll_secs(&self) -> u64 {
+        match self {
+            Platform::Chaturbate
+            | Platform::Stripchat
+            | Platform::BongaCams
+            | Platform::Kick
+            | Platform::TikTok
+            | Platform::Douyin => 45,
+            Platform::DirectStream => 15,
+            _ => 30,
+        }
+    }
+
+    pub fn supports_streamlink(&self) -> bool {
+        matches!(
+            self,
+            Platform::Twitch
+                | Platform::YouTube
+                | Platform::Kick
+                | Platform::Trovo
+                | Platform::TikTok
+                | Platform::Facebook
+                | Platform::Bigo
+                | Platform::Bilibili
+                | Platform::Huya
+                | Platform::Douyu
+                | Platform::Soop
+                | Platform::TwitCasting
+                | Platform::NicoNico
+                | Platform::VkPlay
+                | Platform::Generic
+        )
+    }
+
+    pub fn prefers_streamlink_first(&self) -> bool {
+        matches!(self, Platform::Trovo)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EnginePreference {
+    Auto,
+    YtDlp,
+    Streamlink,
+    DirectFfmpeg,
+}
+
+impl EnginePreference {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EnginePreference::Auto => "auto",
+            EnginePreference::YtDlp => "ytDlp",
+            EnginePreference::Streamlink => "streamlink",
+            EnginePreference::DirectFfmpeg => "directFfmpeg",
+        }
+    }
+
+    pub fn from_str_opt(s: Option<&str>) -> Option<Self> {
+        match s {
+            Some("auto") => Some(EnginePreference::Auto),
+            Some("ytDlp") => Some(EnginePreference::YtDlp),
+            Some("streamlink") => Some(EnginePreference::Streamlink),
+            Some("directFfmpeg") => Some(EnginePreference::DirectFfmpeg),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ResolutionCap {
+    #[serde(rename = "1080p")]
+    P1080,
+    #[serde(rename = "720p")]
+    P720,
+    #[serde(rename = "480p")]
+    P480,
+    #[serde(rename = "360p")]
+    P360,
+}
+
+impl ResolutionCap {
+    pub fn max_height(&self) -> u32 {
+        match self {
+            ResolutionCap::P1080 => 1080,
+            ResolutionCap::P720 => 720,
+            ResolutionCap::P480 => 480,
+            ResolutionCap::P360 => 360,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ResolutionCap::P1080 => "1080p",
+            ResolutionCap::P720 => "720p",
+            ResolutionCap::P480 => "480p",
+            ResolutionCap::P360 => "360p",
+        }
+    }
+
+    pub fn from_str_opt(s: Option<&str>) -> Option<Self> {
+        match s {
+            Some("1080p") => Some(ResolutionCap::P1080),
+            Some("720p") => Some(ResolutionCap::P720),
+            Some("480p") => Some(ResolutionCap::P480),
+            Some("360p") => Some(ResolutionCap::P360),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChannelStatus {
+    Idle,
+    Monitoring,
+    Checking,
+    Recording,
+    GraceWait,
+    PausedByUser,
+    Finalizing,
+    RateLimited,
+    LoginRequired,
+    GeoBlocked,
+    DiskFull,
+    Error,
+}
+
+impl ChannelStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ChannelStatus::Idle => "idle",
+            ChannelStatus::Monitoring => "monitoring",
+            ChannelStatus::Checking => "checking",
+            ChannelStatus::Recording => "recording",
+            ChannelStatus::GraceWait => "graceWait",
+            ChannelStatus::PausedByUser => "pausedByUser",
+            ChannelStatus::Finalizing => "finalizing",
+            ChannelStatus::RateLimited => "rateLimited",
+            ChannelStatus::LoginRequired => "loginRequired",
+            ChannelStatus::GeoBlocked => "geoBlocked",
+            ChannelStatus::DiskFull => "diskFull",
+            ChannelStatus::Error => "error",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "idle" => ChannelStatus::Idle,
+            "monitoring" => ChannelStatus::Monitoring,
+            "checking" => ChannelStatus::Checking,
+            "recording" => ChannelStatus::Recording,
+            "graceWait" => ChannelStatus::GraceWait,
+            "pausedByUser" => ChannelStatus::PausedByUser,
+            "finalizing" => ChannelStatus::Finalizing,
+            "rateLimited" => ChannelStatus::RateLimited,
+            "loginRequired" => ChannelStatus::LoginRequired,
+            "geoBlocked" => ChannelStatus::GeoBlocked,
+            "diskFull" => ChannelStatus::DiskFull,
+            "error" => ChannelStatus::Error,
+            _ => ChannelStatus::Idle,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformSpec {
+    pub id: Platform,
+    pub label: String,
+    pub short_tag: String,
+    pub category: String,
+    pub default_impersonate: bool,
+    pub min_poll_secs: u64,
+    pub supports_streamlink: bool,
+    pub url_example: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Channel {
+    pub id: String,
+    pub url: String,
+    pub platform: Platform,
+    pub streamer_slug: String,
+    pub display_name: String,
+    pub enabled: bool,
+    pub resolution_override: Option<ResolutionCap>,
+    #[serde(default)]
+    pub engine_override: Option<EnginePreference>,
+    pub status: ChannelStatus,
+    pub status_detail: Option<String>,
+    pub active_session_id: Option<String>,
+    pub current_part: u32,
+    pub recording_started_at: Option<String>,
+    pub recorded_bytes: u64,
+    pub recorded_duration_secs: u64,
+    pub resolved_resolution: Option<String>,
+    pub grace_until: Option<String>,
+    pub last_checked_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingEntry {
+    pub id: String,
+    pub channel_id: String,
+    pub channel_name: String,
+    pub platform: Platform,
+    pub streamer_slug: String,
+    pub file_path: String,
+    pub file_name: String,
+    pub part_number: u32,
+    pub duration_secs: u64,
+    pub file_size_bytes: u64,
+    pub resolution: Option<String>,
+    pub started_at: String,
+    pub ended_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformConfig {
+    pub cookies_path: Option<String>,
+    #[serde(default)]
+    pub cookies_from_browser: Option<String>,
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub impersonate_browser: bool,
+}
+
+impl PlatformConfig {
+    pub fn default_for(platform: Platform) -> Self {
+        Self {
+            cookies_path: None,
+            cookies_from_browser: None,
+            proxy_url: None,
+            impersonate_browser: platform.default_impersonate(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub save_dir: String,
+    pub default_resolution: ResolutionCap,
+    pub poll_interval_secs: u64,
+    pub grace_period_secs: u64,
+    pub max_concurrent_recordings: u32,
+    pub min_free_disk_gb: u64,
+    pub minimize_to_tray: bool,
+    pub discreet_mode: bool,
+    pub auto_start: bool,
+    pub global_monitoring_paused: bool,
+    pub ffmpeg_path_override: Option<String>,
+    pub ytdlp_path_override: Option<String>,
+    #[serde(default)]
+    pub streamlink_path_override: Option<String>,
+    pub platforms: HashMap<Platform, PlatformConfig>,
+}
+
+impl AppSettings {
+    pub fn default_with_save_dir(save_dir: String) -> Self {
+        let mut platforms = HashMap::new();
+        for &p in Platform::ALL {
+            platforms.insert(p, PlatformConfig::default_for(p));
+        }
+
+        Self {
+            save_dir,
+            default_resolution: ResolutionCap::P1080,
+            poll_interval_secs: 45,
+            grace_period_secs: 240,
+            max_concurrent_recordings: 5,
+            min_free_disk_gb: 5,
+            minimize_to_tray: true,
+            discreet_mode: true,
+            auto_start: false,
+            global_monitoring_paused: false,
+            ffmpeg_path_override: None,
+            ytdlp_path_override: None,
+            streamlink_path_override: None,
+            platforms,
+        }
+    }
+
+    pub fn ensure_all_platforms(&mut self) {
+        for &p in Platform::ALL {
+            self.platforms
+                .entry(p)
+                .or_insert_with(|| PlatformConfig::default_for(p));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineStatus {
+    pub ffmpeg_available: bool,
+    pub ffmpeg_path: Option<String>,
+    pub ffmpeg_version: Option<String>,
+    pub ytdlp_available: bool,
+    pub ytdlp_path: Option<String>,
+    pub ytdlp_version: Option<String>,
+    pub streamlink_available: bool,
+    pub streamlink_path: Option<String>,
+    pub streamlink_version: Option<String>,
+    pub disk_free_bytes: u64,
+    pub disk_total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkAddResult {
+    pub added: Vec<Channel>,
+    pub skipped: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppStateSnapshot {
+    pub channels: Vec<Channel>,
+    pub settings: AppSettings,
+    pub preview_port: u16,
+    pub engine_status: EngineStatus,
+}
