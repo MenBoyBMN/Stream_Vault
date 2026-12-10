@@ -1,13 +1,25 @@
 import { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, Download, Plus, Radio, Search } from "lucide-react";
+import {
+  Activity,
+  AlertTriangle,
+  BellRing,
+  Download,
+  PauseCircle,
+  Plus,
+  Radio,
+  Search,
+  Video,
+  X,
+} from "lucide-react";
 import { api } from "./lib/api";
-import { platformMeta } from "./lib/format";
+import { formatDateTime, platformMeta } from "./lib/format";
 import { Sidebar, type NavTab } from "./components/Sidebar";
 import { ChannelCard } from "./components/ChannelCard";
 import { AddChannelModal } from "./components/AddChannelModal";
 import { PreviewModal } from "./components/PreviewModal";
 import { LibraryView } from "./components/LibraryView";
 import { SettingsView } from "./components/SettingsView";
+import { VideoEditorView } from "./components/VideoEditorView";
 import type {
   AppSettings,
   AppStateSnapshot,
@@ -15,11 +27,28 @@ import type {
   EnginePreference,
   Platform,
   PlatformSpec,
+  RecordMode,
   RecordingEntry,
   ResolutionCap,
 } from "./types";
 
-type StatusFilter = "all" | "recording" | "monitoring" | "issues";
+type StatusFilter =
+  | "all"
+  | "pendingApproval"
+  | "recording"
+  | "monitoring"
+  | "issues";
+
+const ISSUE_STATUSES = [
+  "error",
+  "rateLimited",
+  "loginRequired",
+  "geoBlocked",
+  "diskFull",
+  "storageFull",
+  "pausedByUser",
+  "idle",
+];
 
 export function App() {
   const [state, setState] = useState<AppStateSnapshot | null>(null);
@@ -28,10 +57,20 @@ export function App() {
   );
   const [recordings, setRecordings] = useState<RecordingEntry[]>([]);
   const [activeTab, setActiveTab] = useState<NavTab>("channels");
+  const [editorHandoff, setEditorHandoff] = useState<{
+    recording: RecordingEntry;
+    seq: number;
+  } | null>(null);
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [previewChannelId, setPreviewChannelId] = useState<string | null>(null);
   const [installingYtdlp, setInstallingYtdlp] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [approvalBusyIds, setApprovalBusyIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>(
+    {}
+  );
 
   // Multi-channel filters
   const [searchQuery, setSearchQuery] = useState("");
@@ -69,6 +108,44 @@ export function App() {
     return Array.from(new Set(state.channels.map((c) => c.platform)));
   }, [state]);
 
+  const statusCounts = useMemo(() => {
+    if (!state) {
+      return {
+        all: 0,
+        recording: 0,
+        pendingApproval: 0,
+        monitoring: 0,
+        issues: 0,
+      };
+    }
+    let recording = 0;
+    let pendingApproval = 0;
+    let monitoring = 0;
+    let issues = 0;
+    for (const ch of state.channels) {
+      if (ch.status === "recording" || ch.status === "graceWait") {
+        recording++;
+      } else if (ch.status === "pendingApproval") {
+        pendingApproval++;
+      } else if (
+        ch.status === "monitoring" ||
+        ch.status === "checking" ||
+        ch.status === "declinedLive"
+      ) {
+        monitoring++;
+      } else if (ISSUE_STATUSES.includes(ch.status)) {
+        issues++;
+      }
+    }
+    return {
+      all: state.channels.length,
+      recording,
+      pendingApproval,
+      monitoring,
+      issues,
+    };
+  }, [state]);
+
   const filteredChannels = useMemo(() => {
     if (!state) return [];
     const q = searchQuery.trim().toLowerCase();
@@ -76,22 +153,20 @@ export function App() {
       if (platformFilter !== "all" && ch.platform !== platformFilter) {
         return false;
       }
-      if (statusFilter === "recording") {
+      if (statusFilter === "pendingApproval") {
+        if (ch.status !== "pendingApproval") return false;
+      } else if (statusFilter === "recording") {
         if (ch.status !== "recording" && ch.status !== "graceWait") return false;
       } else if (statusFilter === "monitoring") {
-        if (ch.status !== "monitoring" && ch.status !== "checking") return false;
-      } else if (statusFilter === "issues") {
         if (
-          ![
-            "error",
-            "rateLimited",
-            "loginRequired",
-            "geoBlocked",
-            "diskFull",
-            "pausedByUser",
-            "idle",
-          ].includes(ch.status)
+          ch.status !== "monitoring" &&
+          ch.status !== "checking" &&
+          ch.status !== "declinedLive"
         ) {
+          return false;
+        }
+      } else if (statusFilter === "issues") {
+        if (!ISSUE_STATUSES.includes(ch.status)) {
           return false;
         }
       }
@@ -107,15 +182,17 @@ export function App() {
 
   if (!state) {
     return (
-      <div className="h-full flex items-center justify-center bg-slate-950 text-slate-400 text-sm">
-        Đang khởi động StreamVault...
+      <div className="h-full flex flex-col items-center justify-center gap-3 bg-[#090B10] text-zinc-400 text-sm">
+        <div className="w-8 h-8 rounded-full border-2 border-teal-500/30 border-t-teal-400 animate-spin" />
+        <span>Đang khởi động StreamVault...</span>
       </div>
     );
   }
 
-  const recordingCount = state.channels.filter(
-    (c) => c.status === "recording" || c.status === "graceWait"
-  ).length;
+  const recordingCount = statusCounts.recording;
+  const pendingChannels = state.channels.filter(
+    (c) => c.status === "pendingApproval"
+  );
 
   const previewChannel =
     previewChannelId !== null
@@ -142,17 +219,19 @@ export function App() {
     url: string,
     displayName: string | null,
     res: ResolutionCap | null,
-    engine: EnginePreference | null
+    engine: EnginePreference | null,
+    recordMode: RecordMode | null
   ) => {
-    await api.addChannel(url, displayName, res, engine);
+    await api.addChannel(url, displayName, res, engine, recordMode);
   };
 
   const handleAddChannelsBulk = async (
     urls: string[],
     res: ResolutionCap | null,
-    engine: EnginePreference | null
+    engine: EnginePreference | null,
+    recordMode: RecordMode | null
   ) => {
-    return api.addChannelsBulk(urls, res, engine);
+    return api.addChannelsBulk(urls, res, engine, recordMode);
   };
 
   const handleToggleEnabled = async (ch: Channel) => {
@@ -161,6 +240,7 @@ export function App() {
       ch.displayName,
       ch.resolutionOverride,
       ch.engineOverride,
+      ch.recordModeOverride,
       !ch.enabled
     );
   };
@@ -174,6 +254,7 @@ export function App() {
       ch.displayName,
       res,
       ch.engineOverride,
+      ch.recordModeOverride,
       ch.enabled
     );
   };
@@ -187,6 +268,21 @@ export function App() {
       ch.displayName,
       ch.resolutionOverride,
       engine,
+      ch.recordModeOverride,
+      ch.enabled
+    );
+  };
+
+  const handleChangeRecordMode = async (
+    ch: Channel,
+    recordMode: RecordMode | null
+  ) => {
+    await api.updateChannel(
+      ch.id,
+      ch.displayName,
+      ch.resolutionOverride,
+      ch.engineOverride,
+      recordMode,
       ch.enabled
     );
   };
@@ -197,8 +293,42 @@ export function App() {
       newName,
       ch.resolutionOverride,
       ch.engineOverride,
+      ch.recordModeOverride,
       ch.enabled
     );
+  };
+
+  const handleApproveChannel = async (id: string) => {
+    setApprovalBusyIds((prev) => ({ ...prev, [id]: true }));
+    setApprovalErrors((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    try {
+      await api.approveChannelRecording(id);
+    } catch (err) {
+      setApprovalErrors((prev) => ({
+        ...prev,
+        [id]: typeof err === "string" ? err : String(err),
+      }));
+    } finally {
+      setApprovalBusyIds((prev) => ({ ...prev, [id]: false }));
+    }
+  };
+
+  const handleDeclineChannel = async (id: string) => {
+    setApprovalBusyIds((prev) => ({ ...prev, [id]: true }));
+    setApprovalErrors((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    try {
+      await api.declineChannelRecording(id);
+    } finally {
+      setApprovalBusyIds((prev) => ({ ...prev, [id]: false }));
+    }
   };
 
   const handleDeleteChannel = async (ch: Channel) => {
@@ -209,7 +339,8 @@ export function App() {
   };
 
   const handleSaveSettings = async (next: AppSettings) => {
-    await api.updateSettings(next);
+    const saved = await api.updateSettings(next);
+    setState((prev) => (prev ? { ...prev, settings: saved } : prev));
   };
 
   const handleDeleteRecording = async (
@@ -219,208 +350,521 @@ export function App() {
     await api.deleteRecording(entry.id, deleteFile);
   };
 
+  const filterTabs: { id: StatusFilter; label: string; count: number }[] = [
+    { id: "all", label: "Tất cả", count: statusCounts.all },
+    { id: "recording", label: "Đang quay", count: statusCounts.recording },
+    {
+      id: "pendingApproval",
+      label: "Chờ duyệt",
+      count: statusCounts.pendingApproval,
+    },
+    { id: "monitoring", label: "Theo dõi", count: statusCounts.monitoring },
+    { id: "issues", label: "Cần chú ý", count: statusCounts.issues },
+  ];
+
+  const enginesReady =
+    state.engineStatus.ffmpegAvailable && state.engineStatus.ytdlpAvailable;
+
   return (
-    <div className="h-full flex bg-slate-950 text-slate-100 overflow-hidden">
+    <div className="h-full flex bg-[#090B10] text-zinc-100 overflow-hidden">
       <Sidebar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         recordingCount={recordingCount}
+        pendingApprovalCount={pendingChannels.length}
+        onClickPending={() => {
+          setActiveTab("channels");
+          setStatusFilter("pendingApproval");
+        }}
         channelCount={state.channels.length}
         recordingLibraryCount={recordings.length}
         globalPaused={state.settings.globalMonitoringPaused}
         onToggleGlobalPause={handleToggleGlobalPause}
         engineStatus={state.engineStatus}
+        maxFolderSizeGb={state.settings.maxFolderSizeGb}
         discreetMode={state.settings.discreetMode}
       />
 
-      <main className="flex-1 overflow-y-auto p-6 space-y-5">
-        {(!state.engineStatus.ytdlpAvailable ||
-          !state.engineStatus.ffmpegAvailable) && (
-          <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-4 flex items-center justify-between gap-4 flex-wrap">
-            <div className="flex items-start gap-3">
-              <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
-              <div className="text-xs space-y-1">
-                <div className="font-semibold text-amber-200">
-                  Thiếu công cụ ghi luồng
+      <main
+        className={`flex-1 bg-[radial-gradient(ellipse_at_top,_rgba(20,184,166,0.055),_transparent_55%)] ${
+          activeTab === "editor"
+            ? "overflow-y-auto md:overflow-hidden flex flex-col"
+            : "overflow-y-auto"
+        }`}
+      >
+        <div
+          className={
+            activeTab === "editor"
+              ? "flex-1 min-h-0 flex flex-col p-3 gap-2.5"
+              : "w-full px-6 py-5 space-y-5"
+          }
+        >
+          {!enginesReady && (
+            <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-4 flex items-center justify-between gap-4 flex-wrap">
+              <div className="flex items-start gap-3">
+                <div className="p-2 rounded-lg bg-amber-500/15 text-amber-400 shrink-0">
+                  <AlertTriangle className="w-4 h-4" />
                 </div>
-                <div className="text-amber-300/90">
-                  {!state.engineStatus.ytdlpAvailable &&
-                    "Chưa có yt-dlp.exe để bắt link luồng. "}
-                  {!state.engineStatus.ffmpegAvailable &&
-                    "Chưa tìm thấy FFmpeg trên PATH."}
+                <div className="text-xs space-y-1">
+                  <div className="font-semibold text-amber-200">
+                    Thiếu công cụ ghi luồng
+                  </div>
+                  <div className="text-amber-200/80">
+                    {!state.engineStatus.ytdlpAvailable &&
+                      "Chưa có yt-dlp.exe để bắt link luồng. "}
+                    {!state.engineStatus.ffmpegAvailable &&
+                      "Chưa tìm thấy FFmpeg trên PATH."}
+                  </div>
+                  {bannerError && (
+                    <div className="text-rose-300">{bannerError}</div>
+                  )}
                 </div>
-                {bannerError && (
-                  <div className="text-rose-300">{bannerError}</div>
-                )}
-              </div>
-            </div>
-
-            {!state.engineStatus.ytdlpAvailable && (
-              <button
-                onClick={handleQuickDownloadYtdlp}
-                disabled={installingYtdlp}
-                className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-xs font-semibold text-slate-950 cursor-pointer shrink-0"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>
-                  {installingYtdlp
-                    ? "Đang tải yt-dlp.exe..."
-                    : "Tải yt-dlp.exe ngay"}
-                </span>
-              </button>
-            )}
-          </div>
-        )}
-
-        {state.settings.globalMonitoringPaused && (
-          <div className="rounded-xl bg-slate-900 border border-amber-500/30 px-4 py-2.5 flex items-center justify-between text-xs text-amber-300">
-            <span>
-              Đang tạm dừng quét tự động toàn bộ kênh (các phiên đang quay vẫn tiếp tục cho tới khi ngừng).
-            </span>
-            <button
-              onClick={handleToggleGlobalPause}
-              className="px-3 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 font-medium cursor-pointer"
-            >
-              Tiếp tục quét
-            </button>
-          </div>
-        )}
-
-        {activeTab === "channels" && (
-          <div className="space-y-4">
-            <div className="flex items-center justify-between gap-4 flex-wrap">
-              <div>
-                <h1 className="text-xl font-semibold text-slate-100">
-                  Kênh theo dõi & Tự động ghi hình
-                </h1>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Hỗ trợ 20+ nền tảng livestream phổ biến & luồng trực tiếp. Chạy ngầm, tự quay từ đầu tới cuối.
-                </p>
               </div>
 
-              <button
-                onClick={() => setAddModalOpen(true)}
-                className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-500 text-sm font-medium text-white shadow-sm cursor-pointer shrink-0"
-              >
-                <Plus className="w-4 h-4" />
-                <span>Thêm kênh</span>
-              </button>
-            </div>
-
-            {state.channels.length > 0 && (
-              <div className="flex items-center gap-2.5 flex-wrap">
-                <div className="relative flex-1 min-w-[200px] max-w-sm">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Tìm tên kênh, URL hoặc nền tảng..."
-                    className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-teal-500"
-                  />
-                </div>
-
-                <select
-                  value={platformFilter}
-                  onChange={(e) =>
-                    setPlatformFilter(e.target.value as Platform | "all")
-                  }
-                  className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-200 focus:outline-none focus:border-teal-500"
-                >
-                  <option value="all">Tất cả nền tảng</option>
-                  {presentPlatforms.map((p) => (
-                    <option key={p} value={p}>
-                      {platformMeta(p).label}
-                    </option>
-                  ))}
-                </select>
-
-                <select
-                  value={statusFilter}
-                  onChange={(e) =>
-                    setStatusFilter(e.target.value as StatusFilter)
-                  }
-                  className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-200 focus:outline-none focus:border-teal-500"
-                >
-                  <option value="all">Mọi trạng thái</option>
-                  <option value="recording">Đang quay / Chờ nối lại</option>
-                  <option value="monitoring">Đang theo dõi</option>
-                  <option value="issues">Tạm dừng / Cần chú ý</option>
-                </select>
-              </div>
-            )}
-
-            {state.channels.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-slate-800 bg-slate-900/40 p-12 text-center">
-                <Radio className="w-8 h-8 text-slate-600 mx-auto mb-2" />
-                <div className="text-sm font-medium text-slate-200">
-                  Chưa có kênh nào đang được theo dõi
-                </div>
-                <div className="text-xs text-slate-500 mt-1 mb-4">
-                  Nhấn "Thêm kênh" để dán 1 link hoặc danh sách hàng loạt URL livestream cần tự quay.
-                </div>
+              {!state.engineStatus.ytdlpAvailable && (
                 <button
+                  type="button"
+                  onClick={handleQuickDownloadYtdlp}
+                  disabled={installingYtdlp}
+                  className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-xs font-semibold text-zinc-950 transition-colors cursor-pointer shrink-0"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>
+                    {installingYtdlp
+                      ? "Đang tải yt-dlp.exe..."
+                      : "Tải yt-dlp.exe ngay"}
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {state.settings.globalMonitoringPaused && (
+            <div className="rounded-xl bg-amber-500/8 border border-amber-500/25 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-amber-200">
+              <div className="flex items-center gap-2">
+                <PauseCircle className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>
+                  Đang tạm dừng quét tự động toàn bộ kênh (các phiên đang quay vẫn tiếp tục cho tới khi ngừng).
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={handleToggleGlobalPause}
+                className="px-3 py-1 rounded-md bg-amber-500/20 hover:bg-amber-500/30 font-medium text-amber-100 transition-colors cursor-pointer shrink-0"
+              >
+                Tiếp tục quét
+              </button>
+            </div>
+          )}
+
+          {activeTab === "channels" && (
+            <div className="space-y-5">
+              <div className="flex items-center justify-between gap-4 flex-wrap">
+                <div>
+                  <h1 className="text-xl font-semibold tracking-tight text-zinc-50">
+                    Trung tâm theo dõi
+                  </h1>
+                  <p className="text-xs text-zinc-400 mt-1">
+                    Giám sát đa nền tảng, tự động phát hiện và ghi hình livestream từ đầu tới cuối.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
                   onClick={() => setAddModalOpen(true)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-500 text-xs font-medium text-white cursor-pointer"
+                  className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-500 text-xs font-semibold text-white shadow-[0_1px_12px_rgba(20,184,166,0.3)] transition-colors cursor-pointer shrink-0"
                 >
                   <Plus className="w-4 h-4" />
-                  <span>Thêm kênh đầu tiên</span>
+                  <span>Thêm kênh</span>
                 </button>
               </div>
-            ) : filteredChannels.length === 0 ? (
-              <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-8 text-center text-xs text-slate-400">
-                Không có kênh nào khớp với bộ lọc hiện tại.
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setStatusFilter(
+                      statusFilter === "recording" ? "all" : "recording"
+                    )
+                  }
+                  className={`text-left rounded-xl sv-card p-4 transition-all cursor-pointer ${
+                    recordingCount > 0
+                      ? "border-rose-500/30 hover:border-rose-500/50"
+                      : "hover:border-white/[0.14]"
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                    <span>Đang ghi hình</span>
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        recordingCount > 0
+                          ? "bg-rose-500 animate-pulse shadow-[0_0_8px_rgba(244,63,94,0.85)]"
+                          : "bg-zinc-600"
+                      }`}
+                    />
+                  </div>
+                  <div className="mt-1.5 flex items-baseline gap-1.5 font-mono tabular-nums">
+                    <span
+                      className={`text-2xl font-semibold ${
+                        recordingCount > 0 ? "text-rose-400" : "text-zinc-100"
+                      }`}
+                    >
+                      {recordingCount}
+                    </span>
+                    <span className="text-xs text-zinc-500">
+                      / {state.settings.maxConcurrentRecordings} luồng
+                    </span>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setStatusFilter(
+                      statusFilter === "pendingApproval"
+                        ? "all"
+                        : "pendingApproval"
+                    )
+                  }
+                  className={`text-left rounded-xl sv-card p-4 transition-all cursor-pointer ${
+                    pendingChannels.length > 0
+                      ? "border-amber-400/40 bg-amber-500/[0.06] hover:border-amber-400/60"
+                      : "hover:border-white/[0.14]"
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                    <span>Chờ xét duyệt</span>
+                    <BellRing
+                      className={`w-3.5 h-3.5 ${
+                        pendingChannels.length > 0
+                          ? "text-amber-400"
+                          : "text-zinc-600"
+                      }`}
+                    />
+                  </div>
+                  <div className="mt-1.5 flex items-baseline gap-1.5 font-mono tabular-nums">
+                    <span
+                      className={`text-2xl font-semibold ${
+                        pendingChannels.length > 0
+                          ? "text-amber-300"
+                          : "text-zinc-100"
+                      }`}
+                    >
+                      {pendingChannels.length}
+                    </span>
+                    <span className="text-xs text-zinc-500">kênh live</span>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setStatusFilter(
+                      statusFilter === "monitoring" ? "all" : "monitoring"
+                    )
+                  }
+                  className="text-left rounded-xl sv-card p-4 hover:border-white/[0.14] transition-all cursor-pointer"
+                >
+                  <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                    <span>Đang theo dõi</span>
+                    <Activity className="w-3.5 h-3.5 text-emerald-400/80" />
+                  </div>
+                  <div className="mt-1.5 flex items-baseline gap-1.5 font-mono tabular-nums">
+                    <span className="text-2xl font-semibold text-zinc-100">
+                      {statusCounts.monitoring}
+                    </span>
+                    <span className="text-xs text-zinc-500">
+                      / {state.channels.length} kênh
+                    </span>
+                  </div>
+                </button>
               </div>
-            ) : (
-              <div className="space-y-3">
-                {filteredChannels.map((ch) => (
-                  <ChannelCard
-                    key={ch.id}
-                    channel={ch}
-                    defaultResolution={state.settings.defaultResolution}
-                    onWatch={(c) => setPreviewChannelId(c.id)}
-                    onStop={(id) => api.stopChannelRecording(id)}
-                    onResume={(id) => api.resumeChannelRecording(id)}
-                    onCheckNow={(id) => api.checkChannelNow(id)}
-                    onToggleEnabled={handleToggleEnabled}
-                    onChangeResolution={handleChangeResolution}
-                    onChangeEngine={handleChangeEngine}
-                    onRename={handleRenameChannel}
-                    onDelete={handleDeleteChannel}
-                  />
-                ))}
-              </div>
-            )}
+
+              {pendingChannels.length > 0 && (
+                <div className="rounded-xl bg-amber-500/[0.08] border border-amber-400/35 p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-3 flex-wrap">
+                    <div className="flex items-center gap-2">
+                      <span className="relative flex h-2.5 w-2.5 shrink-0">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75" />
+                        <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-amber-400" />
+                      </span>
+                      <span className="text-sm font-semibold text-amber-100">
+                        Phát hiện {pendingChannels.length} kênh đang livestream — chờ xét duyệt ghi hình
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    {pendingChannels.map((ch) => {
+                      const pMeta = platformMeta(ch.platform);
+                      const busy = Boolean(approvalBusyIds[ch.id]);
+                      const errMsg = approvalErrors[ch.id];
+                      return (
+                        <div
+                          key={ch.id}
+                          className="rounded-lg bg-[#0B0E15]/90 border border-white/[0.08] px-3.5 py-2.5 flex items-center justify-between gap-3 flex-wrap"
+                        >
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span
+                                className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border ${pMeta.badgeClass}`}
+                              >
+                                {pMeta.tag}
+                              </span>
+                              <span className="text-sm font-semibold text-zinc-100 truncate">
+                                {ch.displayName}
+                              </span>
+                              {ch.resolvedResolution && (
+                                <span className="text-[11px] font-mono text-zinc-400">
+                                  • {ch.resolvedResolution}
+                                </span>
+                              )}
+                              {ch.liveDetectedAt && (
+                                <span className="text-[11px] font-mono tabular-nums text-zinc-400">
+                                  • {formatDateTime(ch.liveDetectedAt)}
+                                </span>
+                              )}
+                            </div>
+                            {errMsg && (
+                              <div className="text-xs text-rose-300">
+                                {errMsg}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleApproveChannel(ch.id)}
+                              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-semibold text-white transition-colors cursor-pointer"
+                            >
+                              <Video className="w-3.5 h-3.5" />
+                              <span>
+                                {busy ? "Đang bắt luồng..." : "Ghi hình"}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleDeclineChannel(ch.id)}
+                              className="px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.08] disabled:opacity-50 text-xs font-medium text-zinc-200 transition-colors cursor-pointer"
+                            >
+                              Bỏ qua
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {state.channels.length > 0 && (
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <div
+                    role="tablist"
+                    aria-label="Lọc trạng thái kênh"
+                    className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#0D1017] border border-white/[0.07] flex-wrap"
+                  >
+                    {filterTabs.map((tab) => {
+                      const active = statusFilter === tab.id;
+                      return (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          onClick={() => setStatusFilter(tab.id)}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                            active
+                              ? "bg-white/[0.1] text-zinc-50 shadow-sm"
+                              : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]"
+                          }`}
+                        >
+                          <span>{tab.label}</span>
+                          <span
+                            className={`text-[10px] font-mono tabular-nums px-1.5 py-0.2 rounded-md ${
+                              active
+                                ? "bg-teal-500/20 text-teal-300"
+                                : tab.id === "pendingApproval" && tab.count > 0
+                                ? "bg-amber-500/20 text-amber-300"
+                                : tab.id === "recording" && tab.count > 0
+                                ? "bg-rose-500/20 text-rose-300"
+                                : "bg-white/[0.05] text-zinc-500"
+                            }`}
+                          >
+                            {tab.count}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex items-center gap-2 flex-wrap flex-1 justify-end min-w-[260px]">
+                    <div className="relative flex-1 min-w-[200px] max-w-xs">
+                      <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        placeholder="Tìm tên kênh, URL, nền tảng..."
+                        className="w-full pl-8 pr-7 py-1.5 rounded-lg sv-input text-xs placeholder:text-zinc-500"
+                      />
+                      {searchQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setSearchQuery("")}
+                          aria-label="Xóa từ khóa tìm kiếm"
+                          className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+
+                    <select
+                      aria-label="Lọc theo nền tảng"
+                      value={platformFilter}
+                      onChange={(e) =>
+                        setPlatformFilter(e.target.value as Platform | "all")
+                      }
+                      className="px-3 py-1.5 rounded-lg sv-input text-xs text-zinc-200 cursor-pointer"
+                    >
+                      <option value="all">Tất cả nền tảng</option>
+                      {presentPlatforms.map((p) => (
+                        <option key={p} value={p}>
+                          {platformMeta(p).label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              )}
+
+              {state.channels.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-white/[0.1] bg-[#0D1017]/70 p-14 text-center">
+                  <div className="w-12 h-12 rounded-2xl bg-teal-500/10 border border-teal-500/25 flex items-center justify-center mx-auto mb-3.5">
+                    <Radio className="w-6 h-6 text-teal-400" />
+                  </div>
+                  <div className="text-base font-semibold text-zinc-100">
+                    Chưa có kênh nào được theo dõi
+                  </div>
+                  <div className="text-xs text-zinc-400 mt-1.5 mb-5 max-w-md mx-auto leading-relaxed">
+                    Dán 1 đường dẫn livestream hoặc nhập hàng loạt danh sách URL từ 25+ nền tảng để StreamVault tự động theo dõi và ghi hình.
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAddModalOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-500 text-xs font-semibold text-white shadow-[0_1px_12px_rgba(20,184,166,0.3)] transition-colors cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>Thêm kênh đầu tiên</span>
+                  </button>
+                </div>
+              ) : filteredChannels.length === 0 ? (
+                <div className="rounded-xl sv-card p-10 text-center space-y-2.5">
+                  <div className="text-sm font-medium text-zinc-300">
+                    Không có kênh nào khớp với bộ lọc hiện tại
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery("");
+                      setPlatformFilter("all");
+                      setStatusFilter("all");
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.1] text-xs text-teal-300 font-medium cursor-pointer"
+                  >
+                    Xóa bộ lọc
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {filteredChannels.map((ch) => (
+                    <ChannelCard
+                      key={ch.id}
+                      channel={ch}
+                      defaultResolution={state.settings.defaultResolution}
+                      defaultRecordMode={state.settings.defaultRecordMode}
+                      approvalBusy={Boolean(approvalBusyIds[ch.id])}
+                      onWatch={(c) => setPreviewChannelId(c.id)}
+                      onStop={(id) => api.stopChannelRecording(id)}
+                      onResume={(id) => api.resumeChannelRecording(id)}
+                      onApprove={handleApproveChannel}
+                      onDecline={handleDeclineChannel}
+                      onCheckNow={(id) => api.checkChannelNow(id)}
+                      onToggleEnabled={handleToggleEnabled}
+                      onChangeResolution={handleChangeResolution}
+                      onChangeEngine={handleChangeEngine}
+                      onChangeRecordMode={handleChangeRecordMode}
+                      onRename={handleRenameChannel}
+                      onDelete={handleDeleteChannel}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeTab === "library" && (
+            <LibraryView
+              recordings={recordings}
+              previewPort={state.previewPort}
+              discreetMode={state.settings.discreetMode}
+              onOpenFolder={(id) => api.openRecordingInFolder(id)}
+              onEdit={(entry) => {
+                setEditorHandoff((prev) => ({
+                  recording: entry,
+                  seq: (prev?.seq ?? 0) + 1,
+                }));
+                setActiveTab("editor");
+              }}
+              onDelete={handleDeleteRecording}
+            />
+          )}
+
+          <div
+            className={
+              activeTab === "editor"
+                ? "flex-1 min-h-0 flex flex-col"
+                : "hidden"
+            }
+          >
+            <VideoEditorView
+              recordings={recordings}
+              previewPort={state.previewPort}
+              saveDir={state.settings.saveDir}
+              discreetMode={state.settings.discreetMode}
+              ffmpegAvailable={state.engineStatus.ffmpegAvailable}
+              pendingHandoff={editorHandoff}
+              onConsumeHandoff={() => setEditorHandoff(null)}
+              onGoToLibrary={() => setActiveTab("library")}
+            />
           </div>
-        )}
 
-        {activeTab === "library" && (
-          <LibraryView
-            recordings={recordings}
-            previewPort={state.previewPort}
-            discreetMode={state.settings.discreetMode}
-            onOpenFolder={(id) => api.openRecordingInFolder(id)}
-            onDelete={handleDeleteRecording}
-          />
-        )}
-
-        {activeTab === "settings" && (
-          <SettingsView
-            settings={state.settings}
-            engineStatus={state.engineStatus}
-            supportedPlatforms={supportedPlatforms}
-            onSaveSettings={handleSaveSettings}
-            onRefreshEngine={async () => {
-              await api.refreshEngineStatus();
-            }}
-            onDownloadYtdlp={() => api.downloadOrUpdateYtdlp()}
-          />
-        )}
+          {activeTab === "settings" && (
+            <SettingsView
+              settings={state.settings}
+              engineStatus={state.engineStatus}
+              supportedPlatforms={supportedPlatforms}
+              onSaveSettings={handleSaveSettings}
+              onToggleAutoStart={async (enabled) => {
+                await api.setAutoStart(enabled);
+              }}
+              onRefreshEngine={async () => {
+                await api.refreshEngineStatus();
+              }}
+              onDownloadYtdlp={() => api.downloadOrUpdateYtdlp()}
+            />
+          )}
+        </div>
       </main>
 
       <AddChannelModal
         open={addModalOpen}
         supportedPlatforms={supportedPlatforms}
+        defaultRecordMode={state.settings.defaultRecordMode}
         onClose={() => setAddModalOpen(false)}
         onAdd={handleAddChannel}
         onAddBulk={handleAddChannelsBulk}

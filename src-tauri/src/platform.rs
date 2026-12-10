@@ -380,6 +380,45 @@ pub fn parse_channel_url(raw_url: &str) -> Result<ParsedChannel, String> {
 
     // 10. Facebook Live
     if host_matches(&host, "facebook.com") || host == "fb.watch" || host == "fb.gg" {
+        if segments
+            .first()
+            .map(|s| s.eq_ignore_ascii_case("profile.php"))
+            .unwrap_or(false)
+        {
+            let id_re = Regex::new(r"[?&]id=([A-Za-z0-9._-]+)").ok();
+            let id = id_re
+                .and_then(|re| re.captures(&with_scheme))
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "URL trang cá nhân Facebook thiếu tham số id=...".to_string())?;
+            let slug = sanitize_filename_segment(&format!("fb_{}", id));
+            return Ok(ParsedChannel {
+                normalized_url: format!("https://www.facebook.com/{}/live", id),
+                platform: Platform::Facebook,
+                streamer_slug: slug.clone(),
+                default_display_name: slug,
+            });
+        }
+
+        if segments
+            .first()
+            .map(|s| s.eq_ignore_ascii_case("people"))
+            .unwrap_or(false)
+            && segments.len() >= 3
+        {
+            let name = segments[1];
+            let id = segments[2];
+            let slug = sanitize_filename_segment(&format!("fb_{}", id));
+            let display = sanitize_filename_segment(name);
+            return Ok(ParsedChannel {
+                normalized_url: format!("https://www.facebook.com/{}/live", id),
+                platform: Platform::Facebook,
+                streamer_slug: slug,
+                default_display_name: display,
+            });
+        }
+
         let is_direct_watch = segments.first().map(|s| *s == "watch" || *s == "videos" || *s == "share").unwrap_or(false)
             || host == "fb.watch";
         if is_direct_watch {
@@ -398,11 +437,7 @@ pub fn parse_channel_url(raw_url: &str) -> Result<ParsedChannel, String> {
             .copied()
             .ok_or_else(|| "URL Facebook thiếu tên trang/kênh.".to_string())?;
         let slug = sanitize_filename_segment(page);
-        let normalized = if segments.get(1).map(|s| *s == "live").unwrap_or(false) {
-            format!("https://www.facebook.com/{}/live", page)
-        } else {
-            format!("https://www.facebook.com/{}/live", page)
-        };
+        let normalized = format!("https://www.facebook.com/{}/live", page);
         return Ok(ParsedChannel {
             normalized_url: normalized,
             platform: Platform::Facebook,
@@ -675,6 +710,20 @@ mod tests {
         let fb = parse_channel_url("https://www.facebook.com/MixiGaming").unwrap();
         assert_eq!(fb.platform, Platform::Facebook);
         assert_eq!(fb.normalized_url, "https://www.facebook.com/MixiGaming/live");
+
+        let fb_profile = parse_channel_url("https://www.facebook.com/profile.php?id=1000123456789").unwrap();
+        assert_eq!(fb_profile.platform, Platform::Facebook);
+        assert_eq!(fb_profile.normalized_url, "https://www.facebook.com/1000123456789/live");
+        assert_eq!(fb_profile.streamer_slug, "fb_1000123456789");
+
+        let fb_profile_tab = parse_channel_url("https://www.facebook.com/profile.php?id=1000123456789&sk=about").unwrap();
+        assert_eq!(fb_profile_tab.normalized_url, "https://www.facebook.com/1000123456789/live");
+
+        let fb_people = parse_channel_url("https://www.facebook.com/people/Nguyen-Van-A/1000123456789/").unwrap();
+        assert_eq!(fb_people.platform, Platform::Facebook);
+        assert_eq!(fb_people.normalized_url, "https://www.facebook.com/1000123456789/live");
+        assert_eq!(fb_people.streamer_slug, "fb_1000123456789");
+        assert_eq!(fb_people.default_display_name, "Nguyen-Van-A");
 
         let bg = parse_channel_url("https://www.bigo.tv/987654").unwrap();
         assert_eq!(bg.platform, Platform::Bigo);

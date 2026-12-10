@@ -27,12 +27,16 @@ export type Platform =
 
 export type EnginePreference = "auto" | "ytDlp" | "streamlink" | "directFfmpeg";
 
+export type RecordMode = "auto" | "askApproval";
+
 export type ResolutionCap = "1080p" | "720p" | "480p" | "360p";
 
 export type ChannelStatus =
   | "idle"
   | "monitoring"
   | "checking"
+  | "pendingApproval"
+  | "declinedLive"
   | "recording"
   | "graceWait"
   | "pausedByUser"
@@ -41,6 +45,7 @@ export type ChannelStatus =
   | "loginRequired"
   | "geoBlocked"
   | "diskFull"
+  | "storageFull"
   | "error";
 
 export interface PlatformSpec {
@@ -63,11 +68,13 @@ export interface Channel {
   enabled: boolean;
   resolutionOverride: ResolutionCap | null;
   engineOverride: EnginePreference | null;
+  recordModeOverride: RecordMode | null;
   status: ChannelStatus;
   statusDetail: string | null;
   activeSessionId: string | null;
   currentPart: number;
   recordingStartedAt: string | null;
+  liveDetectedAt: string | null;
   recordedBytes: number;
   recordedDurationSecs: number;
   resolvedResolution: string | null;
@@ -90,6 +97,106 @@ export interface RecordingEntry {
   resolution: string | null;
   startedAt: string;
   endedAt: string;
+  isEdited: boolean;
+}
+
+export interface EditorMediaInfo {
+  token: string;
+  filePath: string;
+  fileName: string;
+  durationSecs: number;
+  width: number;
+  height: number;
+  hasAudio: boolean;
+  vcodec: string | null;
+  fileSizeBytes: number;
+}
+
+export interface EditorImageInfo {
+  token: string;
+  filePath: string;
+  fileName: string;
+}
+
+export interface TrimSegment {
+  startSecs: number;
+  endSecs: number;
+}
+
+export interface EditorClipInput {
+  filePath: string;
+  recordingId: string | null;
+  segments: TrimSegment[];
+}
+
+export interface CropConfig {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type OverlayPosition =
+  | "topLeft"
+  | "topRight"
+  | "bottomLeft"
+  | "bottomRight"
+  | "center";
+
+export interface TextOverlayConfig {
+  enabled: boolean;
+  text: string;
+  position: OverlayPosition;
+  fontSize: number;
+  color: string;
+  opacity: number;
+}
+
+export interface LogoOverlayConfig {
+  enabled: boolean;
+  imagePath: string;
+  position: OverlayPosition;
+  widthPercent: number;
+  opacity: number;
+}
+
+export type ExportQuality = "high" | "balanced" | "light";
+
+export interface EditorExportRequest {
+  clips: EditorClipInput[];
+  crop: CropConfig | null;
+  rotateDeg: number;
+  flipH: boolean;
+  flipV: boolean;
+  speed: number;
+  volume: number;
+  muted: boolean;
+  textOverlay: TextOverlayConfig | null;
+  logoOverlay: LogoOverlayConfig | null;
+  frameAccurate: boolean;
+  quality: ExportQuality;
+  outputDir: string | null;
+  outputFileName: string;
+  addToLibrary: boolean;
+  deleteSourcesAfter: boolean;
+}
+
+export interface EditorExportProgress {
+  jobId: string;
+  percent: number;
+  statusText: string;
+  mode: "fastCopy" | "reencode" | string;
+}
+
+export interface EditorExportResult {
+  outputPath: string;
+  fileName: string;
+  durationSecs: number;
+  fileSizeBytes: number;
+  resolution: string | null;
+  usedFastCopy: boolean;
+  recording: RecordingEntry | null;
+  deletedSources: number;
 }
 
 export interface PlatformConfig {
@@ -106,10 +213,14 @@ export interface AppSettings {
   gracePeriodSecs: number;
   maxConcurrentRecordings: number;
   minFreeDiskGb: number;
+  maxFolderSizeGb: number;
   minimizeToTray: boolean;
   discreetMode: boolean;
   autoStart: boolean;
   globalMonitoringPaused: boolean;
+  defaultRecordMode: RecordMode;
+  alertMaskDetails: boolean;
+  alertSoundEnabled: boolean;
   ffmpegPathOverride: string | null;
   ytdlpPathOverride: string | null;
   streamlinkPathOverride: string | null;
@@ -128,6 +239,7 @@ export interface EngineStatus {
   streamlinkVersion: string | null;
   diskFreeBytes: number;
   diskTotalBytes: number;
+  saveDirUsedBytes: number;
 }
 
 export interface BulkAddResult {

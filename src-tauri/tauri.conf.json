@@ -18,7 +18,22 @@
         "height": 760,
         "minWidth": 920,
         "minHeight": 620,
-        "resizable": true
+        "resizable": true,
+        "visible": false
+      },
+      {
+        "label": "live-alert",
+        "title": "StreamVault Alert",
+        "url": "index.html",
+        "width": 380,
+        "height": 260,
+        "resizable": false,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
+        "focus": false,
+        "shadow": true
       }
     ],
     "security": {

@@ -210,6 +210,40 @@ impl EnginePreference {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub enum RecordMode {
+    Auto,
+    AskApproval,
+}
+
+impl Default for RecordMode {
+    fn default() -> Self {
+        RecordMode::AskApproval
+    }
+}
+
+impl RecordMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RecordMode::Auto => "auto",
+            RecordMode::AskApproval => "askApproval",
+        }
+    }
+
+    pub fn from_str_opt(s: Option<&str>) -> Option<Self> {
+        match s {
+            Some("auto") => Some(RecordMode::Auto),
+            Some("askApproval") => Some(RecordMode::AskApproval),
+            _ => None,
+        }
+    }
+}
+
+fn default_record_mode() -> RecordMode {
+    RecordMode::AskApproval
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum ResolutionCap {
     #[serde(rename = "1080p")]
     P1080,
@@ -257,6 +291,8 @@ pub enum ChannelStatus {
     Idle,
     Monitoring,
     Checking,
+    PendingApproval,
+    DeclinedLive,
     Recording,
     GraceWait,
     PausedByUser,
@@ -265,6 +301,7 @@ pub enum ChannelStatus {
     LoginRequired,
     GeoBlocked,
     DiskFull,
+    StorageFull,
     Error,
 }
 
@@ -274,6 +311,8 @@ impl ChannelStatus {
             ChannelStatus::Idle => "idle",
             ChannelStatus::Monitoring => "monitoring",
             ChannelStatus::Checking => "checking",
+            ChannelStatus::PendingApproval => "pendingApproval",
+            ChannelStatus::DeclinedLive => "declinedLive",
             ChannelStatus::Recording => "recording",
             ChannelStatus::GraceWait => "graceWait",
             ChannelStatus::PausedByUser => "pausedByUser",
@@ -282,6 +321,7 @@ impl ChannelStatus {
             ChannelStatus::LoginRequired => "loginRequired",
             ChannelStatus::GeoBlocked => "geoBlocked",
             ChannelStatus::DiskFull => "diskFull",
+            ChannelStatus::StorageFull => "storageFull",
             ChannelStatus::Error => "error",
         }
     }
@@ -291,6 +331,8 @@ impl ChannelStatus {
             "idle" => ChannelStatus::Idle,
             "monitoring" => ChannelStatus::Monitoring,
             "checking" => ChannelStatus::Checking,
+            "pendingApproval" => ChannelStatus::PendingApproval,
+            "declinedLive" => ChannelStatus::DeclinedLive,
             "recording" => ChannelStatus::Recording,
             "graceWait" => ChannelStatus::GraceWait,
             "pausedByUser" => ChannelStatus::PausedByUser,
@@ -299,6 +341,7 @@ impl ChannelStatus {
             "loginRequired" => ChannelStatus::LoginRequired,
             "geoBlocked" => ChannelStatus::GeoBlocked,
             "diskFull" => ChannelStatus::DiskFull,
+            "storageFull" => ChannelStatus::StorageFull,
             "error" => ChannelStatus::Error,
             _ => ChannelStatus::Idle,
         }
@@ -330,11 +373,15 @@ pub struct Channel {
     pub resolution_override: Option<ResolutionCap>,
     #[serde(default)]
     pub engine_override: Option<EnginePreference>,
+    #[serde(default)]
+    pub record_mode_override: Option<RecordMode>,
     pub status: ChannelStatus,
     pub status_detail: Option<String>,
     pub active_session_id: Option<String>,
     pub current_part: u32,
     pub recording_started_at: Option<String>,
+    #[serde(default)]
+    pub live_detected_at: Option<String>,
     pub recorded_bytes: u64,
     pub recorded_duration_secs: u64,
     pub resolved_resolution: Option<String>,
@@ -359,6 +406,8 @@ pub struct RecordingEntry {
     pub resolution: Option<String>,
     pub started_at: String,
     pub ended_at: String,
+    #[serde(default)]
+    pub is_edited: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -392,10 +441,18 @@ pub struct AppSettings {
     pub grace_period_secs: u64,
     pub max_concurrent_recordings: u32,
     pub min_free_disk_gb: u64,
+    #[serde(default)]
+    pub max_folder_size_gb: u64,
     pub minimize_to_tray: bool,
     pub discreet_mode: bool,
     pub auto_start: bool,
     pub global_monitoring_paused: bool,
+    #[serde(default = "default_record_mode")]
+    pub default_record_mode: RecordMode,
+    #[serde(default)]
+    pub alert_mask_details: bool,
+    #[serde(default)]
+    pub alert_sound_enabled: bool,
     pub ffmpeg_path_override: Option<String>,
     pub ytdlp_path_override: Option<String>,
     #[serde(default)]
@@ -417,10 +474,14 @@ impl AppSettings {
             grace_period_secs: 240,
             max_concurrent_recordings: 5,
             min_free_disk_gb: 5,
+            max_folder_size_gb: 0,
             minimize_to_tray: true,
             discreet_mode: true,
             auto_start: false,
             global_monitoring_paused: false,
+            default_record_mode: RecordMode::AskApproval,
+            alert_mask_details: false,
+            alert_sound_enabled: false,
             ffmpeg_path_override: None,
             ytdlp_path_override: None,
             streamlink_path_override: None,
@@ -451,6 +512,8 @@ pub struct EngineStatus {
     pub streamlink_version: Option<String>,
     pub disk_free_bytes: u64,
     pub disk_total_bytes: u64,
+    #[serde(default)]
+    pub save_dir_used_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

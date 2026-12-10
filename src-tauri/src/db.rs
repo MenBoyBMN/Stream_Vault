@@ -1,5 +1,6 @@
 use crate::models::{
-    AppSettings, Channel, ChannelStatus, EnginePreference, Platform, RecordingEntry, ResolutionCap,
+    AppSettings, Channel, ChannelStatus, EnginePreference, Platform, RecordMode, RecordingEntry,
+    ResolutionCap,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
@@ -48,6 +49,7 @@ impl Database {
                 enabled INTEGER NOT NULL,
                 resolution_override TEXT,
                 engine_override TEXT,
+                record_mode_override TEXT,
                 status TEXT NOT NULL,
                 status_detail TEXT,
                 current_part INTEGER NOT NULL DEFAULT 0,
@@ -68,7 +70,8 @@ impl Database {
                 file_size_bytes INTEGER NOT NULL,
                 resolution TEXT,
                 started_at TEXT NOT NULL,
-                ended_at TEXT NOT NULL
+                ended_at TEXT NOT NULL,
+                is_edited INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS kv_settings (
@@ -79,21 +82,45 @@ impl Database {
         )
         .map_err(|e| format!("Lỗi tạo schema SQLite: {}", e))?;
 
-        // Safe migration for existing databases created before `engine_override` existed
-        let has_engine_col = {
+        // Safe migration for existing databases created before `engine_override` or `record_mode_override` existed
+        let cols = {
             let mut stmt = conn
                 .prepare("PRAGMA table_info(channels)")
                 .map_err(|e| e.to_string())?;
-            let cols: Vec<String> = stmt
+            let list: Vec<String> = stmt
                 .query_map([], |row| row.get::<_, String>(1))
                 .map_err(|e| e.to_string())?
                 .flatten()
                 .collect();
-            cols.iter().any(|c| c == "engine_override")
+            list
         };
-        if !has_engine_col {
+        if !cols.iter().any(|c| c == "engine_override") {
             conn.execute("ALTER TABLE channels ADD COLUMN engine_override TEXT", [])
                 .map_err(|e| format!("Lỗi nâng cấp schema channels: {}", e))?;
+        }
+        if !cols.iter().any(|c| c == "record_mode_override") {
+            conn.execute("ALTER TABLE channels ADD COLUMN record_mode_override TEXT", [])
+                .map_err(|e| format!("Lỗi nâng cấp schema channels (record_mode_override): {}", e))?;
+        }
+
+        // Safe migration for `recordings.is_edited`
+        let rec_cols = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(recordings)")
+                .map_err(|e| e.to_string())?;
+            let list: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .collect();
+            list
+        };
+        if !rec_cols.iter().any(|c| c == "is_edited") {
+            conn.execute(
+                "ALTER TABLE recordings ADD COLUMN is_edited INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| format!("Lỗi nâng cấp schema recordings (is_edited): {}", e))?;
         }
 
         Ok(())
@@ -144,7 +171,7 @@ impl Database {
         let mut stmt = conn
             .prepare(
                 "SELECT id, url, platform, streamer_slug, display_name, enabled, resolution_override,
-                        engine_override, status, status_detail, current_part, last_checked_at, created_at
+                        engine_override, record_mode_override, status, status_detail, current_part, last_checked_at, created_at
                  FROM channels
                  ORDER BY created_at ASC",
             )
@@ -155,7 +182,8 @@ impl Database {
                 let platform_str: String = row.get(2)?;
                 let res_opt: Option<String> = row.get(6)?;
                 let eng_opt: Option<String> = row.get(7)?;
-                let status_str: String = row.get(8)?;
+                let rec_mode_opt: Option<String> = row.get(8)?;
+                let status_str: String = row.get(9)?;
                 let enabled_i: i64 = row.get(5)?;
                 let stored_status = ChannelStatus::from_str_lossy(&status_str);
                 let startup_status = if enabled_i == 0 {
@@ -175,6 +203,7 @@ impl Database {
                     enabled: enabled_i != 0,
                     resolution_override: ResolutionCap::from_str_opt(res_opt.as_deref()),
                     engine_override: EnginePreference::from_str_opt(eng_opt.as_deref()),
+                    record_mode_override: RecordMode::from_str_opt(rec_mode_opt.as_deref()),
                     status: startup_status,
                     status_detail: if startup_status == ChannelStatus::PausedByUser {
                         Some("Đã tạm ngừng".to_string())
@@ -184,14 +213,15 @@ impl Database {
                         None
                     },
                     active_session_id: None,
-                    current_part: row.get::<_, u32>(10).unwrap_or(0),
+                    current_part: row.get::<_, u32>(11).unwrap_or(0),
                     recording_started_at: None,
+                    live_detected_at: None,
                     recorded_bytes: 0,
                     recorded_duration_secs: 0,
                     resolved_resolution: None,
                     grace_until: None,
-                    last_checked_at: row.get(11)?,
-                    created_at: row.get(12)?,
+                    last_checked_at: row.get(12)?,
+                    created_at: row.get(13)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -207,8 +237,8 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT INTO channels (id, url, platform, streamer_slug, display_name, enabled, resolution_override,
-                                   engine_override, status, status_detail, current_part, last_checked_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                                   engine_override, record_mode_override, status, status_detail, current_part, last_checked_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(id) DO UPDATE SET
                 url = excluded.url,
                 platform = excluded.platform,
@@ -217,6 +247,7 @@ impl Database {
                 enabled = excluded.enabled,
                 resolution_override = excluded.resolution_override,
                 engine_override = excluded.engine_override,
+                record_mode_override = excluded.record_mode_override,
                 status = excluded.status,
                 status_detail = excluded.status_detail,
                 current_part = excluded.current_part,
@@ -230,6 +261,7 @@ impl Database {
                 if ch.enabled { 1 } else { 0 },
                 ch.resolution_override.map(|r| r.as_str().to_string()),
                 ch.engine_override.map(|e| e.as_str().to_string()),
+                ch.record_mode_override.map(|m| m.as_str().to_string()),
                 ch.status.as_str(),
                 ch.status_detail,
                 ch.current_part,
@@ -253,8 +285,8 @@ impl Database {
         conn.execute(
             "INSERT INTO recordings (id, channel_id, channel_name, platform, streamer_slug,
                                      file_path, file_name, part_number, duration_secs,
-                                     file_size_bytes, resolution, started_at, ended_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                                     file_size_bytes, resolution, started_at, ended_at, is_edited)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 rec.id,
                 rec.channel_id,
@@ -269,6 +301,7 @@ impl Database {
                 rec.resolution,
                 rec.started_at,
                 rec.ended_at,
+                if rec.is_edited { 1 } else { 0 },
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -281,7 +314,7 @@ impl Database {
             .prepare(
                 "SELECT id, channel_id, channel_name, platform, streamer_slug,
                         file_path, file_name, part_number, duration_secs,
-                        file_size_bytes, resolution, started_at, ended_at
+                        file_size_bytes, resolution, started_at, ended_at, is_edited
                  FROM recordings
                  ORDER BY started_at DESC",
             )
@@ -290,6 +323,7 @@ impl Database {
         let rows = stmt
             .query_map([], |row| {
                 let platform_str: String = row.get(3)?;
+                let is_edited_i: i64 = row.get(13).unwrap_or(0);
                 Ok(RecordingEntry {
                     id: row.get(0)?,
                     channel_id: row.get(1)?,
@@ -304,6 +338,7 @@ impl Database {
                     resolution: row.get(10)?,
                     started_at: row.get(11)?,
                     ended_at: row.get(12)?,
+                    is_edited: is_edited_i != 0,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -320,11 +355,12 @@ impl Database {
         conn.query_row(
             "SELECT id, channel_id, channel_name, platform, streamer_slug,
                     file_path, file_name, part_number, duration_secs,
-                    file_size_bytes, resolution, started_at, ended_at
+                    file_size_bytes, resolution, started_at, ended_at, is_edited
              FROM recordings WHERE id = ?1",
             params![id],
             |row| {
                 let platform_str: String = row.get(3)?;
+                let is_edited_i: i64 = row.get(13).unwrap_or(0);
                 Ok(RecordingEntry {
                     id: row.get(0)?,
                     channel_id: row.get(1)?,
@@ -339,6 +375,7 @@ impl Database {
                     resolution: row.get(10)?,
                     started_at: row.get(11)?,
                     ended_at: row.get(12)?,
+                    is_edited: is_edited_i != 0,
                 })
             },
         )
@@ -378,11 +415,13 @@ mod tests {
             enabled: true,
             resolution_override: Some(ResolutionCap::P720),
             engine_override: Some(EnginePreference::Streamlink),
+            record_mode_override: Some(RecordMode::Auto),
             status: ChannelStatus::Monitoring,
             status_detail: None,
             active_session_id: None,
             current_part: 1,
             recording_started_at: None,
+            live_detected_at: None,
             recorded_bytes: 0,
             recorded_duration_secs: 0,
             resolved_resolution: None,
@@ -394,10 +433,11 @@ mod tests {
         let list = db.list_channels().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].engine_override, Some(EnginePreference::Streamlink));
+        assert_eq!(list[0].record_mode_override, Some(RecordMode::Auto));
     }
 
     #[test]
-    fn migrates_legacy_channels_table_without_engine_override() {
+    fn migrates_legacy_channels_table_without_engine_or_record_mode() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             r#"
@@ -428,5 +468,99 @@ mod tests {
         let channels = db.list_channels().unwrap();
         assert_eq!(channels.len(), 1);
         assert_eq!(channels[0].engine_override, None);
+        assert_eq!(channels[0].record_mode_override, None);
+    }
+
+    #[test]
+    fn loads_legacy_settings_json_with_approval_defaults() {
+        let db = Database::open_in_memory().unwrap();
+        let legacy_json = r#"{
+            "saveDir": "D:\\Videos\\Legacy",
+            "defaultResolution": "720p",
+            "pollIntervalSecs": 45,
+            "gracePeriodSecs": 240,
+            "maxConcurrentRecordings": 5,
+            "minFreeDiskGb": 5,
+            "minimizeToTray": true,
+            "discreetMode": true,
+            "autoStart": false,
+            "globalMonitoringPaused": false,
+            "ffmpegPathOverride": null,
+            "ytdlpPathOverride": null,
+            "streamlinkPathOverride": null,
+            "platforms": {}
+        }"#;
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO kv_settings (key, value) VALUES ('app_settings', ?1)",
+                params![legacy_json],
+            )
+            .unwrap();
+        }
+        let loaded = db.load_settings("fallback").unwrap();
+        assert_eq!(loaded.save_dir, "D:\\Videos\\Legacy");
+        assert_eq!(loaded.max_folder_size_gb, 0);
+        assert_eq!(loaded.default_record_mode, RecordMode::AskApproval);
+        assert!(!loaded.alert_mask_details);
+        assert!(!loaded.alert_sound_enabled);
+    }
+
+    #[test]
+    fn migrates_legacy_recordings_table_with_is_edited_and_round_trips() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE recordings (
+                id TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL,
+                channel_name TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                streamer_slug TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                part_number INTEGER NOT NULL,
+                duration_secs INTEGER NOT NULL,
+                file_size_bytes INTEGER NOT NULL,
+                resolution TEXT,
+                started_at TEXT NOT NULL,
+                ended_at TEXT NOT NULL
+            );
+            INSERT INTO recordings VALUES (
+                'rec1', 'ch1', 'Alpha', 'youtube', 'alpha', 'C:\\v\\a.mp4', 'a.mp4',
+                1, 120, 102400, '1080p', '2026-01-01T00:00:00Z', '2026-01-01T00:02:00Z'
+            );
+            "#,
+        )
+        .unwrap();
+
+        let db = Database {
+            conn: Mutex::new(conn),
+        };
+        db.init_schema().unwrap();
+
+        let list = db.list_recordings().unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(!list[0].is_edited);
+
+        let edited = RecordingEntry {
+            id: "rec2".into(),
+            channel_id: "ch1".into(),
+            channel_name: "Alpha".into(),
+            platform: Platform::YouTube,
+            streamer_slug: "alpha".into(),
+            file_path: "C:\\v\\Edited\\a_edit.mp4".into(),
+            file_name: "a_edit.mp4".into(),
+            part_number: 1,
+            duration_secs: 60,
+            file_size_bytes: 51200,
+            resolution: Some("1080p".into()),
+            started_at: "2026-01-02T00:00:00Z".into(),
+            ended_at: "2026-01-02T00:01:00Z".into(),
+            is_edited: true,
+        };
+        db.insert_recording(&edited).unwrap();
+        let fetched = db.get_recording("rec2").unwrap().unwrap();
+        assert!(fetched.is_edited);
     }
 }

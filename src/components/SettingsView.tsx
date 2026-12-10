@@ -1,11 +1,16 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
+  BellRing,
   CheckCircle2,
+  Cpu,
   Download,
   Folder,
+  Globe,
+  HardDrive,
   RefreshCw,
   Save,
+  Shield,
   XCircle,
 } from "lucide-react";
 import type {
@@ -14,14 +19,18 @@ import type {
   Platform,
   PlatformConfig,
   PlatformSpec,
+  RecordMode,
   ResolutionCap,
 } from "../types";
+import { formatBytes } from "../lib/format";
+import { ToggleSwitch } from "./ui/ToggleSwitch";
 
 interface SettingsViewProps {
   settings: AppSettings;
   engineStatus: EngineStatus;
   supportedPlatforms: PlatformSpec[];
   onSaveSettings: (s: AppSettings) => Promise<void>;
+  onToggleAutoStart: (enabled: boolean) => Promise<void>;
   onRefreshEngine: () => Promise<void>;
   onDownloadYtdlp: () => Promise<string>;
 }
@@ -38,6 +47,7 @@ export function SettingsView({
   engineStatus,
   supportedPlatforms,
   onSaveSettings,
+  onToggleAutoStart,
   onRefreshEngine,
   onDownloadYtdlp,
 }: SettingsViewProps) {
@@ -45,21 +55,50 @@ export function SettingsView({
   const [selectedPlatform, setSelectedPlatform] =
     useState<Platform>("chaturbate");
   const [saving, setSaving] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const [togglingAutoStart, setTogglingAutoStart] = useState(false);
+  const [savingToggleKey, setSavingToggleKey] = useState<string | null>(null);
   const [downloadingYtdlp, setDownloadingYtdlp] = useState(false);
   const [notice, setNotice] = useState<{
     type: "ok" | "err";
     text: string;
   } | null>(null);
 
+  const lastSyncedJsonRef = useRef<string>(JSON.stringify(settings));
+  const dirtyRef = useRef<boolean>(false);
+
+  const updateDraft = (updater: (prev: AppSettings) => AppSettings) => {
+    dirtyRef.current = true;
+    setDirty(true);
+    setDraft(updater);
+  };
+
   useEffect(() => {
-    setDraft(settings);
+    const nextJson = JSON.stringify(settings);
+    if (nextJson === lastSyncedJsonRef.current) return;
+    lastSyncedJsonRef.current = nextJson;
+
+    if (!dirtyRef.current) {
+      setDraft(settings);
+    } else {
+      // Preserve unsaved form edits while syncing externally mutated flags
+      setDraft((prev) => ({
+        ...prev,
+        autoStart: settings.autoStart,
+        globalMonitoringPaused: settings.globalMonitoringPaused,
+        alertMaskDetails: settings.alertMaskDetails,
+        alertSoundEnabled: settings.alertSoundEnabled,
+        minimizeToTray: settings.minimizeToTray,
+        discreetMode: settings.discreetMode,
+      }));
+    }
   }, [settings]);
 
   const currentPlatCfg: PlatformConfig =
     draft.platforms[selectedPlatform] ?? DEFAULT_PLAT_CFG;
 
   const updatePlatCfg = (patch: Partial<PlatformConfig>) => {
-    setDraft((prev) => ({
+    updateDraft((prev) => ({
       ...prev,
       platforms: {
         ...prev.platforms,
@@ -79,7 +118,7 @@ export function SettingsView({
       title: "Chọn thư mục lưu video livestream",
     });
     if (typeof selected === "string") {
-      setDraft((prev) => ({ ...prev, saveDir: selected }));
+      updateDraft((prev) => ({ ...prev, saveDir: selected }));
     }
   };
 
@@ -101,6 +140,9 @@ export function SettingsView({
     setNotice(null);
     try {
       await onSaveSettings(draft);
+      lastSyncedJsonRef.current = JSON.stringify(draft);
+      dirtyRef.current = false;
+      setDirty(false);
       setNotice({ type: "ok", text: "Đã lưu cấu hình thành công." });
     } catch (err) {
       setNotice({
@@ -109,6 +151,62 @@ export function SettingsView({
       });
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleImmediateToggle = async (
+    key:
+      | "alertMaskDetails"
+      | "alertSoundEnabled"
+      | "minimizeToTray"
+      | "discreetMode",
+    enabled: boolean
+  ) => {
+    const prevValue = draft[key];
+    setDraft((p) => ({ ...p, [key]: enabled }));
+    setSavingToggleKey(key);
+    setNotice(null);
+
+    const payload: AppSettings = dirtyRef.current
+      ? { ...settings, [key]: enabled }
+      : { ...draft, [key]: enabled };
+
+    try {
+      lastSyncedJsonRef.current = JSON.stringify(payload);
+      await onSaveSettings(payload);
+    } catch (err) {
+      setDraft((p) => ({ ...p, [key]: prevValue }));
+      lastSyncedJsonRef.current = JSON.stringify(settings);
+      setNotice({
+        type: "err",
+        text: typeof err === "string" ? err : String(err),
+      });
+    } finally {
+      setSavingToggleKey(null);
+    }
+  };
+
+  const handleToggleAutoStart = async (enabled: boolean) => {
+    const prev = draft.autoStart;
+    setDraft((p) => ({ ...p, autoStart: enabled }));
+    setTogglingAutoStart(true);
+    setNotice(null);
+    try {
+      await onToggleAutoStart(enabled);
+      setNotice({
+        type: "ok",
+        text: enabled
+          ? "Đã bật khởi động ngầm cùng Windows. Khi mở máy, app sẽ chạy ẩn và chỉ hiện biểu tượng ở khay hệ thống (System Tray)."
+          : "Đã tắt tự khởi động cùng Windows.",
+      });
+    } catch (err) {
+      setDraft((p) => ({ ...p, autoStart: prev }));
+      setNotice({
+        type: "err",
+        text: typeof err === "string" ? err : String(err),
+      });
+    } finally {
+      setTogglingAutoStart(false);
     }
   };
 
@@ -134,13 +232,14 @@ export function SettingsView({
   const selectedSpec = supportedPlatforms.find((p) => p.id === selectedPlatform);
 
   return (
-    <form onSubmit={handleSave} className="space-y-6 max-w-4xl">
-      <div className="flex items-center justify-between gap-4">
+    <form onSubmit={handleSave} className="space-y-5 w-full">
+      {/* Header */}
+      <div className="flex items-center justify-between gap-4 flex-wrap">
         <div>
-          <h1 className="text-xl font-semibold text-slate-100">
+          <h1 className="text-xl font-semibold tracking-tight text-zinc-50">
             Cài đặt hệ thống
           </h1>
-          <p className="text-xs text-slate-400 mt-0.5">
+          <p className="text-xs text-zinc-400 mt-1">
             Tùy chỉnh thư mục lưu, cơ chế theo dõi đa nền tảng, Cookie trình duyệt, Proxy và công cụ ghi luồng.
           </p>
         </div>
@@ -148,19 +247,29 @@ export function SettingsView({
         <button
           type="submit"
           disabled={saving}
-          className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-sm font-medium text-white cursor-pointer"
+          className={`flex items-center gap-1.5 px-4 py-2 rounded-lg disabled:opacity-50 text-xs font-semibold text-white transition-colors cursor-pointer shrink-0 ${
+            dirty
+              ? "bg-amber-600 hover:bg-amber-500 shadow-[0_1px_12px_rgba(217,119,6,0.35)]"
+              : "bg-teal-600 hover:bg-teal-500 shadow-[0_1px_12px_rgba(20,184,166,0.28)]"
+          }`}
         >
           <Save className="w-4 h-4" />
-          <span>{saving ? "Đang lưu..." : "Lưu cài đặt"}</span>
+          <span>
+            {saving
+              ? "Đang lưu..."
+              : dirty
+              ? "Lưu thay đổi"
+              : "Lưu cài đặt"}
+          </span>
         </button>
       </div>
 
       {notice && (
         <div
-          className={`px-4 py-2.5 rounded-lg border text-xs ${
+          className={`px-4 py-2.5 rounded-xl border text-xs ${
             notice.type === "ok"
-              ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300"
-              : "bg-rose-500/15 border-rose-500/30 text-rose-300"
+              ? "bg-emerald-500/12 border-emerald-500/30 text-emerald-300"
+              : "bg-rose-500/12 border-rose-500/30 text-rose-300"
           }`}
         >
           {notice.text}
@@ -168,16 +277,27 @@ export function SettingsView({
       )}
 
       {/* Engine Status Panel */}
-      <section className="rounded-xl bg-slate-900/90 border border-slate-800 p-5 space-y-4">
-        <div className="flex items-center justify-between flex-wrap gap-2">
-          <h2 className="text-sm font-semibold text-slate-100">
-            Công cụ bắt luồng & Ghi hình (yt-dlp / Streamlink / FFmpeg)
-          </h2>
+      <section className="rounded-xl sv-card p-5 space-y-4">
+        <div className="flex items-center justify-between flex-wrap gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-teal-500/12 border border-teal-500/25 flex items-center justify-center text-teal-400">
+              <Cpu className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-100">
+                Công cụ bắt luồng & Ghi hình
+              </h2>
+              <p className="text-[11px] text-zinc-400">
+                yt-dlp, FFmpeg và Streamlink dùng để phân giải & ghi luồng HLS/RTMP.
+              </p>
+            </div>
+          </div>
+
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={onRefreshEngine}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-xs text-zinc-200 transition-colors cursor-pointer"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               <span>Kiểm tra lại</span>
@@ -186,7 +306,7 @@ export function SettingsView({
               type="button"
               disabled={downloadingYtdlp}
               onClick={handleDownloadYtdlp}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-xs font-medium text-white cursor-pointer"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-xs font-medium text-white transition-colors cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
               <span>
@@ -201,57 +321,72 @@ export function SettingsView({
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-          <div className="rounded-lg bg-slate-950/70 border border-slate-800 p-3 flex items-start gap-2.5">
+          <div className="rounded-xl sv-well p-3.5 flex items-start gap-2.5">
             {engineStatus.ytdlpAvailable ? (
               <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
             ) : (
               <XCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
             )}
             <div className="min-w-0">
-              <div className="font-medium text-slate-200">
-                yt-dlp{" "}
-                {engineStatus.ytdlpVersion
-                  ? `(${engineStatus.ytdlpVersion})`
-                  : "(Chưa cài)"}
+              <div className="font-semibold text-zinc-100 flex items-center gap-1.5 flex-wrap">
+                <span>yt-dlp</span>
+                <span
+                  className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                    engineStatus.ytdlpAvailable
+                      ? "bg-emerald-500/12 text-emerald-300"
+                      : "bg-rose-500/12 text-rose-300"
+                  }`}
+                >
+                  {engineStatus.ytdlpVersion ?? "Chưa cài"}
+                </span>
               </div>
-              <div className="text-[11px] text-slate-500 truncate mt-0.5">
+              <div className="text-[11px] font-mono text-zinc-500 truncate mt-1">
                 {engineStatus.ytdlpPath ?? "Bấm 'Tải yt-dlp.exe tự động'"}
               </div>
             </div>
           </div>
 
-          <div className="rounded-lg bg-slate-950/70 border border-slate-800 p-3 flex items-start gap-2.5">
+          <div className="rounded-xl sv-well p-3.5 flex items-start gap-2.5">
             {engineStatus.ffmpegAvailable ? (
               <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
             ) : (
               <XCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
             )}
             <div className="min-w-0">
-              <div className="font-medium text-slate-200">
-                FFmpeg {engineStatus.ffmpegAvailable ? "(Sẵn sàng)" : "(Thiếu)"}
+              <div className="font-semibold text-zinc-100 flex items-center gap-1.5">
+                <span>FFmpeg</span>
+                <span
+                  className={`text-[10px] px-1.5 py-0.5 rounded ${
+                    engineStatus.ffmpegAvailable
+                      ? "bg-emerald-500/12 text-emerald-300"
+                      : "bg-rose-500/12 text-rose-300"
+                  }`}
+                >
+                  {engineStatus.ffmpegAvailable ? "Sẵn sàng" : "Thiếu"}
+                </span>
               </div>
-              <div className="text-[11px] text-slate-500 truncate mt-0.5">
+              <div className="text-[11px] font-mono text-zinc-500 truncate mt-1">
                 {engineStatus.ffmpegPath ?? "Chưa tìm thấy ffmpeg.exe"}
               </div>
             </div>
           </div>
 
-          <div className="rounded-lg bg-slate-950/70 border border-slate-800 p-3 flex items-start gap-2.5">
+          <div className="rounded-xl sv-well p-3.5 flex items-start gap-2.5">
             {engineStatus.streamlinkAvailable ? (
               <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
             ) : (
-              <XCircle className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" />
+              <XCircle className="w-4 h-4 text-zinc-500 shrink-0 mt-0.5" />
             )}
             <div className="min-w-0">
-              <div className="font-medium text-slate-200">
-                Streamlink{" "}
-                {engineStatus.streamlinkVersion
-                  ? `(${engineStatus.streamlinkVersion})`
-                  : "(Tùy chọn)"}
+              <div className="font-semibold text-zinc-100 flex items-center gap-1.5 flex-wrap">
+                <span>Streamlink</span>
+                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.05] text-zinc-400">
+                  {engineStatus.streamlinkVersion ?? "Tùy chọn"}
+                </span>
               </div>
-              <div className="text-[11px] text-slate-500 truncate mt-0.5">
+              <div className="text-[11px] font-mono text-zinc-500 truncate mt-1">
                 {engineStatus.streamlinkPath ??
-                  "Chưa cài trên máy (dự phòng cho Trovo/Twitch)"}
+                  "Dự phòng cho Trovo / Twitch"}
               </div>
             </div>
           </div>
@@ -259,13 +394,23 @@ export function SettingsView({
       </section>
 
       {/* General Recording Settings */}
-      <section className="rounded-xl bg-slate-900/90 border border-slate-800 p-5 space-y-4">
-        <h2 className="text-sm font-semibold text-slate-100">
-          Lưu trữ & Chất lượng quay
-        </h2>
+      <section className="rounded-xl sv-card p-5 space-y-4">
+        <div className="flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-lg bg-sky-500/12 border border-sky-500/25 flex items-center justify-center text-sky-400">
+            <HardDrive className="w-4 h-4" />
+          </div>
+          <div>
+            <h2 className="text-sm font-semibold text-zinc-100">
+              Lưu trữ & Chất lượng quay
+            </h2>
+            <p className="text-[11px] text-zinc-400">
+              Thiết lập thư mục đích, độ phân giải mặc định và ngưỡng bảo vệ ổ cứng.
+            </p>
+          </div>
+        </div>
 
         <div>
-          <label className="block text-xs font-medium text-slate-300 mb-1.5">
+          <label className="block text-xs font-medium text-zinc-300 mb-1.5">
             Thư mục lưu video
           </label>
           <div className="flex gap-2">
@@ -273,16 +418,16 @@ export function SettingsView({
               type="text"
               value={draft.saveDir}
               onChange={(e) =>
-                setDraft((p) => ({ ...p, saveDir: e.target.value }))
+                updateDraft((p) => ({ ...p, saveDir: e.target.value }))
               }
-              className="flex-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100 font-mono"
+              className="flex-1 px-3 py-2 rounded-lg sv-input text-xs font-mono"
             />
             <button
               type="button"
               onClick={pickSaveDir}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer"
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-xs text-zinc-200 transition-colors cursor-pointer shrink-0"
             >
-              <Folder className="w-3.5 h-3.5" />
+              <Folder className="w-3.5 h-3.5 text-teal-400" />
               <span>Chọn thư mục</span>
             </button>
           </div>
@@ -290,18 +435,18 @@ export function SettingsView({
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1.5">
+            <label className="block text-xs font-medium text-zinc-300 mb-1.5">
               Độ phân giải mặc định
             </label>
             <select
               value={draft.defaultResolution}
               onChange={(e) =>
-                setDraft((p) => ({
+                updateDraft((p) => ({
                   ...p,
                   defaultResolution: e.target.value as ResolutionCap,
                 }))
               }
-              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100"
+              className="w-full px-3 py-2 rounded-lg sv-input text-xs cursor-pointer"
             >
               <option value="1080p">Tối đa 1080p (Full HD)</option>
               <option value="720p">Tối đa 720p (HD)</option>
@@ -311,7 +456,7 @@ export function SettingsView({
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1.5">
+            <label className="block text-xs font-medium text-zinc-300 mb-1.5">
               Chu kỳ kiểm tra live (giây)
             </label>
             <input
@@ -320,18 +465,18 @@ export function SettingsView({
               max={3600}
               value={draft.pollIntervalSecs}
               onChange={(e) =>
-                setDraft((p) => ({
+                updateDraft((p) => ({
                   ...p,
                   pollIntervalSecs: Number(e.target.value) || 45,
                 }))
               }
-              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100"
+              className="w-full px-3 py-2 rounded-lg sv-input text-xs font-mono tabular-nums"
             />
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1.5">
-              Chờ nối lại khi rớt/away ngắn (giây)
+            <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+              Chờ nối lại khi rớt/away (giây)
             </label>
             <input
               type="number"
@@ -339,17 +484,17 @@ export function SettingsView({
               max={1800}
               value={draft.gracePeriodSecs}
               onChange={(e) =>
-                setDraft((p) => ({
+                updateDraft((p) => ({
                   ...p,
                   gracePeriodSecs: Number(e.target.value) || 240,
                 }))
               }
-              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100"
+              className="w-full px-3 py-2 rounded-lg sv-input text-xs font-mono tabular-nums"
             />
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1.5">
+            <label className="block text-xs font-medium text-zinc-300 mb-1.5">
               Số kênh quay song song tối đa (1–20)
             </label>
             <input
@@ -358,17 +503,17 @@ export function SettingsView({
               max={20}
               value={draft.maxConcurrentRecordings}
               onChange={(e) =>
-                setDraft((p) => ({
+                updateDraft((p) => ({
                   ...p,
                   maxConcurrentRecordings: Number(e.target.value) || 5,
                 }))
               }
-              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100"
+              className="w-full px-3 py-2 rounded-lg sv-input text-xs font-mono tabular-nums"
             />
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1.5">
+            <label className="block text-xs font-medium text-zinc-300 mb-1.5">
               Dừng an toàn khi ổ đĩa dưới (GB)
             </label>
             <input
@@ -377,97 +522,241 @@ export function SettingsView({
               max={500}
               value={draft.minFreeDiskGb}
               onChange={(e) =>
-                setDraft((p) => ({
+                updateDraft((p) => ({
                   ...p,
                   minFreeDiskGb: Number(e.target.value) || 5,
                 }))
               }
-              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100"
+              className="w-full px-3 py-2 rounded-lg sv-input text-xs font-mono tabular-nums"
             />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+              Dung lượng thư mục tối đa (GB)
+            </label>
+            <input
+              type="number"
+              min={0}
+              max={100000}
+              value={draft.maxFolderSizeGb}
+              onChange={(e) => {
+                const raw = Number(e.target.value);
+                const val = Number.isFinite(raw)
+                  ? Math.max(0, Math.min(100000, Math.floor(raw)))
+                  : 0;
+                updateDraft((p) => ({
+                  ...p,
+                  maxFolderSizeGb: val,
+                }));
+              }}
+              className="w-full px-3 py-2 rounded-lg sv-input text-xs font-mono tabular-nums"
+            />
+            {(() => {
+              const limitBytes =
+                draft.maxFolderSizeGb > 0
+                  ? draft.maxFolderSizeGb * 1024 * 1024 * 1024
+                  : 0;
+              const isOver =
+                limitBytes > 0 && engineStatus.saveDirUsedBytes > limitBytes;
+              return (
+                <p
+                  className={`mt-1 text-[11px] font-mono tabular-nums ${
+                    isOver ? "text-rose-400" : "text-zinc-500"
+                  }`}
+                >
+                  Đang dùng: {formatBytes(engineStatus.saveDirUsedBytes)}
+                  {draft.maxFolderSizeGb > 0
+                    ? ` / ${draft.maxFolderSizeGb} GB${isOver ? " (Quá tải)" : ""}`
+                    : " (0 = không giới hạn)"}
+                </p>
+              );
+            })()}
           </div>
         </div>
       </section>
 
-      {/* Discreet & Tray Behavior */}
-      <section className="rounded-xl bg-slate-900/90 border border-slate-800 p-5 space-y-3">
-        <h2 className="text-sm font-semibold text-slate-100">
-          Chạy ngầm & Quyền riêng tư
-        </h2>
-
-        <label className="flex items-center justify-between py-1.5 cursor-pointer">
+      {/* Approval & Live Notification Settings */}
+      <section className="rounded-xl sv-card p-5 space-y-4">
+        <div className="flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-lg bg-amber-500/12 border border-amber-500/25 flex items-center justify-center text-amber-400">
+            <BellRing className="w-4 h-4" />
+          </div>
           <div>
-            <div className="text-xs font-medium text-slate-200">
+            <h2 className="text-sm font-semibold text-zinc-100">
+              Xét duyệt ghi hình & Thông báo live
+            </h2>
+            <p className="text-[11px] text-zinc-400">
+              Chọn hành động mặc định khi phát hiện kênh bật livestream và cách hiển thị popup góc màn hình.
+            </p>
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+            Chế độ mặc định khi phát hiện livestream
+          </label>
+          <select
+            value={draft.defaultRecordMode}
+            onChange={(e) =>
+              updateDraft((p) => ({
+                ...p,
+                defaultRecordMode: e.target.value as RecordMode,
+              }))
+            }
+            className="w-full max-w-md px-3 py-2 rounded-lg sv-input text-xs cursor-pointer"
+          >
+            <option value="askApproval">
+              Hỏi duyệt trước khi ghi hình (Khuyên dùng)
+            </option>
+            <option value="auto">Tự động ghi hình ngay</option>
+          </select>
+        </div>
+
+        <div className="flex items-center justify-between gap-4 pt-3 border-t border-white/[0.06]">
+          <div>
+            <div className="text-xs font-medium text-zinc-200">
+              Ẩn tên kênh & nền tảng trên popup góc màn hình
+            </div>
+            <div className="text-[11px] text-zinc-400 mt-0.5">
+              Popup chỉ hiện thông báo trung tính ("Kênh đang hoạt động #1"), bảo mật hơn khi có người xung quanh.
+            </div>
+          </div>
+          <ToggleSwitch
+            disabled={savingToggleKey === "alertMaskDetails"}
+            checked={draft.alertMaskDetails}
+            onChange={(checked) =>
+              handleImmediateToggle("alertMaskDetails", checked)
+            }
+            ariaLabel="Ẩn tên kênh trên popup"
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-4 pt-3 border-t border-white/[0.06]">
+          <div>
+            <div className="text-xs font-medium text-zinc-200">
+              Phát âm thanh báo nhẹ khi phát hiện kênh live
+            </div>
+            <div className="text-[11px] text-zinc-400 mt-0.5">
+              Phát tiếng chuông ngắn nhẹ nhàng mỗi khi có kênh mới chuyển sang chờ duyệt.
+            </div>
+          </div>
+          <ToggleSwitch
+            disabled={savingToggleKey === "alertSoundEnabled"}
+            checked={draft.alertSoundEnabled}
+            onChange={(checked) =>
+              handleImmediateToggle("alertSoundEnabled", checked)
+            }
+            ariaLabel="Phát âm thanh báo nhẹ"
+          />
+        </div>
+      </section>
+
+      {/* Discreet & Tray Behavior */}
+      <section className="rounded-xl sv-card p-5 space-y-3.5">
+        <div className="flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-lg bg-emerald-500/12 border border-emerald-500/25 flex items-center justify-center text-emerald-400">
+            <Shield className="w-4 h-4" />
+          </div>
+          <div>
+            <h2 className="text-sm font-semibold text-zinc-100">
+              Chạy ngầm & Quyền riêng tư
+            </h2>
+            <p className="text-[11px] text-zinc-400">
+              Kiểm soát System Tray, chế độ kín đáo và tự khởi động cùng Windows.
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-4 pt-2">
+          <div>
+            <div className="text-xs font-medium text-zinc-200">
               Thu nhỏ xuống khay hệ thống (System Tray) khi bấm X đóng cửa sổ
             </div>
-            <div className="text-[11px] text-slate-400">
+            <div className="text-[11px] text-zinc-400 mt-0.5">
               App vẫn tiếp tục theo dõi và quay ngầm ở khay đồng hồ Windows.
             </div>
           </div>
-          <input
-            type="checkbox"
+          <ToggleSwitch
+            disabled={savingToggleKey === "minimizeToTray"}
             checked={draft.minimizeToTray}
-            onChange={(e) =>
-              setDraft((p) => ({ ...p, minimizeToTray: e.target.checked }))
+            onChange={(checked) =>
+              handleImmediateToggle("minimizeToTray", checked)
             }
-            className="w-4 h-4 accent-teal-500"
+            ariaLabel="Thu nhỏ xuống khay hệ thống"
           />
-        </label>
+        </div>
 
-        <label className="flex items-center justify-between py-1.5 border-t border-slate-800/70 pt-3 cursor-pointer">
+        <div className="flex items-center justify-between gap-4 pt-3 border-t border-white/[0.06]">
           <div>
-            <div className="text-xs font-medium text-slate-200">
+            <div className="text-xs font-medium text-zinc-200">
               Chế độ kín đáo mặc định (tắt tiếng khi mở cửa sổ Xem)
             </div>
-            <div className="text-[11px] text-slate-400">
-              Cửa sổ Xem và trình phát thư viện luôn tắt âm thanh ban đầu, không hiện thông báo nổi.
+            <div className="text-[11px] text-zinc-400 mt-0.5">
+              Cửa sổ Xem và trình phát thư viện luôn tắt âm thanh ban đầu khi mở.
             </div>
           </div>
-          <input
-            type="checkbox"
+          <ToggleSwitch
+            disabled={savingToggleKey === "discreetMode"}
             checked={draft.discreetMode}
-            onChange={(e) =>
-              setDraft((p) => ({ ...p, discreetMode: e.target.checked }))
+            onChange={(checked) =>
+              handleImmediateToggle("discreetMode", checked)
             }
-            className="w-4 h-4 accent-teal-500"
+            ariaLabel="Chế độ kín đáo mặc định"
           />
-        </label>
+        </div>
 
-        <label className="flex items-center justify-between py-1.5 border-t border-slate-800/70 pt-3 cursor-pointer">
+        <div className="flex items-center justify-between gap-4 pt-3 border-t border-white/[0.06]">
           <div>
-            <div className="text-xs font-medium text-slate-200">
-              Tự khởi động ngầm cùng Windows
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-medium text-zinc-200">
+                Khởi động ngầm cùng Windows (chỉ hiện icon khay hệ thống)
+              </span>
+              <span
+                className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
+                  draft.autoStart
+                    ? "bg-teal-500/15 text-teal-300 border border-teal-500/30"
+                    : "bg-white/[0.05] text-zinc-400 border border-white/[0.08]"
+                }`}
+              >
+                {draft.autoStart ? "Đang bật" : "Đang tắt"}
+              </span>
             </div>
-            <div className="text-[11px] text-slate-400">
-              Mở sẵn ở System Tray ngay khi bật máy để không bỏ lỡ đầu buổi live.
+            <div className="text-[11px] text-zinc-400 mt-0.5">
+              Khi mở máy lên, app chạy ẩn dưới nền và chỉ hiện biểu tượng ở System Tray. Áp dụng ngay khi gạt nút.
             </div>
           </div>
-          <input
-            type="checkbox"
+          <ToggleSwitch
+            disabled={togglingAutoStart}
             checked={draft.autoStart}
-            onChange={(e) =>
-              setDraft((p) => ({ ...p, autoStart: e.target.checked }))
-            }
-            className="w-4 h-4 accent-teal-500"
+            onChange={handleToggleAutoStart}
+            ariaLabel="Khởi động ngầm cùng Windows"
           />
-        </label>
+        </div>
       </section>
 
       {/* Platform Cookies, Browser Cookies, Impersonation & Proxy */}
-      <section className="rounded-xl bg-slate-900/90 border border-slate-800 p-5 space-y-4">
+      <section className="rounded-xl sv-card p-5 space-y-4">
         <div className="flex items-center justify-between flex-wrap gap-3">
-          <div>
-            <h2 className="text-sm font-semibold text-slate-100">
-              Cấu hình riêng theo từng nền tảng (Cookie, Proxy, TLS)
-            </h2>
-            <p className="text-[11px] text-slate-400 mt-0.5">
-              Hữu ích cho TikTok, Facebook, Instagram, Douyin, YouTube hội viên hoặc nền tảng chặn vùng.
-            </p>
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-violet-500/12 border border-violet-500/25 flex items-center justify-center text-violet-400">
+              <Globe className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-100">
+                Cấu hình riêng theo từng nền tảng
+              </h2>
+              <p className="text-[11px] text-zinc-400">
+                Cookie trình duyệt, Proxy và giả lập TLS cho TikTok, Facebook, Douyin, YouTube...
+              </p>
+            </div>
           </div>
 
           <select
+            aria-label="Chọn nền tảng cần cấu hình"
             value={selectedPlatform}
             onChange={(e) => setSelectedPlatform(e.target.value as Platform)}
-            className="px-3 py-1.5 rounded-lg bg-slate-950 border border-teal-500/40 text-xs font-medium text-teal-200 focus:outline-none focus:border-teal-400"
+            className="px-3 py-1.5 rounded-lg bg-teal-500/10 border border-teal-500/35 text-xs font-medium text-teal-200 cursor-pointer focus:border-teal-400"
           >
             {supportedPlatforms.map((p) => (
               <option key={p.id} value={p.id}>
@@ -477,20 +766,24 @@ export function SettingsView({
           </select>
         </div>
 
-        <div className="rounded-lg bg-slate-950/60 border border-slate-800 p-4 space-y-3.5">
+        <div className="rounded-xl sv-well p-4 space-y-4">
           {selectedSpec && (
-            <div className="text-[11px] text-slate-400 flex items-center justify-between flex-wrap gap-2">
+            <div className="text-[11px] text-zinc-400 flex items-center justify-between flex-wrap gap-2 pb-2 border-b border-white/[0.06]">
               <span>
                 Ví dụ URL:{" "}
-                <code className="text-slate-300">{selectedSpec.urlExample}</code>
+                <code className="text-zinc-200 font-mono">
+                  {selectedSpec.urlExample}
+                </code>
               </span>
-              <span>Chu kỳ quét tối thiểu: {selectedSpec.minPollSecs}s</span>
+              <span className="font-mono tabular-nums">
+                Quét tối thiểu: {selectedSpec.minPollSecs}s
+              </span>
             </div>
           )}
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1">
+              <label className="block text-xs font-medium text-zinc-300 mb-1.5">
                 Đọc Cookie tự động từ trình duyệt
               </label>
               <select
@@ -500,7 +793,7 @@ export function SettingsView({
                     cookiesFromBrowser: e.target.value || null,
                   })
                 }
-                className="w-full px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-200"
+                className="w-full px-3 py-2 rounded-lg sv-input text-xs cursor-pointer"
               >
                 <option value="">Không dùng (chỉ dùng cookies.txt nếu có)</option>
                 <option value="chrome">Google Chrome</option>
@@ -511,7 +804,7 @@ export function SettingsView({
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1">
+              <label className="block text-xs font-medium text-zinc-300 mb-1.5">
                 Hoặc file cookies.txt (ưu tiên nếu đã chọn)
               </label>
               <div className="flex gap-1.5">
@@ -522,12 +815,12 @@ export function SettingsView({
                     updatePlatCfg({ cookiesPath: e.target.value || null })
                   }
                   placeholder="Đường dẫn cookies.txt"
-                  className="flex-1 min-w-0 px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-200 placeholder:text-slate-600"
+                  className="flex-1 min-w-0 px-3 py-2 rounded-lg sv-input text-xs font-mono placeholder:text-zinc-600"
                 />
                 <button
                   type="button"
                   onClick={pickCookiesFile}
-                  className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 cursor-pointer shrink-0"
+                  className="px-3 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-xs text-zinc-200 transition-colors cursor-pointer shrink-0"
                 >
                   Chọn
                 </button>
@@ -536,7 +829,7 @@ export function SettingsView({
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1">
+            <label className="block text-xs font-medium text-zinc-300 mb-1.5">
               Proxy URL (tùy chọn)
             </label>
             <input
@@ -546,28 +839,27 @@ export function SettingsView({
                 updatePlatCfg({ proxyUrl: e.target.value || null })
               }
               placeholder="VD: http://127.0.0.1:8080 hoặc socks5://127.0.0.1:1080"
-              className="w-full px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-200 placeholder:text-slate-600"
+              className="w-full px-3 py-2 rounded-lg sv-input text-xs font-mono placeholder:text-zinc-600"
             />
           </div>
 
-          <label className="flex items-center justify-between pt-2 border-t border-slate-800/80 cursor-pointer">
+          <div className="flex items-center justify-between gap-4 pt-3 border-t border-white/[0.06]">
             <div>
-              <div className="text-xs font-medium text-slate-200">
+              <div className="text-xs font-medium text-zinc-200">
                 Giả lập TLS trình duyệt Chrome (--impersonate chrome)
               </div>
-              <div className="text-[11px] text-slate-400">
+              <div className="text-[11px] text-zinc-400 mt-0.5">
                 Khuyên bật cho Kick, TikTok, Chaturbate, Stripchat, Douyin, Facebook để giảm bị chặn.
               </div>
             </div>
-            <input
-              type="checkbox"
+            <ToggleSwitch
               checked={currentPlatCfg.impersonateBrowser}
-              onChange={(e) =>
-                updatePlatCfg({ impersonateBrowser: e.target.checked })
+              onChange={(checked) =>
+                updatePlatCfg({ impersonateBrowser: checked })
               }
-              className="w-4 h-4 accent-teal-500"
+              ariaLabel="Giả lập TLS trình duyệt Chrome"
             />
-          </label>
+          </div>
         </div>
       </section>
     </form>

@@ -7,6 +7,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use regex::Regex;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use tower::ServiceExt;
@@ -17,6 +18,7 @@ use tower_http::services::ServeFile;
 pub struct PreviewServerState {
     pub settings: Arc<RwLock<AppSettings>>,
     pub db: Arc<Database>,
+    pub editor_media: Arc<RwLock<HashMap<String, PathBuf>>>,
 }
 
 fn is_valid_session_id(id: &str) -> bool {
@@ -99,10 +101,38 @@ async fn serve_recording(
     }
 }
 
+async fn serve_editor_media(
+    State(state): State<PreviewServerState>,
+    AxumPath(token): AxumPath<String>,
+    req: Request,
+) -> Response {
+    if !is_valid_session_id(&token) {
+        return (StatusCode::BAD_REQUEST, "Invalid media token").into_response();
+    }
+
+    let path_opt = {
+        let map = state.editor_media.read().expect("editor_media lock");
+        map.get(&token).cloned()
+    };
+
+    let Some(path) = path_opt else {
+        return (StatusCode::NOT_FOUND, "Media token not found").into_response();
+    };
+    if !path.is_file() {
+        return (StatusCode::NOT_FOUND, "Media file missing on disk").into_response();
+    }
+
+    match ServeFile::new(path).oneshot(req).await {
+        Ok(res) => res.into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to serve media").into_response(),
+    }
+}
+
 pub fn build_router(state: PreviewServerState) -> Router {
     Router::new()
         .route("/live/{session_id}/{filename}", get(serve_live_hls))
         .route("/recordings/{recording_id}", get(serve_recording))
+        .route("/editor-media/{token}", get(serve_editor_media))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -231,9 +261,13 @@ mod tests {
         let settings = Arc::new(RwLock::new(AppSettings::default_with_save_dir(
             temp_root.to_string_lossy().to_string(),
         )));
-        let port = start_preview_server(PreviewServerState { settings, db })
-            .await
-            .unwrap();
+        let port = start_preview_server(PreviewServerState {
+            settings,
+            db,
+            editor_media: Arc::new(RwLock::new(HashMap::new())),
+        })
+        .await
+        .unwrap();
 
         let client = reqwest::Client::new();
         let playlist_resp = client

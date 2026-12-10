@@ -128,6 +128,71 @@ pub fn query_disk_space(save_dir: &str) -> (u64, u64) {
     (best_free, best_total)
 }
 
+fn is_completed_video_file(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4" | "mkv" | "ts" | "flv" | "mov" | "webm" | "m4v" | "avi"
+    )
+}
+
+/// Sums the byte size of completed video files under `save_dir`, skipping `.tmp_sessions`.
+pub fn query_save_dir_video_bytes(save_dir: &str) -> u64 {
+    let trimmed = save_dir.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let root = PathBuf::from(trimmed);
+    if !root.is_dir() {
+        return 0;
+    }
+
+    let mut total: u64 = 0;
+    let mut stack = vec![root];
+
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if entry.file_name() == ".tmp_sessions" {
+                    continue;
+                }
+                stack.push(path);
+            } else if ft.is_file() && is_completed_video_file(&path) {
+                if let Ok(meta) = entry.metadata() {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+
+    total
+}
+
+pub async fn query_save_dir_video_bytes_async(save_dir: &str) -> u64 {
+    let owned = save_dir.to_string();
+    tokio::task::spawn_blocking(move || query_save_dir_video_bytes(&owned))
+        .await
+        .unwrap_or(0)
+}
+
+pub fn format_bytes_gb(bytes: u64) -> String {
+    let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    if gb >= 100.0 {
+        format!("{:.0} GB", gb)
+    } else {
+        format!("{:.2} GB", gb)
+    }
+}
+
 pub async fn check_engine_status(settings: &AppSettings, app_data_dir: &Path) -> EngineStatus {
     let ffmpeg_path = resolve_ffmpeg_path(settings, app_data_dir);
     let ytdlp_path = resolve_ytdlp_path(settings, app_data_dir);
@@ -148,7 +213,9 @@ pub async fn check_engine_status(settings: &AppSettings, app_data_dir: &Path) ->
         None => None,
     };
 
-    let (disk_free_bytes, disk_total_bytes) = query_disk_space(&settings.save_dir);
+    let save_dir_owned = settings.save_dir.clone();
+    let (disk_free_bytes, disk_total_bytes) = query_disk_space(&save_dir_owned);
+    let save_dir_used_bytes = query_save_dir_video_bytes_async(&save_dir_owned).await;
 
     EngineStatus {
         ffmpeg_available: ffmpeg_path.is_some() && ffmpeg_version.is_some(),
@@ -162,6 +229,7 @@ pub async fn check_engine_status(settings: &AppSettings, app_data_dir: &Path) ->
         streamlink_version,
         disk_free_bytes,
         disk_total_bytes,
+        save_dir_used_bytes,
     }
 }
 
@@ -223,26 +291,93 @@ pub async fn download_or_update_ytdlp(app_data_dir: &Path) -> Result<String, Str
 }
 
 #[cfg(windows)]
+const AUTOSTART_REG_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
+const STARTUP_APPROVED_REG_PATH: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+#[cfg(windows)]
+const AUTOSTART_VALUE_NAME: &str = "StreamVault";
+
+#[cfg(windows)]
+fn format_autostart_command(exe: &Path) -> String {
+    let raw = exe.to_string_lossy();
+    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    format!("\"{}\" --minimized", clean)
+}
+
+#[cfg(windows)]
+fn current_autostart_command() -> Result<String, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Không lấy được đường dẫn exe: {}", e))?;
+    Ok(format_autostart_command(&exe))
+}
+
+#[cfg(windows)]
+fn is_startup_approved_disabled(hkcu: &winreg::RegKey) -> bool {
+    let Ok(approved_key) = hkcu.open_subkey(STARTUP_APPROVED_REG_PATH) else {
+        return false;
+    };
+    let Ok(val) = approved_key.get_raw_value(AUTOSTART_VALUE_NAME) else {
+        return false;
+    };
+    // Windows 10/11 StartupApproved stores state in byte 0: even (0x02/0x06) = enabled, odd (0x03) = disabled.
+    val.bytes.first().map(|b| (b & 1) == 1).unwrap_or(false)
+}
+
+#[cfg(windows)]
+pub fn is_windows_autostart_enabled() -> bool {
+    use winreg::enums::*;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(run_key) = hkcu.open_subkey(AUTOSTART_REG_PATH) else {
+        return false;
+    };
+    let Ok(val): Result<String, _> = run_key.get_value(AUTOSTART_VALUE_NAME) else {
+        return false;
+    };
+    if val.trim().is_empty() {
+        return false;
+    }
+    !is_startup_approved_disabled(&hkcu)
+}
+
+#[cfg(not(windows))]
+pub fn is_windows_autostart_enabled() -> bool {
+    false
+}
+
+#[cfg(windows)]
 pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
     use winreg::enums::*;
     use winreg::RegKey;
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let (key, _) = hkcu
-        .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
+        .create_subkey(AUTOSTART_REG_PATH)
         .map_err(|e| format!("Không mở được Registry Run: {}", e))?;
 
     if enabled {
-        let exe = std::env::current_exe()
-            .map_err(|e| format!("Không lấy được đường dẫn exe: {}", e))?;
-        let value = format!("\"{}\" --minimized", exe.to_string_lossy());
-        key.set_value("StreamVault", &value)
+        let value = current_autostart_command()?;
+        key.set_value(AUTOSTART_VALUE_NAME, &value)
             .map_err(|e| format!("Không ghi được Registry AutoStart: {}", e))?;
+
+        // Clear any Task Manager disabled marker so Windows executes the Run entry on boot
+        if let Ok(approved_key) =
+            hkcu.open_subkey_with_flags(STARTUP_APPROVED_REG_PATH, KEY_SET_VALUE)
+        {
+            let _ = approved_key.delete_value(AUTOSTART_VALUE_NAME);
+        }
     } else {
-        match key.delete_value("StreamVault") {
+        match key.delete_value(AUTOSTART_VALUE_NAME) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("Không xóa được Registry AutoStart: {}", e)),
+        }
+        if let Ok(approved_key) =
+            hkcu.open_subkey_with_flags(STARTUP_APPROVED_REG_PATH, KEY_SET_VALUE)
+        {
+            let _ = approved_key.delete_value(AUTOSTART_VALUE_NAME);
         }
     }
     Ok(())
@@ -251,4 +386,84 @@ pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
 #[cfg(not(windows))]
 pub fn set_windows_autostart(_enabled: bool) -> Result<(), String> {
     Ok(())
+}
+
+#[cfg(windows)]
+pub fn sync_windows_autostart_on_startup(db_auto_start: bool) -> bool {
+    use winreg::enums::*;
+    use winreg::RegKey;
+
+    if !db_auto_start {
+        return false;
+    }
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if is_startup_approved_disabled(&hkcu) {
+        return false;
+    }
+
+    if let Ok(desired) = current_autostart_command() {
+        let needs_update = match hkcu.open_subkey(AUTOSTART_REG_PATH) {
+            Ok(run_key) => match run_key.get_value::<String, _>(AUTOSTART_VALUE_NAME) {
+                Ok(existing) => existing != desired,
+                Err(_) => true,
+            },
+            Err(_) => true,
+        };
+        if needs_update {
+            let _ = set_windows_autostart(true);
+        }
+    }
+    is_windows_autostart_enabled()
+}
+
+#[cfg(not(windows))]
+pub fn sync_windows_autostart_on_startup(db_auto_start: bool) -> bool {
+    db_auto_start
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_save_dir_video_bytes_counts_videos_and_skips_tmp_sessions() {
+        let base = std::env::temp_dir().join(format!(
+            "streamvault_test_dir_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let vid_dir = base.join("twitch").join("streamer_a");
+        let tmp_dir = base.join(".tmp_sessions").join("sess_1");
+        std::fs::create_dir_all(&vid_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        std::fs::write(vid_dir.join("clip1.mp4"), vec![0u8; 100]).unwrap();
+        std::fs::write(vid_dir.join("clip2.MKV"), vec![0u8; 250]).unwrap();
+        std::fs::write(vid_dir.join("notes.txt"), vec![0u8; 999]).unwrap();
+        std::fs::write(tmp_dir.join("seg_00001.ts"), vec![0u8; 5000]).unwrap();
+
+        let total = query_save_dir_video_bytes(&base.to_string_lossy());
+        assert_eq!(total, 350);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn query_save_dir_video_bytes_missing_dir_returns_zero() {
+        let missing = std::env::temp_dir().join(format!(
+            "streamvault_missing_{}",
+            uuid::Uuid::new_v4()
+        ));
+        assert_eq!(query_save_dir_video_bytes(&missing.to_string_lossy()), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn format_autostart_command_strips_unc_prefix_and_adds_minimized_flag() {
+        let p = PathBuf::from(r"\\?\C:\Program Files\StreamVault\StreamVault.exe");
+        assert_eq!(
+            format_autostart_command(&p),
+            "\"C:\\Program Files\\StreamVault\\StreamVault.exe\" --minimized"
+        );
+    }
 }
