@@ -1,3 +1,4 @@
+mod channel_share;
 mod cleaner;
 mod commands;
 mod db;
@@ -406,6 +407,10 @@ pub fn run() {
             commands::open_path_in_folder,
             commands::scan_system_junk,
             commands::clean_system_junk,
+            commands::export_channels_bundle,
+            commands::export_channels_to_file,
+            commands::preview_channels_import,
+            commands::import_channels_bundle,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

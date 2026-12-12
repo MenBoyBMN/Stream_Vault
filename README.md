@@ -40,6 +40,11 @@
 - **Bảo vệ chống Rate-limit & Dung lượng ổ đĩa**:
   - Quét luân phiên có jitter ngẫu nhiên, giới hạn số luồng kiểm tra đồng thời theo từng nền tảng (`Semaphore`) và ngưỡng quét tối thiểu theo nền tảng.
   - Giới hạn số kênh ghi song song tối đa (`1–20`) và tự động dừng ghi an toàn khi dung lượng trống ổ đĩa xuống dưới ngưỡng cài đặt.
+- **Video Studio (NLE) & Dọn rác thông minh**:
+  - Cắt ghép, tua/kéo scrub thời gian thực, hỗ trợ tạo Proxy 720p mượt, nhích từng frame (`,` / `.`) và xuất MP4 trực tiếp trong app.
+  - Bộ **Dọn rác & Cache hệ thống** trong Cài đặt giúp dọn Proxy cũ (> 7 ngày khi tự động), job xuất lỗi, phiên quay rỗng và thumbnail/ảnh kênh mồ côi.
+- **Chia sẻ danh sách kênh (Nạp / Xuất)**:
+  - Hỗ trợ **Xuất** danh sách kênh (kèm cấu hình riêng và tùy chọn ảnh đại diện) thành file `.json` hoặc mã chia sẻ, và **Nạp** lại trên máy khác với xem trước & kiểm tra trùng URL.
 
 ---
 
@@ -148,6 +153,10 @@ StreamVault nhận diện sẵn **25 loại nền tảng / nguồn phát**:
 │   │   ├── monitor.rs          # Vòng lặp theo dõi, Semaphore, GraceWait & disk guard
 │   │   ├── resolver.rs         # Kiểm tra trạng thái live & phân giải luồng (yt-dlp / Streamlink)
 │   │   ├── recorder.rs         # Điều phối FFmpeg ghi HLS tạm & remux MP4/MKV
+│   │   ├── editor.rs           # Video Studio NLE export, probe & proxy cache
+│   │   ├── cleaner.rs          # Quét & dọn rác/cache hệ thống thông minh
+│   │   ├── channel_share.rs    # Xuất & nạp gói chia sẻ kênh (.json)
+│   │   ├── library_sync.rs     # Đồng bộ Thư viện với thư mục lưu & thumbnail
 │   │   ├── preview_server.rs   # Axum local HTTP server phục vụ live preview & phát lại
 │   │   ├── platform.rs         # Nhận diện, chuẩn hóa URL & cấu hình 25 nền tảng
 │   │   ├── db.rs               # Lưu trữ SQLite (kênh, lịch sử bản ghi, cài đặt)

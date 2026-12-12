@@ -3,9 +3,12 @@ import type {
   AppSettings,
   AppStateSnapshot,
   Channel,
+  ChannelImportPreview,
+  ChannelImportResult,
   CleanJunkRequest,
   CleanJunkResult,
   EditorMediaInfo,
+  ImportPreviewItem,
   JunkScanReport,
   Platform,
   PlatformSpec,
@@ -368,4 +371,96 @@ export function mockCleanJunk(req: CleanJunkRequest): CleanJunkResult {
       totalFiles: remainingCats.reduce((s, c) => s + c.fileCount, 0),
     },
   };
+}
+
+export function mockExportChannelsBundle(channelIds: string[]): string {
+  const chosen =
+    channelIds.length > 0
+      ? MOCK_STATE.channels.filter((c) => channelIds.includes(c.id))
+      : MOCK_STATE.channels;
+  return JSON.stringify(
+    {
+      format: "streamvault-channels",
+      version: 1,
+      exportedAt: nowIso(),
+      channels: chosen.map((c) => ({
+        url: c.url,
+        platform: c.platform,
+        streamerSlug: c.streamerSlug,
+        displayName: c.displayName,
+        enabled: c.enabled,
+        resolutionOverride: c.resolutionOverride,
+        engineOverride: c.engineOverride,
+        recordModeOverride: c.recordModeOverride,
+        screenshotEnabledOverride: c.screenshotEnabledOverride,
+        screenshotIntervalOverride: c.screenshotIntervalOverride,
+      })),
+    },
+    null,
+    2
+  );
+}
+
+export function mockPreviewChannelsImport(source: string): ChannelImportPreview {
+  const trimmed = source.trim();
+  let urls: { url: string; displayName?: string }[] = [];
+  try {
+    const parsed = JSON.parse(trimmed);
+    const list = Array.isArray(parsed) ? parsed : parsed?.channels ?? [];
+    urls = list.map((x: { url?: string; displayName?: string }) => ({
+      url: String(x.url ?? ""),
+      displayName: x.displayName,
+    }));
+  } catch {
+    urls = trimmed
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((url) => ({ url }));
+  }
+  const items: ImportPreviewItem[] = urls.map((entry, idx) => {
+    const dup = MOCK_STATE.channels.find(
+      (c) => c.url.toLowerCase() === entry.url.toLowerCase()
+    );
+    return {
+      index: idx,
+      rawUrl: entry.url,
+      normalizedUrl: entry.url,
+      platform: "youtube",
+      streamerSlug: "demo",
+      displayName: entry.displayName || entry.url,
+      enabled: true,
+      resolutionOverride: null,
+      engineOverride: null,
+      recordModeOverride: null,
+      screenshotEnabledOverride: null,
+      screenshotIntervalOverride: null,
+      avatarsCount: 0,
+      avatars: [],
+      isDuplicate: Boolean(dup),
+      existingChannelName: dup?.displayName ?? null,
+      valid: entry.url.startsWith("http"),
+      error: entry.url.startsWith("http") ? null : "URL không hợp lệ",
+    };
+  });
+  return {
+    totalCount: items.length,
+    newCount: items.filter((i) => i.valid && !i.isDuplicate).length,
+    duplicateCount: items.filter((i) => i.valid && i.isDuplicate).length,
+    invalidCount: items.filter((i) => !i.valid).length,
+    items,
+  };
+}
+
+export function mockImportChannelsBundle(
+  items: ImportPreviewItem[],
+  overwriteDuplicates: boolean
+): ChannelImportResult {
+  const valid = items.filter((i) => i.valid);
+  const addedCount = valid.filter((i) => !i.isDuplicate).length;
+  const updatedCount = overwriteDuplicates
+    ? valid.filter((i) => i.isDuplicate).length
+    : 0;
+  const skippedCount = items.length - addedCount - updatedCount;
+  return { addedCount, updatedCount, skippedCount, errors: [] };
 }

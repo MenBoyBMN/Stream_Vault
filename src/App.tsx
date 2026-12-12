@@ -16,6 +16,7 @@ import {
   Radio,
   RefreshCw,
   Search,
+  Upload,
   Video,
   X,
 } from "lucide-react";
@@ -24,6 +25,10 @@ import { formatDateTime, formatDuration, platformMeta } from "./lib/format";
 import { Sidebar, type NavTab } from "./components/Sidebar";
 import { ChannelCard } from "./components/ChannelCard";
 import { AddChannelModal } from "./components/AddChannelModal";
+import {
+  ExportChannelsModal,
+  ImportChannelsModal,
+} from "./components/ChannelShareModals";
 import { PreviewModal } from "./components/PreviewModal";
 import { LibraryView } from "./components/LibraryView";
 import { SettingsView } from "./components/SettingsView";
@@ -70,6 +75,8 @@ export function App() {
     seq: number;
   } | null>(null);
   const [addModalOpen, setAddModalOpen] = useState(false);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [importModalOpen, setImportModalOpen] = useState(false);
   const [previewChannelId, setPreviewChannelId] = useState<string | null>(null);
   const [imageLightbox, setImageLightbox] = useState<{
     channelId: string;
@@ -647,7 +654,28 @@ export function App() {
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2.5 shrink-0">
+                <div className="flex items-center gap-2.5 shrink-0 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => setImportModalOpen(true)}
+                    title="Nạp danh sách kênh từ file .json hoặc mã chia sẻ"
+                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.09] text-xs font-medium text-zinc-200 transition-colors cursor-pointer shrink-0"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-teal-400" />
+                    <span>Nạp</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setExportModalOpen(true)}
+                    disabled={state.channels.length === 0}
+                    title="Xuất danh sách kênh đang theo dõi để chia sẻ sang máy khác"
+                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.09] disabled:opacity-45 disabled:cursor-not-allowed text-xs font-medium text-zinc-200 transition-colors cursor-pointer shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5 text-teal-400" />
+                    <span>Xuất</span>
+                  </button>
+
                   <button
                     type="button"
                     onClick={handleCheckAllChannelsNow}
@@ -1094,6 +1122,17 @@ export function App() {
         onClose={() => setAddModalOpen(false)}
         onAdd={handleAddChannel}
         onAddBulk={handleAddChannelsBulk}
+      />
+
+      <ExportChannelsModal
+        open={exportModalOpen}
+        channels={state.channels}
+        onClose={() => setExportModalOpen(false)}
+      />
+
+      <ImportChannelsModal
+        open={importModalOpen}
+        onClose={() => setImportModalOpen(false)}
       />
 
       <PreviewModal

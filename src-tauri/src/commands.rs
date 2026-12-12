@@ -1,3 +1,7 @@
+use crate::channel_share::{
+    build_share_bundle, parse_import_source, save_avatars_for_channel, ChannelImportPreview,
+    ChannelImportResult, ImportPreviewItem,
+};
 use crate::cleaner::{CleanJunkRequest, CleanJunkResult, JunkScanReport};
 use crate::editor::{
     create_preview_proxy_file, probe_media_file, remove_proxy_for_source, run_editor_export,
@@ -1234,4 +1238,249 @@ pub async fn clean_system_junk(
     request: CleanJunkRequest,
 ) -> Result<CleanJunkResult, String> {
     Ok(core.clean_system_junk(Some(&app), request, false).await)
+}
+
+#[tauri::command]
+pub async fn export_channels_bundle(
+    core: State<'_, Arc<AppCore>>,
+    channel_ids: Vec<String>,
+    include_avatars: bool,
+) -> Result<String, String> {
+    let channels: Vec<Channel> = {
+        let map = core.channels.read().expect("channels lock");
+        map.values().cloned().collect()
+    };
+    let app_data_dir = core.app_data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let bundle = build_share_bundle(&channels, &channel_ids, include_avatars, &app_data_dir);
+        serde_json::to_string_pretty(&bundle)
+            .map_err(|e| format!("Không tạo được dữ liệu JSON: {}", e))
+    })
+    .await
+    .map_err(|e| format!("Lỗi xử lý xuất kênh: {}", e))?
+}
+
+#[tauri::command]
+pub async fn export_channels_to_file(
+    core: State<'_, Arc<AppCore>>,
+    file_path: String,
+    channel_ids: Vec<String>,
+    include_avatars: bool,
+) -> Result<usize, String> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return Err("Đường dẫn file xuất không hợp lệ.".to_string());
+    }
+    let channels: Vec<Channel> = {
+        let map = core.channels.read().expect("channels lock");
+        map.values().cloned().collect()
+    };
+    let app_data_dir = core.app_data_dir.clone();
+    let (count, json) = tokio::task::spawn_blocking(move || {
+        let bundle = build_share_bundle(&channels, &channel_ids, include_avatars, &app_data_dir);
+        let count = bundle.channels.len();
+        let json = serde_json::to_string_pretty(&bundle)
+            .map_err(|e| format!("Không tạo được dữ liệu JSON: {}", e))?;
+        Ok::<(usize, String), String>((count, json))
+    })
+    .await
+    .map_err(|e| format!("Lỗi xử lý xuất kênh: {}", e))??;
+
+    let path = PathBuf::from(trimmed);
+    if let Some(parent) = path.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    tokio::fs::write(&path, json.as_bytes())
+        .await
+        .map_err(|e| format!("Không ghi được file xuất: {}", e))?;
+
+    Ok(count)
+}
+
+#[tauri::command]
+pub async fn preview_channels_import(
+    core: State<'_, Arc<AppCore>>,
+    source: String,
+    is_file: bool,
+) -> Result<ChannelImportPreview, String> {
+    let raw_text = if is_file {
+        let trimmed = source.trim();
+        if trimmed.is_empty() {
+            return Err("Đường dẫn file nạp không hợp lệ.".to_string());
+        }
+        let path = PathBuf::from(trimmed);
+        if !path.is_file() {
+            return Err(format!("Không tìm thấy file: {}", trimmed));
+        }
+        tokio::fs::read_to_string(&path)
+            .await
+            .map_err(|e| format!("Không đọc được file chia sẻ: {}", e))?
+    } else {
+        source
+    };
+
+    let existing: Vec<Channel> = {
+        let map = core.channels.read().expect("channels lock");
+        map.values().cloned().collect()
+    };
+    parse_import_source(&raw_text, &existing)
+}
+
+#[tauri::command]
+pub async fn import_channels_bundle(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+    items: Vec<ImportPreviewItem>,
+    overwrite_duplicates: bool,
+) -> Result<ChannelImportResult, String> {
+    let mut added_ids: Vec<String> = Vec::new();
+    let mut updated_count = 0usize;
+    let mut skipped_count = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    let mut changed = false;
+
+    for item in items {
+        if !item.valid {
+            skipped_count += 1;
+            continue;
+        }
+        let Some(norm_url) = item.normalized_url.clone() else {
+            skipped_count += 1;
+            continue;
+        };
+        let Some(platform) = item.platform else {
+            skipped_count += 1;
+            continue;
+        };
+        let Some(streamer_slug) = item.streamer_slug.clone() else {
+            skipped_count += 1;
+            continue;
+        };
+
+        let existing_match: Option<(String, bool)> = {
+            let map = core.channels.read().expect("channels lock");
+            map.values()
+                .find(|c| c.url.eq_ignore_ascii_case(&norm_url))
+                .map(|c| (c.id.clone(), c.avatar_images.is_empty()))
+        };
+
+        if let Some((existing_id, no_avatars)) = existing_match {
+            if !overwrite_duplicates {
+                skipped_count += 1;
+                continue;
+            }
+            let saved_avatars = if no_avatars && !item.avatars.is_empty() {
+                save_avatars_for_channel(&core.app_data_dir, &existing_id, &item.avatars).await
+            } else {
+                Vec::new()
+            };
+            let display_name = item.display_name.trim().to_string();
+            core.update_channel_state(&existing_id, |ch| {
+                if !display_name.is_empty() {
+                    ch.display_name = display_name.clone();
+                }
+                ch.enabled = item.enabled;
+                ch.resolution_override = item.resolution_override;
+                ch.engine_override = item.engine_override;
+                ch.record_mode_override = item.record_mode_override;
+                ch.screenshot_enabled_override = item.screenshot_enabled_override;
+                ch.screenshot_interval_override = item.screenshot_interval_override;
+                if !saved_avatars.is_empty() && ch.avatar_images.is_empty() {
+                    ch.avatar_images = saved_avatars.clone();
+                }
+                if !ch.enabled && ch.status != ChannelStatus::Recording {
+                    ch.status = ChannelStatus::Idle;
+                    ch.status_detail = Some("Đã tắt theo dõi".to_string());
+                } else if ch.enabled && ch.status == ChannelStatus::Idle {
+                    ch.status = ChannelStatus::Monitoring;
+                    ch.status_detail = Some("Sẵn sàng kiểm tra".to_string());
+                }
+            });
+            updated_count += 1;
+            changed = true;
+            continue;
+        }
+
+        let new_id = Uuid::new_v4().to_string();
+        let saved_avatars = if !item.avatars.is_empty() {
+            save_avatars_for_channel(&core.app_data_dir, &new_id, &item.avatars).await
+        } else {
+            Vec::new()
+        };
+
+        let display_name = if item.display_name.trim().is_empty() {
+            streamer_slug.clone()
+        } else {
+            item.display_name.trim().to_string()
+        };
+
+        let channel = Channel {
+            id: new_id.clone(),
+            url: norm_url,
+            platform,
+            streamer_slug,
+            display_name,
+            enabled: item.enabled,
+            resolution_override: item.resolution_override,
+            engine_override: item.engine_override,
+            record_mode_override: item.record_mode_override,
+            status: if item.enabled {
+                ChannelStatus::Monitoring
+            } else {
+                ChannelStatus::Idle
+            },
+            status_detail: Some(if item.enabled {
+                "Sẵn sàng kiểm tra".to_string()
+            } else {
+                "Đã tắt theo dõi".to_string()
+            }),
+            active_session_id: None,
+            current_part: 0,
+            recording_started_at: None,
+            live_detected_at: None,
+            recorded_bytes: 0,
+            recorded_duration_secs: 0,
+            resolved_resolution: None,
+            grace_until: None,
+            last_checked_at: None,
+            created_at: Utc::now().to_rfc3339(),
+            avatar_images: saved_avatars,
+            screenshot_enabled_override: item.screenshot_enabled_override,
+            screenshot_interval_override: item.screenshot_interval_override,
+            last_screenshot_at: None,
+        };
+
+        if let Err(err) = core.db.upsert_channel(&channel) {
+            errors.push(format!("{} — {}", channel.url, err));
+            skipped_count += 1;
+            continue;
+        }
+        {
+            let mut map = core.channels.write().expect("channels lock");
+            map.insert(channel.id.clone(), channel.clone());
+        }
+        if channel.enabled {
+            added_ids.push(channel.id);
+        } else {
+            added_ids.push(String::new());
+        }
+        changed = true;
+    }
+
+    let added_count = added_ids.len();
+    if changed {
+        core.emit_state(&app);
+        for ch_id in added_ids {
+            if !ch_id.is_empty() {
+                core.schedule_immediate_poll(&ch_id).await;
+            }
+        }
+    }
+
+    Ok(ChannelImportResult {
+        added_count,
+        updated_count,
+        skipped_count,
+        errors,
+    })
 }

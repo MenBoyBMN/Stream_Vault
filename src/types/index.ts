@@ -311,3 +311,44 @@ export interface CleanJunkResult {
   removedProxyPaths: string[];
   remaining: JunkScanReport;
 }
+
+export interface SharedChannelAvatar {
+  ext: string;
+  dataBase64: string;
+}
+
+export interface ImportPreviewItem {
+  index: number;
+  rawUrl: string;
+  normalizedUrl: string | null;
+  platform: Platform | null;
+  streamerSlug: string | null;
+  displayName: string;
+  enabled: boolean;
+  resolutionOverride: ResolutionCap | null;
+  engineOverride: EnginePreference | null;
+  recordModeOverride: RecordMode | null;
+  screenshotEnabledOverride: boolean | null;
+  screenshotIntervalOverride: number | null;
+  avatarsCount: number;
+  avatars: SharedChannelAvatar[];
+  isDuplicate: boolean;
+  existingChannelName: string | null;
+  valid: boolean;
+  error: string | null;
+}
+
+export interface ChannelImportPreview {
+  totalCount: number;
+  newCount: number;
+  duplicateCount: number;
+  invalidCount: number;
+  items: ImportPreviewItem[];
+}
+
+export interface ChannelImportResult {
+  addedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  errors: string[];
+}

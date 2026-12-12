@@ -9,12 +9,17 @@ import {
   getMockState,
   isBrowserDevPreview,
   mockCleanJunk,
+  mockExportChannelsBundle,
+  mockImportChannelsBundle,
+  mockPreviewChannelsImport,
 } from "./devMock";
 import type {
   AppSettings,
   AppStateSnapshot,
   BulkAddResult,
   Channel,
+  ChannelImportPreview,
+  ChannelImportResult,
   CleanJunkRequest,
   CleanJunkResult,
   EditorExportProgress,
@@ -25,6 +30,7 @@ import type {
   EditorProxyInfo,
   EnginePreference,
   EngineStatus,
+  ImportPreviewItem,
   JunkScanReport,
   PlatformSpec,
   RecordMode,
@@ -217,6 +223,43 @@ export const api = {
     isBrowserDevPreview()
       ? Promise.resolve(() => {})
       : listen<string[]>("editor-proxies-cleared", (e) => cb(e.payload)),
+
+  exportChannelsBundle: async (channelIds: string[], includeAvatars: boolean) =>
+    isBrowserDevPreview()
+      ? mockExportChannelsBundle(channelIds)
+      : invoke<string>("export_channels_bundle", { channelIds, includeAvatars }),
+
+  exportChannelsToFile: async (
+    filePath: string,
+    channelIds: string[],
+    includeAvatars: boolean
+  ) =>
+    isBrowserDevPreview()
+      ? channelIds.length
+      : invoke<number>("export_channels_to_file", {
+          filePath,
+          channelIds,
+          includeAvatars,
+        }),
+
+  previewChannelsImport: async (source: string, isFile: boolean) =>
+    isBrowserDevPreview()
+      ? mockPreviewChannelsImport(source)
+      : invoke<ChannelImportPreview>("preview_channels_import", {
+          source,
+          isFile,
+        }),
+
+  importChannelsBundle: async (
+    items: ImportPreviewItem[],
+    overwriteDuplicates: boolean
+  ) =>
+    isBrowserDevPreview()
+      ? mockImportChannelsBundle(items, overwriteDuplicates)
+      : invoke<ChannelImportResult>("import_channels_bundle", {
+          items,
+          overwriteDuplicates,
+        }),
 
   onStateUpdated: (cb: (snap: AppStateSnapshot) => void): Promise<UnlistenFn> =>
     isBrowserDevPreview()

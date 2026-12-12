@@ -1,0 +1,742 @@
+import { useEffect, useMemo, useState } from "react";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import {
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  Copy,
+  Download,
+  FileJson,
+  FolderOpen,
+  Search,
+  Upload,
+  X,
+} from "lucide-react";
+import { api } from "../lib/api";
+import { engineLabel, platformMeta } from "../lib/format";
+import type {
+  Channel,
+  ChannelImportPreview,
+  ChannelImportResult,
+  Platform,
+} from "../types";
+
+interface ExportChannelsModalProps {
+  open: boolean;
+  channels: Channel[];
+  onClose: () => void;
+}
+
+export function ExportChannelsModal({
+  open,
+  channels,
+  onClose,
+}: ExportChannelsModalProps) {
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [search, setSearch] = useState("");
+  const [platformFilter, setPlatformFilter] = useState<Platform | "all">("all");
+  const [includeAvatars, setIncludeAvatars] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [feedback, setFeedback] = useState<{
+    type: "ok" | "err";
+    text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setSelectedIds(new Set(channels.map((c) => c.id)));
+    setSearch("");
+    setPlatformFilter("all");
+    setIncludeAvatars(false);
+    setCopied(false);
+    setFeedback(null);
+  }, [open, channels]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
+  const presentPlatforms = useMemo(
+    () => Array.from(new Set(channels.map((c) => c.platform))),
+    [channels]
+  );
+
+  const visibleChannels = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return channels.filter((c) => {
+      if (platformFilter !== "all" && c.platform !== platformFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        c.displayName.toLowerCase().includes(q) ||
+        c.url.toLowerCase().includes(q) ||
+        c.streamerSlug.toLowerCase().includes(q)
+      );
+    });
+  }, [channels, search, platformFilter]);
+
+  if (!open) return null;
+
+  const toggleOne = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const selectVisible = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const c of visibleChannels) next.add(c.id);
+      return next;
+    });
+  };
+
+  const deselectVisible = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const c of visibleChannels) next.delete(c.id);
+      return next;
+    });
+  };
+
+  const handleSaveFile = async () => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) {
+      setFeedback({ type: "err", text: "Vui lòng chọn ít nhất 1 kênh để xuất." });
+      return;
+    }
+    const today = new Date().toISOString().slice(0, 10);
+    const chosenPath = await saveDialog({
+      defaultPath: `streamvault-channels-${today}.json`,
+      filters: [{ name: "StreamVault Channels JSON", extensions: ["json"] }],
+      title: "Lưu file chia sẻ danh sách kênh",
+    });
+    if (typeof chosenPath !== "string" || !chosenPath.trim()) return;
+
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const count = await api.exportChannelsToFile(
+        chosenPath,
+        ids,
+        includeAvatars
+      );
+      setFeedback({
+        type: "ok",
+        text: `Đã xuất ${count} kênh ra file thành công. Bạn có thể gửi file này cho máy khác để Nạp.`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: "err",
+        text: typeof err === "string" ? err : String(err),
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCopyJson = async () => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) {
+      setFeedback({ type: "err", text: "Vui lòng chọn ít nhất 1 kênh để xuất." });
+      return;
+    }
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const json = await api.exportChannelsBundle(ids, includeAvatars);
+      await navigator.clipboard.writeText(json);
+      setCopied(true);
+      setFeedback({
+        type: "ok",
+        text: `Đã copy mã chia sẻ gồm ${ids.length} kênh vào clipboard.`,
+      });
+      setTimeout(() => setCopied(false), 2500);
+    } catch (err) {
+      setFeedback({
+        type: "err",
+        text: typeof err === "string" ? err : String(err),
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-2xl max-h-[88vh] rounded-2xl bg-[#10141D] border border-white/[0.1] shadow-2xl flex flex-col overflow-hidden"
+      >
+        <div className="px-5 py-4 border-b border-white/[0.07] flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-teal-500/15 border border-teal-500/30 flex items-center justify-center text-teal-400">
+              <Download className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-100">
+                Xuất danh sách kênh để chia sẻ
+              </h2>
+              <p className="text-[11px] text-zinc-400">
+                Xuất URL, tên hiển thị và cấu hình riêng từng kênh (không bao gồm cookies hay video).
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.07] cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-4 space-y-3 border-b border-white/[0.06] bg-black/20">
+          <div className="flex items-center gap-2 flex-wrap">
+            <div className="relative flex-1 min-w-[200px]">
+              <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Tìm tên kênh hoặc URL..."
+                className="w-full pl-8 pr-3 py-1.5 rounded-lg sv-input text-xs"
+              />
+            </div>
+            <select
+              value={platformFilter}
+              onChange={(e) =>
+                setPlatformFilter(e.target.value as Platform | "all")
+              }
+              className="px-2.5 py-1.5 rounded-lg sv-input text-xs cursor-pointer"
+            >
+              <option value="all">Tất cả nền tảng ({channels.length})</option>
+              {presentPlatforms.map((p) => (
+                <option key={p} value={p}>
+                  {platformMeta(p).label}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={selectVisible}
+              className="px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[11px] text-zinc-200 cursor-pointer"
+            >
+              Chọn tất cả
+            </button>
+            <button
+              type="button"
+              onClick={deselectVisible}
+              className="px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[11px] text-zinc-400 cursor-pointer"
+            >
+              Bỏ chọn
+            </button>
+          </div>
+
+          <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={includeAvatars}
+              onChange={(e) => setIncludeAvatars(e.target.checked)}
+              className="accent-teal-500 cursor-pointer"
+            />
+            <span>Kèm ảnh đại diện kênh</span>
+            <span className="text-[11px] text-zinc-500">
+              (Mặc định tắt để file/mã chia sẻ siêu nhẹ chỉ vài KB)
+            </span>
+          </label>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-4 space-y-1.5 min-h-[180px]">
+          {visibleChannels.length === 0 ? (
+            <div className="text-center py-8 text-xs text-zinc-500">
+              Không có kênh nào khớp bộ lọc.
+            </div>
+          ) : (
+            visibleChannels.map((ch) => {
+              const checked = selectedIds.has(ch.id);
+              const meta = platformMeta(ch.platform);
+              return (
+                <label
+                  key={ch.id}
+                  className={`flex items-center gap-3 px-3 py-2 rounded-lg border cursor-pointer transition-colors ${
+                    checked
+                      ? "bg-white/[0.04] border-teal-500/35"
+                      : "bg-black/20 border-white/[0.05] opacity-65"
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => toggleOne(ch.id)}
+                    className="accent-teal-500 cursor-pointer shrink-0"
+                  />
+                  <span
+                    className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border shrink-0 ${meta.badgeClass}`}
+                  >
+                    {meta.tag}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-medium text-zinc-100 truncate">
+                        {ch.displayName}
+                      </span>
+                      {!ch.enabled && (
+                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-zinc-800 text-zinc-400 border border-zinc-700">
+                          Tạm dừng
+                        </span>
+                      )}
+                      {ch.avatarImages.length > 0 && includeAvatars && (
+                        <span className="text-[10px] text-teal-300/80">
+                          +{ch.avatarImages.length} ảnh
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] font-mono text-zinc-500 truncate">
+                      {ch.url}
+                    </div>
+                  </div>
+                  <div className="text-[10.5px] font-mono text-zinc-500 shrink-0 hidden sm:block">
+                    {ch.resolutionOverride ?? "Mặc định"} •{" "}
+                    {engineLabel(ch.engineOverride)}
+                  </div>
+                </label>
+              );
+            })
+          )}
+        </div>
+
+        <div className="px-5 py-3.5 border-t border-white/[0.07] bg-black/25 space-y-2.5">
+          {feedback && (
+            <div
+              className={`rounded-lg px-3 py-2 text-xs flex items-center gap-2 border ${
+                feedback.type === "ok"
+                  ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-200"
+                  : "bg-rose-500/10 border-rose-500/30 text-rose-200"
+              }`}
+            >
+              {feedback.type === "ok" ? (
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>{feedback.text}</span>
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <span className="text-xs text-zinc-400">
+              Đã chọn{" "}
+              <strong className="text-teal-300 font-mono">
+                {selectedIds.size}
+              </strong>{" "}
+              / {channels.length} kênh
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleCopyJson}
+                disabled={busy || selectedIds.size === 0}
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.09] disabled:opacity-45 text-xs font-medium text-zinc-200 transition-colors cursor-pointer"
+              >
+                {copied ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+                <span>{copied ? "Đã copy mã" : "Copy mã chia sẻ"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveFile}
+                disabled={busy || selectedIds.size === 0}
+                className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:opacity-45 text-xs font-semibold text-white transition-colors cursor-pointer"
+              >
+                <FileJson className="w-3.5 h-3.5" />
+                <span>Lưu thành file .json</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+interface ImportChannelsModalProps {
+  open: boolean;
+  onClose: () => void;
+}
+
+export function ImportChannelsModal({
+  open,
+  onClose,
+}: ImportChannelsModalProps) {
+  const [rawText, setRawText] = useState("");
+  const [sourceLabel, setSourceLabel] = useState<string | null>(null);
+  const [preview, setPreview] = useState<ChannelImportPreview | null>(null);
+  const [selectedIndices, setSelectedIndices] = useState<Set<number>>(new Set());
+  const [overwriteDuplicates, setOverwriteDuplicates] = useState(false);
+  const [loadingPreview, setLoadingPreview] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<ChannelImportResult | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setRawText("");
+    setSourceLabel(null);
+    setPreview(null);
+    setSelectedIndices(new Set());
+    setOverwriteDuplicates(false);
+    setError(null);
+    setResult(null);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
+  if (!open) return null;
+
+  const applyPreview = (p: ChannelImportPreview) => {
+    setPreview(p);
+    setSelectedIndices(
+      new Set(p.items.filter((i) => i.valid).map((i) => i.index))
+    );
+  };
+
+  const handlePickFile = async () => {
+    const selected = await openDialog({
+      directory: false,
+      multiple: false,
+      filters: [
+        { name: "StreamVault Channels / Text", extensions: ["json", "txt"] },
+      ],
+      title: "Chọn file chia sẻ danh sách kênh",
+    });
+    if (typeof selected !== "string" || !selected.trim()) return;
+
+    setLoadingPreview(true);
+    setError(null);
+    setResult(null);
+    try {
+      const p = await api.previewChannelsImport(selected, true);
+      setSourceLabel(selected);
+      applyPreview(p);
+    } catch (err) {
+      setPreview(null);
+      setError(typeof err === "string" ? err : String(err));
+    } finally {
+      setLoadingPreview(false);
+    }
+  };
+
+  const handleParseText = async (textOverride?: string) => {
+    const content = textOverride ?? rawText;
+    if (!content.trim()) {
+      setError("Hãy chọn file .json hoặc dán mã chia sẻ / danh sách URL vào ô bên trên.");
+      return;
+    }
+    setLoadingPreview(true);
+    setError(null);
+    setResult(null);
+    try {
+      const p = await api.previewChannelsImport(content, false);
+      setSourceLabel("Mã dán trực tiếp");
+      applyPreview(p);
+    } catch (err) {
+      setPreview(null);
+      setError(typeof err === "string" ? err : String(err));
+    } finally {
+      setLoadingPreview(false);
+    }
+  };
+
+  const handleConfirmImport = async () => {
+    if (!preview) return;
+    const chosen = preview.items.filter(
+      (i) => i.valid && selectedIndices.has(i.index)
+    );
+    if (chosen.length === 0) {
+      setError("Chưa có kênh hợp lệ nào được chọn để nạp.");
+      return;
+    }
+    setImporting(true);
+    setError(null);
+    try {
+      const res = await api.importChannelsBundle(chosen, overwriteDuplicates);
+      setResult(res);
+    } catch (err) {
+      setError(typeof err === "string" ? err : String(err));
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const toggleIndex = (idx: number) => {
+    setSelectedIndices((prev) => {
+      const next = new Set(prev);
+      if (next.has(idx)) next.delete(idx);
+      else next.add(idx);
+      return next;
+    });
+  };
+
+  const actionableCount = preview
+    ? preview.items.filter(
+        (i) =>
+          i.valid &&
+          selectedIndices.has(i.index) &&
+          (!i.isDuplicate || overwriteDuplicates)
+      ).length
+    : 0;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-2xl max-h-[88vh] rounded-2xl bg-[#10141D] border border-white/[0.1] shadow-2xl flex flex-col overflow-hidden"
+      >
+        <div className="px-5 py-4 border-b border-white/[0.07] flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-teal-500/15 border border-teal-500/30 flex items-center justify-center text-teal-400">
+              <Upload className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-100">
+                Nạp danh sách kênh được chia sẻ
+              </h2>
+              <p className="text-[11px] text-zinc-400">
+                Chọn file `.json` được xuất từ máy khác hoặc dán trực tiếp mã JSON / danh sách link.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.07] cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-4 space-y-3 border-b border-white/[0.06] bg-black/20">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <button
+              type="button"
+              onClick={handlePickFile}
+              disabled={loadingPreview || importing}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-teal-600/20 hover:bg-teal-600/30 border border-teal-500/35 text-xs font-medium text-teal-200 transition-colors cursor-pointer"
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+              <span>Chọn file .json từ máy</span>
+            </button>
+            {sourceLabel && (
+              <span className="text-[11px] font-mono text-zinc-400 truncate max-w-[360px]">
+                Nguồn: {sourceLabel}
+              </span>
+            )}
+          </div>
+
+          <div className="space-y-1.5">
+            <textarea
+              rows={3}
+              value={rawText}
+              onChange={(e) => setRawText(e.target.value)}
+              onPaste={(e) => {
+                const pasted = e.clipboardData.getData("text");
+                if (pasted.trim().startsWith("{") || pasted.trim().startsWith("[")) {
+                  setTimeout(() => void handleParseText(pasted), 30);
+                }
+              }}
+              placeholder='Hoặc dán mã JSON chia sẻ ({"format":"streamvault-channels",...}) hoặc mỗi dòng 1 URL vào đây...'
+              className="w-full px-3 py-2 rounded-lg sv-input text-xs font-mono resize-y"
+            />
+            <div className="flex items-center justify-between gap-2">
+              <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={overwriteDuplicates}
+                  onChange={(e) => setOverwriteDuplicates(e.target.checked)}
+                  className="accent-teal-500 cursor-pointer"
+                />
+                <span>Cập nhật tên & cấu hình nếu kênh đã tồn tại</span>
+              </label>
+              <button
+                type="button"
+                onClick={() => void handleParseText()}
+                disabled={loadingPreview || importing || !rawText.trim()}
+                className="px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.09] disabled:opacity-45 text-xs font-medium text-zinc-200 cursor-pointer"
+              >
+                {loadingPreview ? "Đang đọc..." : "Kiểm tra mã dán"}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-4 space-y-2 min-h-[170px]">
+          {!preview ? (
+            <div className="text-center py-8 text-xs text-zinc-500">
+              Chọn file `.json` hoặc dán mã chia sẻ ở trên để xem trước danh sách kênh trước khi nạp.
+            </div>
+          ) : (
+            <>
+              <div className="flex items-center justify-between gap-2 text-[11px] pb-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono">
+                    {preview.newCount} mới
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-mono">
+                    {preview.duplicateCount} trùng URL
+                  </span>
+                  {preview.invalidCount > 0 && (
+                    <span className="px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30 font-mono">
+                      {preview.invalidCount} lỗi
+                    </span>
+                  )}
+                </div>
+                <span className="text-zinc-500 font-mono">
+                  Tổng: {preview.totalCount} kênh
+                </span>
+              </div>
+
+              {preview.items.map((item) => {
+                const checked = item.valid && selectedIndices.has(item.index);
+                const meta = item.platform ? platformMeta(item.platform) : null;
+                return (
+                  <label
+                    key={item.index}
+                    className={`flex items-center gap-3 px-3 py-2 rounded-lg border transition-colors ${
+                      !item.valid
+                        ? "bg-rose-500/5 border-rose-500/25 opacity-75"
+                        : checked
+                        ? "bg-white/[0.04] border-teal-500/35 cursor-pointer"
+                        : "bg-black/20 border-white/[0.05] opacity-65 cursor-pointer"
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      disabled={!item.valid}
+                      checked={checked}
+                      onChange={() => toggleIndex(item.index)}
+                      className="accent-teal-500 cursor-pointer shrink-0 disabled:cursor-not-allowed"
+                    />
+                    {meta ? (
+                      <span
+                        className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border shrink-0 ${meta.badgeClass}`}
+                      >
+                        {meta.tag}
+                      </span>
+                    ) : (
+                      <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border shrink-0 bg-rose-500/15 text-rose-300 border-rose-500/30">
+                        ERR
+                      </span>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-xs font-medium text-zinc-100 truncate">
+                          {item.displayName}
+                        </span>
+                        {!item.valid ? (
+                          <span className="text-[10px] text-rose-300">
+                            {item.error ?? "Không hợp lệ"}
+                          </span>
+                        ) : item.isDuplicate ? (
+                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                            {overwriteDuplicates ? "Sẽ cập nhật đè" : "Đã có (bỏ qua)"}
+                          </span>
+                        ) : (
+                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                            Mới
+                          </span>
+                        )}
+                        {item.avatarsCount > 0 && (
+                          <span className="text-[10px] text-teal-300/80">
+                            +{item.avatarsCount} ảnh
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] font-mono text-zinc-500 truncate">
+                        {item.normalizedUrl ?? item.rawUrl}
+                      </div>
+                    </div>
+                  </label>
+                );
+              })}
+            </>
+          )}
+        </div>
+
+        <div className="px-5 py-3.5 border-t border-white/[0.07] bg-black/25 space-y-2.5">
+          {error && (
+            <div className="rounded-lg px-3 py-2 text-xs flex items-center gap-2 border bg-rose-500/10 border-rose-500/30 text-rose-200">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+              <span>{error}</span>
+            </div>
+          )}
+
+          {result && (
+            <div className="rounded-lg px-3 py-2 text-xs flex items-center gap-2 border bg-emerald-500/10 border-emerald-500/30 text-emerald-200">
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                Hoàn tất: đã thêm mới <strong>{result.addedCount}</strong> kênh
+                {result.updatedCount > 0
+                  ? `, cập nhật ${result.updatedCount} kênh`
+                  : ""}
+                {result.skippedCount > 0
+                  ? `, bỏ qua ${result.skippedCount} kênh`
+                  : ""}
+                .
+              </span>
+            </div>
+          )}
+
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-3.5 py-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.08] text-xs font-medium text-zinc-200 cursor-pointer"
+            >
+              {result ? "Đóng" : "Hủy"}
+            </button>
+            <button
+              type="button"
+              onClick={handleConfirmImport}
+              disabled={importing || loadingPreview || actionableCount === 0}
+              className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:opacity-45 text-xs font-semibold text-white transition-colors cursor-pointer disabled:cursor-not-allowed"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>
+                {importing
+                  ? "Đang nạp..."
+                  : `Nạp ${actionableCount} kênh`}
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
