@@ -1,6 +1,8 @@
+mod cleaner;
 mod commands;
 mod db;
 mod editor;
+mod library_sync;
 mod models;
 mod monitor;
 mod platform;
@@ -12,22 +14,42 @@ mod tools;
 use crate::db::Database;
 use crate::models::{Channel, EngineStatus};
 use crate::monitor::{spawn_monitor_loop, AppCore};
-use crate::preview_server::{start_preview_server, PreviewServerState};
+use crate::preview_server::{
+    build_default_relay_client, start_preview_server, PreviewServerState,
+};
 use crate::tools::{check_engine_status, sync_windows_autostart_on_startup};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, LogicalSize, Manager, PhysicalPosition, WindowEvent, Wry};
 use tokio::sync::{Mutex, Notify, Semaphore};
 
 pub(crate) struct TrayAutostartMenuItem(pub CheckMenuItem<Wry>);
+pub(crate) struct TrayIconHandle(pub TrayIcon<Wry>);
 
 pub(crate) fn show_main_window(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+    }
+}
+
+pub(crate) fn hide_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+}
+
+pub(crate) fn sync_tray_ghost_appearance(app: &tauri::AppHandle, ghost_mode: bool) {
+    if let Some(tray_state) = app.try_state::<TrayIconHandle>() {
+        let tooltip = if ghost_mode {
+            "Background Sync"
+        } else {
+            "StreamVault"
+        };
+        let _ = tray_state.0.set_tooltip(Some(tooltip));
     }
 }
 
@@ -109,6 +131,12 @@ pub fn run() {
                 .expect("Failed to load settings");
             let _ = std::fs::create_dir_all(&settings.save_dir);
 
+            if settings.ghost_mode && (!settings.auto_start || !settings.minimize_to_tray) {
+                settings.auto_start = true;
+                settings.minimize_to_tray = true;
+                let _ = db.save_settings(&settings);
+            }
+
             let synced_autostart = sync_windows_autostart_on_startup(settings.auto_start);
             if synced_autostart != settings.auto_start {
                 settings.auto_start = synced_autostart;
@@ -123,12 +151,20 @@ pub fn run() {
 
             let settings_arc = Arc::new(RwLock::new(settings.clone()));
             let editor_media = Arc::new(RwLock::new(HashMap::new()));
+            let thumb_semaphore = Arc::new(Semaphore::new(4));
+            let thumb_locks = Arc::new(Mutex::new(HashMap::new()));
+            let hls_relays = Arc::new(RwLock::new(HashMap::new()));
 
             let preview_port = tauri::async_runtime::block_on(async {
                 start_preview_server(PreviewServerState {
                     settings: Arc::clone(&settings_arc),
                     db: Arc::clone(&db),
                     editor_media: Arc::clone(&editor_media),
+                    app_data_dir: app_data_dir.clone(),
+                    thumb_semaphore: Arc::clone(&thumb_semaphore),
+                    thumb_locks: Arc::clone(&thumb_locks),
+                    hls_relays: Arc::clone(&hls_relays),
+                    relay_client: build_default_relay_client(),
                 })
                 .await
                 .unwrap_or(0)
@@ -156,6 +192,14 @@ pub fn run() {
                 wake_notify: Arc::new(Notify::new()),
                 editor_media,
                 editor_export_cancel: Arc::new(Mutex::new(None)),
+                thumb_semaphore,
+                thumb_locks,
+                screenshot_in_flight: Arc::new(Mutex::new(HashSet::new())),
+                screenshot_semaphore: Arc::new(Semaphore::new(3)),
+                hls_relays,
+                active_write_paths: Arc::new(RwLock::new(HashSet::new())),
+                library_sync_lock: Arc::new(Mutex::new(())),
+                recovery_lock: Arc::new(Mutex::new(())),
             });
 
             app.manage(Arc::clone(&core));
@@ -183,16 +227,21 @@ pub fn run() {
 
             app.manage(TrayAutostartMenuItem(autostart_item.clone()));
 
+            let initial_tooltip = if settings.ghost_mode {
+                "Background Sync"
+            } else {
+                "StreamVault"
+            };
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&tray_menu)
-                .tooltip("StreamVault")
+                .tooltip(initial_tooltip)
                 .show_menu_on_left_click(false);
 
             if let Some(icon) = app.default_window_icon().cloned() {
                 tray_builder = tray_builder.icon(icon);
             }
 
-            tray_builder
+            let tray_icon = tray_builder
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "open" => {
                         show_main_window(app);
@@ -212,8 +261,11 @@ pub fn run() {
                     }
                     "toggle_autostart" => {
                         let core = app.state::<Arc<AppCore>>().inner().clone();
-                        let prev = core.settings.read().expect("settings lock").auto_start;
-                        let next = !prev;
+                        let (prev, ghost) = {
+                            let s = core.settings.read().expect("settings lock");
+                            (s.auto_start, s.ghost_mode)
+                        };
+                        let next = if ghost { true } else { !prev };
                         if crate::tools::set_windows_autostart(next).is_ok() {
                             let updated = {
                                 let mut lock = core.settings.write().expect("settings lock");
@@ -250,15 +302,46 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        show_main_window(tray.app_handle());
+                        let app_handle = tray.app_handle();
+                        let ghost = app_handle
+                            .try_state::<Arc<AppCore>>()
+                            .map(|c| c.settings.read().expect("settings lock").ghost_mode)
+                            .unwrap_or(false);
+                        if !ghost {
+                            show_main_window(app_handle);
+                        }
                     }
                 })
                 .build(app)?;
+
+            app.manage(TrayIconHandle(tray_icon));
 
             // Main window starts hidden in tauri.conf.json (`visible: false`);
             // only show it when launched normally without `--minimized`.
             if !start_minimized {
                 show_main_window(app.handle());
+            }
+
+            // Recover any interrupted recording sessions left in `.tmp_sessions`,
+            // then run smart startup junk cleanup and a 6-hour periodic cleaner.
+            {
+                let core_recovery = Arc::clone(&core);
+                let app_recovery = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    core_recovery
+                        .recover_orphaned_sessions(Some(&app_recovery))
+                        .await;
+                    core_recovery
+                        .run_auto_cleanup_if_enabled(Some(&app_recovery))
+                        .await;
+
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+                        core_recovery
+                            .run_auto_cleanup_if_enabled(Some(&app_recovery))
+                            .await;
+                    }
+                });
             }
 
             // Spawn background monitor loop
@@ -295,7 +378,12 @@ pub fn run() {
             commands::add_channels_bulk,
             commands::update_channel,
             commands::delete_channel,
+            commands::add_channel_images,
+            commands::remove_channel_image,
+            commands::set_channel_screenshot_config,
+            commands::capture_channel_screenshot_now,
             commands::check_channel_now,
+            commands::check_all_channels_now,
             commands::stop_channel_recording,
             commands::resume_channel_recording,
             commands::approve_channel_recording,
@@ -312,10 +400,29 @@ pub fn run() {
             commands::download_or_update_ytdlp_cmd,
             commands::probe_and_register_editor_media,
             commands::register_editor_image,
+            commands::create_editor_preview_proxy,
             commands::export_edited_video,
             commands::cancel_editor_export,
             commands::open_path_in_folder,
+            commands::scan_system_junk,
+            commands::clean_system_junk,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(core) = app_handle.try_state::<Arc<AppCore>>() {
+                    let core = core.inner().clone();
+                    tauri::async_runtime::block_on(async move {
+                        if core.has_active_sessions().await {
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(8),
+                                core.shutdown_all_recordings(),
+                            )
+                            .await;
+                        }
+                    });
+                }
+            }
+        });
 }

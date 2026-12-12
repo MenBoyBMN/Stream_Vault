@@ -1,27 +1,52 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ExternalLink, Radio, Video, X } from "lucide-react";
 import { api } from "../lib/api";
 import { formatDateTime, platformMeta } from "../lib/format";
 import { playAlertChime } from "../lib/sound";
 import type { AppStateSnapshot } from "../types";
 
+const AUTO_DISMISS_MS = 5000;
+
 export function LiveAlertPopup() {
   const [state, setState] = useState<AppStateSnapshot | null>(null);
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [batchBusy, setBatchBusy] = useState(false);
+  const [alertActive, setAlertActive] = useState(false);
+  const [remainingMs, setRemainingMs] = useState(AUTO_DISMISS_MS);
+  const [isHovered, setIsHovered] = useState(false);
+  const prevPendingCountRef = useRef(0);
 
   useEffect(() => {
     let mounted = true;
     api.getAppState().then((snap) => {
-      if (mounted) setState(snap);
+      if (!mounted) return;
+      setState(snap);
+      const count = snap.channels.filter((c) => c.status === "pendingApproval").length;
+      prevPendingCountRef.current = count;
+      if (count > 0) {
+        setRemainingMs(AUTO_DISMISS_MS);
+        setAlertActive(true);
+      }
     });
 
     const unlistenState = api.onStateUpdated((snap) => {
-      if (mounted) setState(snap);
+      if (!mounted) return;
+      setState(snap);
+      const count = snap.channels.filter((c) => c.status === "pendingApproval").length;
+      if (count === 0) {
+        setAlertActive(false);
+      } else if (prevPendingCountRef.current === 0 && count > 0) {
+        setRemainingMs(AUTO_DISMISS_MS);
+        setAlertActive(true);
+      }
+      prevPendingCountRef.current = count;
     });
     const unlistenTrigger = api.onLiveAlertTriggered((payload) => {
-      if (mounted && payload.playSound) {
+      if (!mounted) return;
+      setRemainingMs(AUTO_DISMISS_MS);
+      setAlertActive(true);
+      if (payload.playSound) {
         playAlertChime();
       }
     });
@@ -36,6 +61,27 @@ export function LiveAlertPopup() {
   const pendingChannels =
     state?.channels.filter((c) => c.status === "pendingApproval") ?? [];
   const maskDetails = state?.settings.alertMaskDetails ?? false;
+  const hasBusyAction =
+    batchBusy || Object.values(busyIds).some(Boolean);
+
+  useEffect(() => {
+    if (!alertActive || pendingChannels.length === 0 || isHovered || hasBusyAction) {
+      return;
+    }
+
+    const timer = window.setInterval(() => {
+      setRemainingMs((prev) => Math.max(0, prev - 100));
+    }, 100);
+
+    return () => window.clearInterval(timer);
+  }, [alertActive, pendingChannels.length, isHovered, hasBusyAction]);
+
+  useEffect(() => {
+    if (alertActive && remainingMs <= 0 && !isHovered && !hasBusyAction) {
+      setAlertActive(false);
+      api.dismissAlertPopup();
+    }
+  }, [alertActive, remainingMs, isHovered, hasBusyAction]);
 
   const handleApprove = async (id: string) => {
     setBusyIds((prev) => ({ ...prev, [id]: true }));
@@ -86,10 +132,17 @@ export function LiveAlertPopup() {
     setBatchBusy(false);
   };
 
+  const countdownSecs = Math.max(1, Math.ceil(remainingMs / 1000));
+  const countdownPct = Math.max(0, Math.min(100, (remainingMs / AUTO_DISMISS_MS) * 100));
+
   return (
-    <div className="h-full w-full flex flex-col bg-[#090B10] text-zinc-100 border border-teal-500/35 rounded-xl overflow-hidden shadow-2xl select-none">
+    <div
+      onMouseEnter={() => setIsHovered(true)}
+      onMouseLeave={() => setIsHovered(false)}
+      className="h-full w-full flex flex-col bg-[#090B10] text-zinc-100 border border-teal-500/35 rounded-xl overflow-hidden shadow-2xl select-none"
+    >
       {/* Header */}
-      <div className="flex items-center justify-between px-3.5 py-2.5 bg-[#0D1017] border-b border-white/[0.07] shrink-0">
+      <div className="relative flex items-center justify-between px-3.5 py-2.5 bg-[#0D1017] border-b border-white/[0.07] shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <span className="relative flex h-2.5 w-2.5 shrink-0">
             <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75" />
@@ -101,9 +154,24 @@ export function LiveAlertPopup() {
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {alertActive && pendingChannels.length > 0 && (
+            <span
+              title={
+                isHovered || hasBusyAction
+                  ? "Đang tạm giữ khi bạn rê chuột vào"
+                  : `Tự ẩn sau ${countdownSecs} giây nếu không thao tác`
+              }
+              className="px-1.5 py-0.5 rounded bg-white/[0.05] border border-white/[0.08] text-[10px] font-mono tabular-nums text-zinc-400"
+            >
+              {isHovered || hasBusyAction ? "Giữ" : `${countdownSecs}s`}
+            </span>
+          )}
           <button
             type="button"
-            onClick={() => api.showMainWindow()}
+            onClick={() => {
+              setAlertActive(false);
+              api.showMainWindow();
+            }}
             title="Mở cửa sổ chính StreamVault"
             className="flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.11] text-[11px] text-zinc-200 transition-colors cursor-pointer"
           >
@@ -112,7 +180,10 @@ export function LiveAlertPopup() {
           </button>
           <button
             type="button"
-            onClick={() => api.dismissAlertPopup()}
+            onClick={() => {
+              setAlertActive(false);
+              api.dismissAlertPopup();
+            }}
             title="Thu gọn thông báo (vẫn giữ chờ duyệt trong app)"
             aria-label="Thu gọn thông báo"
             className="p-1 rounded-md bg-white/[0.06] hover:bg-white/[0.11] text-zinc-400 hover:text-zinc-100 transition-colors cursor-pointer"
@@ -120,6 +191,17 @@ export function LiveAlertPopup() {
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
+
+        {alertActive && pendingChannels.length > 0 && (
+          <div className="absolute left-0 right-0 bottom-0 h-[2px] bg-white/[0.05]">
+            <div
+              style={{ width: `${countdownPct}%` }}
+              className={`h-full transition-[width] duration-100 linear ${
+                isHovered || hasBusyAction ? "bg-amber-400/70" : "bg-teal-400"
+              }`}
+            />
+          </div>
+        )}
       </div>
 
       {/* Pending list */}

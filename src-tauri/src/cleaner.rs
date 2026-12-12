@@ -1,0 +1,631 @@
+use crate::db::Database;
+use crate::editor::proxy_cache_dir;
+use crate::library_sync::normalize_path_key;
+use crate::recorder::get_session_metrics;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime};
+use tokio::sync::Mutex;
+
+const AUTO_PROXY_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+const STALE_TMP_PROXY_AGE: Duration = Duration::from_secs(3600);
+const RECENT_ASSET_GRACE: Duration = Duration::from_secs(120);
+const RECENT_SESSION_GRACE: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JunkCategoryReport {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub file_count: usize,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JunkScanReport {
+    pub scanned_at: String,
+    pub categories: Vec<JunkCategoryReport>,
+    pub total_bytes: u64,
+    pub total_files: usize,
+    pub active_recordings_skipped: usize,
+    pub active_export_skipped: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanJunkRequest {
+    pub proxies: bool,
+    pub editor_jobs: bool,
+    pub broken_sessions: bool,
+    pub orphaned_assets: bool,
+}
+
+impl CleanJunkRequest {
+    pub fn all() -> Self {
+        Self {
+            proxies: true,
+            editor_jobs: true,
+            broken_sessions: true,
+            orphaned_assets: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanJunkResult {
+    pub cleaned_at: String,
+    pub removed_files: usize,
+    pub removed_dirs: usize,
+    pub freed_bytes: u64,
+    pub removed_proxy_paths: Vec<String>,
+    pub remaining: JunkScanReport,
+}
+
+#[derive(Debug, Clone)]
+pub struct CleanerContext {
+    pub save_dir: String,
+    pub app_data_dir: PathBuf,
+    pub active_session_ids: HashSet<String>,
+    pub export_active: bool,
+    pub valid_recording_ids: HashSet<String>,
+    pub valid_channel_ids: HashSet<String>,
+    pub locked_thumb_ids: HashSet<String>,
+}
+
+#[derive(Default)]
+struct CategoryBucket {
+    files: Vec<(PathBuf, u64)>,
+    dirs: Vec<PathBuf>,
+    total_bytes: u64,
+    item_count: usize,
+}
+
+fn dir_stats(dir: &Path) -> (usize, u64) {
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                stack.push(p);
+            } else if ft.is_file() {
+                count += 1;
+                if let Ok(m) = entry.metadata() {
+                    bytes = bytes.saturating_add(m.len());
+                }
+            }
+        }
+    }
+    (count, bytes)
+}
+
+fn is_older_than(meta: &std::fs::Metadata, age: Duration, now: SystemTime) -> bool {
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    now.duration_since(modified)
+        .map(|d| d >= age)
+        .unwrap_or(false)
+}
+
+fn unique_proxy_dirs(save_dir: &str) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+
+    if !save_dir.trim().is_empty() {
+        let primary = proxy_cache_dir(save_dir);
+        let key = normalize_path_key(&primary);
+        if seen.insert(key) {
+            dirs.push(primary);
+        }
+    }
+
+    let fallback = std::env::temp_dir().join("streamvault_proxies");
+    let fallback_key = normalize_path_key(&fallback);
+    if seen.insert(fallback_key) {
+        dirs.push(fallback);
+    }
+
+    dirs
+}
+
+fn collect_proxy_bucket(save_dir: &str, smart_auto: bool, now: SystemTime) -> CategoryBucket {
+    let mut bucket = CategoryBucket::default();
+    for dir in unique_proxy_dirs(save_dir) {
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            let is_tmp = name.ends_with(".tmp.mp4");
+
+            if is_tmp {
+                if !is_older_than(&meta, STALE_TMP_PROXY_AGE, now) {
+                    continue;
+                }
+            } else if smart_auto && !is_older_than(&meta, AUTO_PROXY_MAX_AGE, now) {
+                continue;
+            }
+
+            let len = meta.len();
+            bucket.total_bytes = bucket.total_bytes.saturating_add(len);
+            bucket.item_count += 1;
+            bucket.files.push((path, len));
+        }
+    }
+    bucket
+}
+
+fn collect_editor_jobs_bucket(
+    save_dir: &str,
+    export_active: bool,
+) -> (CategoryBucket, bool) {
+    let mut bucket = CategoryBucket::default();
+    if save_dir.trim().is_empty() {
+        return (bucket, false);
+    }
+    let editor_tmp = PathBuf::from(save_dir).join(".tmp_editor");
+    if !editor_tmp.is_dir() {
+        return (bucket, false);
+    }
+    if export_active {
+        return (bucket, true);
+    }
+
+    let Ok(entries) = std::fs::read_dir(&editor_tmp) else {
+        return (bucket, false);
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.eq_ignore_ascii_case("proxies") {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            let (fcount, bytes) = dir_stats(&path);
+            bucket.total_bytes = bucket.total_bytes.saturating_add(bytes);
+            bucket.item_count += fcount.max(1);
+            bucket.dirs.push(path);
+        } else if path.is_file() {
+            let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            bucket.total_bytes = bucket.total_bytes.saturating_add(bytes);
+            bucket.item_count += 1;
+            bucket.files.push((path, bytes));
+        }
+    }
+    (bucket, false)
+}
+
+fn collect_broken_sessions_bucket(
+    save_dir: &str,
+    active_session_ids: &HashSet<String>,
+    now: SystemTime,
+) -> (CategoryBucket, usize) {
+    let mut bucket = CategoryBucket::default();
+    let mut skipped_active = 0usize;
+    if save_dir.trim().is_empty() {
+        return (bucket, 0);
+    }
+    let tmp_root = PathBuf::from(save_dir).join(".tmp_sessions");
+    if !tmp_root.is_dir() {
+        return (bucket, 0);
+    }
+
+    let Ok(entries) = std::fs::read_dir(&tmp_root) else {
+        return (bucket, 0);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if path.is_file() {
+            if let Ok(meta) = entry.metadata() {
+                if is_older_than(&meta, RECENT_SESSION_GRACE, now) {
+                    let len = meta.len();
+                    bucket.total_bytes = bucket.total_bytes.saturating_add(len);
+                    bucket.item_count += 1;
+                    bucket.files.push((path, len));
+                }
+            }
+            continue;
+        }
+        if !path.is_dir() {
+            continue;
+        }
+        if active_session_ids.contains(&name) {
+            skipped_active += 1;
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if !is_older_than(&meta, RECENT_SESSION_GRACE, now) {
+                continue;
+            }
+        }
+
+        // Preserve any session directory that still holds recoverable `.ts` segments.
+        let (bytes_before, _dur, seg_count) = get_session_metrics(&path);
+        if seg_count > 0 && bytes_before > 0 {
+            continue;
+        }
+
+        let (fcount, bytes) = dir_stats(&path);
+        bucket.total_bytes = bucket.total_bytes.saturating_add(bytes);
+        bucket.item_count += fcount.max(1);
+        bucket.dirs.push(path);
+    }
+
+    (bucket, skipped_active)
+}
+
+fn collect_orphaned_assets_bucket(ctx: &CleanerContext, now: SystemTime) -> CategoryBucket {
+    let mut bucket = CategoryBucket::default();
+
+    let thumbs_dir = ctx.app_data_dir.join("recording_thumbnails");
+    if thumbs_dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&thumbs_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if !is_older_than(&meta, RECENT_ASSET_GRACE, now) {
+                    continue;
+                }
+                let fname = entry.file_name().to_string_lossy().to_string();
+                let is_orphaned = if fname.contains(".tmp.") {
+                    true
+                } else if let Some(stem) = fname.strip_suffix(".jpg") {
+                    !ctx.valid_recording_ids.contains(stem)
+                        && !ctx.locked_thumb_ids.contains(stem)
+                } else {
+                    true
+                };
+
+                if is_orphaned {
+                    let len = meta.len();
+                    bucket.total_bytes = bucket.total_bytes.saturating_add(len);
+                    bucket.item_count += 1;
+                    bucket.files.push((path, len));
+                }
+            }
+        }
+    }
+
+    let ch_img_dir = ctx.app_data_dir.join("channel_images");
+    if ch_img_dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&ch_img_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                if path.is_file() {
+                    let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    bucket.total_bytes = bucket.total_bytes.saturating_add(len);
+                    bucket.item_count += 1;
+                    bucket.files.push((path, len));
+                    continue;
+                }
+                if !path.is_dir() || ctx.valid_channel_ids.contains(&name) {
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata() {
+                    if !is_older_than(&meta, RECENT_ASSET_GRACE, now) {
+                        continue;
+                    }
+                }
+                let (fcount, bytes) = dir_stats(&path);
+                bucket.total_bytes = bucket.total_bytes.saturating_add(bytes);
+                bucket.item_count += fcount.max(1);
+                bucket.dirs.push(path);
+            }
+        }
+    }
+
+    bucket
+}
+
+pub fn scan_junk_blocking(ctx: &CleanerContext) -> JunkScanReport {
+    let now = SystemTime::now();
+    let proxies = collect_proxy_bucket(&ctx.save_dir, false, now);
+    let (editor_jobs, active_export_skipped) =
+        collect_editor_jobs_bucket(&ctx.save_dir, ctx.export_active);
+    let (broken_sessions, active_recordings_skipped) =
+        collect_broken_sessions_bucket(&ctx.save_dir, &ctx.active_session_ids, now);
+    let orphaned_assets = collect_orphaned_assets_bucket(ctx, now);
+
+    let categories = vec![
+        JunkCategoryReport {
+            id: "proxies".to_string(),
+            label: "Proxy xem trước Video Studio".to_string(),
+            description: "Bản video 720p tạm để tua mượt (.tmp_editor/proxies). Xóa xong có thể tạo lại bất cứ lúc nào.".to_string(),
+            file_count: proxies.item_count,
+            total_bytes: proxies.total_bytes,
+        },
+        JunkCategoryReport {
+            id: "editorJobs".to_string(),
+            label: "File tạm xuất video lỗi".to_string(),
+            description: "Thư mục tạm còn sót từ các lần xuất/ghép video bị ngắt ngang trong .tmp_editor.".to_string(),
+            file_count: editor_jobs.item_count,
+            total_bytes: editor_jobs.total_bytes,
+        },
+        JunkCategoryReport {
+            id: "brokenSessions".to_string(),
+            label: "Phiên quay tạm rỗng / hỏng".to_string(),
+            description: "Thư mục rỗng trong .tmp_sessions không chứa dữ liệu video (luôn giữ nguyên phiên có thể khôi phục).".to_string(),
+            file_count: broken_sessions.item_count,
+            total_bytes: broken_sessions.total_bytes,
+        },
+        JunkCategoryReport {
+            id: "orphanedAssets".to_string(),
+            label: "Thumbnail & ảnh kênh mồ côi".to_string(),
+            description: "Ảnh thu nhỏ video hoặc ảnh kênh cũ còn sót trong AppData khi video/kênh đã bị xóa.".to_string(),
+            file_count: orphaned_assets.item_count,
+            total_bytes: orphaned_assets.total_bytes,
+        },
+    ];
+
+    let total_bytes: u64 = categories.iter().map(|c| c.total_bytes).sum();
+    let total_files: usize = categories.iter().map(|c| c.file_count).sum();
+
+    JunkScanReport {
+        scanned_at: Utc::now().to_rfc3339(),
+        categories,
+        total_bytes,
+        total_files,
+        active_recordings_skipped,
+        active_export_skipped,
+    }
+}
+
+fn delete_bucket(bucket: CategoryBucket) -> (usize, usize, u64, Vec<String>) {
+    let mut removed_files = 0usize;
+    let mut removed_dirs = 0usize;
+    let mut freed_bytes = 0u64;
+    let mut removed_paths = Vec::new();
+
+    for (file_path, len) in bucket.files {
+        if std::fs::remove_file(&file_path).is_ok() {
+            removed_files += 1;
+            freed_bytes = freed_bytes.saturating_add(len);
+            removed_paths.push(file_path.to_string_lossy().to_string());
+        }
+    }
+
+    for dir_path in bucket.dirs {
+        let (fcount, bytes) = dir_stats(&dir_path);
+        if std::fs::remove_dir_all(&dir_path).is_ok() {
+            removed_dirs += 1;
+            removed_files += fcount;
+            freed_bytes = freed_bytes.saturating_add(bytes);
+        }
+    }
+
+    (removed_files, removed_dirs, freed_bytes, removed_paths)
+}
+
+pub fn clean_junk_blocking(
+    ctx: &CleanerContext,
+    req: &CleanJunkRequest,
+    smart_auto: bool,
+) -> CleanJunkResult {
+    let now = SystemTime::now();
+    let mut removed_files = 0usize;
+    let mut removed_dirs = 0usize;
+    let mut freed_bytes = 0u64;
+    let mut removed_proxy_paths = Vec::new();
+
+    if req.proxies {
+        let bucket = collect_proxy_bucket(&ctx.save_dir, smart_auto, now);
+        let (f, d, b, paths) = delete_bucket(bucket);
+        removed_files += f;
+        removed_dirs += d;
+        freed_bytes = freed_bytes.saturating_add(b);
+        removed_proxy_paths = paths;
+    }
+
+    if req.editor_jobs {
+        let (bucket, _) = collect_editor_jobs_bucket(&ctx.save_dir, ctx.export_active);
+        let (f, d, b, _) = delete_bucket(bucket);
+        removed_files += f;
+        removed_dirs += d;
+        freed_bytes = freed_bytes.saturating_add(b);
+    }
+
+    if req.broken_sessions {
+        let (bucket, _) =
+            collect_broken_sessions_bucket(&ctx.save_dir, &ctx.active_session_ids, now);
+        let (f, d, b, _) = delete_bucket(bucket);
+        removed_files += f;
+        removed_dirs += d;
+        freed_bytes = freed_bytes.saturating_add(b);
+    }
+
+    if req.orphaned_assets {
+        let bucket = collect_orphaned_assets_bucket(ctx, now);
+        let (f, d, b, _) = delete_bucket(bucket);
+        removed_files += f;
+        removed_dirs += d;
+        freed_bytes = freed_bytes.saturating_add(b);
+    }
+
+    let remaining = scan_junk_blocking(ctx);
+
+    CleanJunkResult {
+        cleaned_at: Utc::now().to_rfc3339(),
+        removed_files,
+        removed_dirs,
+        freed_bytes,
+        removed_proxy_paths,
+        remaining,
+    }
+}
+
+pub fn purge_deleted_editor_media_tokens(
+    editor_media: &Arc<RwLock<HashMap<String, PathBuf>>>,
+    removed_paths: &[String],
+) {
+    if removed_paths.is_empty() {
+        return;
+    }
+    let removed_keys: HashSet<String> = removed_paths
+        .iter()
+        .map(|p| normalize_path_key(Path::new(p)))
+        .collect();
+    if let Ok(mut map) = editor_media.write() {
+        map.retain(|_, p| !removed_keys.contains(&normalize_path_key(p)));
+    }
+}
+
+pub fn collect_valid_ids_from_db(
+    db: &Database,
+    mem_channel_ids: HashSet<String>,
+) -> (HashSet<String>, HashSet<String>) {
+    let valid_recording_ids = db
+        .list_recordings()
+        .map(|recs| recs.into_iter().map(|r| r.id).collect())
+        .unwrap_or_default();
+    let mut valid_channel_ids = mem_channel_ids;
+    if let Ok(chs) = db.list_channels() {
+        for ch in chs {
+            valid_channel_ids.insert(ch.id);
+        }
+    }
+    (valid_recording_ids, valid_channel_ids)
+}
+
+pub async fn collect_locked_thumb_ids(
+    thumb_locks: &Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+) -> HashSet<String> {
+    let guard = thumb_locks.lock().await;
+    guard.keys().cloned().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use uuid::Uuid;
+
+    fn make_temp_root() -> PathBuf {
+        let root = std::env::temp_dir().join(format!("sv_cleaner_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn age_file_back(path: &Path, secs: u64) {
+        let past = SystemTime::now() - Duration::from_secs(secs);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true);
+        #[cfg(windows)]
+        if path.is_dir() {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.custom_flags(0x0200_0000); // FILE_FLAG_BACKUP_SEMANTICS
+        }
+        let f = opts.open(path).unwrap();
+        f.set_modified(past).unwrap();
+    }
+
+    #[test]
+    fn cleaner_preserves_recoverable_sessions_and_respects_smart_proxy_age() {
+        let root = make_temp_root();
+        let save_dir = root.join("save");
+        let app_data = root.join("appdata");
+        fs::create_dir_all(&save_dir).unwrap();
+        fs::create_dir_all(&app_data).unwrap();
+
+        // 1. Proxies: 1 fresh, 1 old (> 7d), 1 stale .tmp.mp4 (> 1h)
+        let proxies_dir = save_dir.join(".tmp_editor").join("proxies");
+        fs::create_dir_all(&proxies_dir).unwrap();
+        let fresh_proxy = proxies_dir.join("proxy_fresh.mp4");
+        let old_proxy = proxies_dir.join("proxy_old.mp4");
+        let stale_tmp = proxies_dir.join("proxy_tmp.tmp.mp4");
+        fs::write(&fresh_proxy, vec![1u8; 2048]).unwrap();
+        fs::write(&old_proxy, vec![2u8; 4096]).unwrap();
+        fs::write(&stale_tmp, vec![3u8; 1024]).unwrap();
+        age_file_back(&old_proxy, 8 * 24 * 3600);
+        age_file_back(&stale_tmp, 7200);
+
+        // 2. Orphaned editor job dir
+        let job_dir = save_dir.join(".tmp_editor").join("job-123");
+        fs::create_dir_all(&job_dir).unwrap();
+        fs::write(job_dir.join("concat.txt"), b"file 'a.mp4'").unwrap();
+
+        // 3. Sessions: 1 broken empty, 1 recoverable with .ts data
+        let broken_sess = save_dir.join(".tmp_sessions").join("broken-sess");
+        fs::create_dir_all(&broken_sess).unwrap();
+        fs::write(broken_sess.join("session_meta.json"), b"{}").unwrap();
+        age_file_back(&broken_sess, 600);
+
+        let rec_sess = save_dir.join(".tmp_sessions").join("recoverable-sess");
+        fs::create_dir_all(&rec_sess).unwrap();
+        let seg = rec_sess.join("seg_00001.ts");
+        fs::write(&seg, vec![9u8; 4096]).unwrap();
+        age_file_back(&seg, 600);
+        age_file_back(&rec_sess, 600);
+
+        // 4. Thumbnails: 1 valid, 1 orphaned
+        let thumbs_dir = app_data.join("recording_thumbnails");
+        fs::create_dir_all(&thumbs_dir).unwrap();
+        let valid_thumb = thumbs_dir.join("rec-1.jpg");
+        let orphan_thumb = thumbs_dir.join("rec-deleted.jpg");
+        fs::write(&valid_thumb, vec![5u8; 512]).unwrap();
+        fs::write(&orphan_thumb, vec![6u8; 1024]).unwrap();
+        age_file_back(&valid_thumb, 300);
+        age_file_back(&orphan_thumb, 300);
+
+        let ctx = CleanerContext {
+            save_dir: save_dir.to_string_lossy().to_string(),
+            app_data_dir: app_data.clone(),
+            active_session_ids: HashSet::new(),
+            export_active: false,
+            valid_recording_ids: HashSet::from(["rec-1".to_string()]),
+            valid_channel_ids: HashSet::new(),
+            locked_thumb_ids: HashSet::new(),
+        };
+
+        // Smart auto-clean keeps fresh_proxy, deletes old_proxy, stale_tmp, job_dir, broken_sess, orphan_thumb
+        let auto_res = clean_junk_blocking(&ctx, &CleanJunkRequest::all(), true);
+        assert!(fresh_proxy.is_file());
+        assert!(!old_proxy.is_file());
+        assert!(!stale_tmp.is_file());
+        assert!(!job_dir.exists());
+        assert!(!broken_sess.exists());
+        assert!(rec_sess.is_dir());
+        assert!(seg.is_file());
+        assert!(valid_thumb.is_file());
+        assert!(!orphan_thumb.is_file());
+        assert!(auto_res.freed_bytes > 0);
+
+        // Manual clean deletes fresh_proxy as well
+        let manual_res = clean_junk_blocking(&ctx, &CleanJunkRequest::all(), false);
+        assert!(!fresh_proxy.is_file());
+        assert_eq!(manual_res.freed_bytes, 2048);
+        assert!(rec_sess.is_dir());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

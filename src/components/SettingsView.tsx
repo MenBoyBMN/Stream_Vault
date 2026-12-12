@@ -2,26 +2,33 @@ import { useEffect, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   BellRing,
+  Camera,
   CheckCircle2,
   Cpu,
   Download,
   Folder,
+  Ghost,
   Globe,
   HardDrive,
   RefreshCw,
   Save,
   Shield,
+  Sparkles,
+  Trash2,
   XCircle,
 } from "lucide-react";
 import type {
   AppSettings,
+  CleanJunkRequest,
   EngineStatus,
+  JunkScanReport,
   Platform,
   PlatformConfig,
   PlatformSpec,
   RecordMode,
   ResolutionCap,
 } from "../types";
+import { api } from "../lib/api";
 import { formatBytes } from "../lib/format";
 import { ToggleSwitch } from "./ui/ToggleSwitch";
 
@@ -59,6 +66,19 @@ export function SettingsView({
   const [togglingAutoStart, setTogglingAutoStart] = useState(false);
   const [savingToggleKey, setSavingToggleKey] = useState<string | null>(null);
   const [downloadingYtdlp, setDownloadingYtdlp] = useState(false);
+  const [junkReport, setJunkReport] = useState<JunkScanReport | null>(null);
+  const [scanningJunk, setScanningJunk] = useState(false);
+  const [cleaningJunk, setCleaningJunk] = useState(false);
+  const [selectedJunk, setSelectedJunk] = useState<CleanJunkRequest>({
+    proxies: true,
+    editorJobs: true,
+    brokenSessions: true,
+    orphanedAssets: true,
+  });
+  const [cleanFeedback, setCleanFeedback] = useState<{
+    type: "ok" | "err";
+    text: string;
+  } | null>(null);
   const [notice, setNotice] = useState<{
     type: "ok" | "err";
     text: string;
@@ -88,8 +108,11 @@ export function SettingsView({
         globalMonitoringPaused: settings.globalMonitoringPaused,
         alertMaskDetails: settings.alertMaskDetails,
         alertSoundEnabled: settings.alertSoundEnabled,
+        liveScreenshotEnabled: settings.liveScreenshotEnabled,
+        autoCleanupJunk: settings.autoCleanupJunk,
         minimizeToTray: settings.minimizeToTray,
         discreetMode: settings.discreetMode,
+        ghostMode: settings.ghostMode,
       }));
     }
   }, [settings]);
@@ -158,24 +181,40 @@ export function SettingsView({
     key:
       | "alertMaskDetails"
       | "alertSoundEnabled"
+      | "liveScreenshotEnabled"
+      | "autoCleanupJunk"
       | "minimizeToTray"
-      | "discreetMode",
+      | "discreetMode"
+      | "ghostMode",
     enabled: boolean
   ) => {
-    const prevValue = draft[key];
-    setDraft((p) => ({ ...p, [key]: enabled }));
+    const prevDraft = draft;
+    const patch: Partial<AppSettings> =
+      key === "ghostMode" && enabled
+        ? { ghostMode: true, autoStart: true, minimizeToTray: true }
+        : { [key]: enabled };
+
+    setDraft((p) => ({ ...p, ...patch }));
     setSavingToggleKey(key);
     setNotice(null);
 
     const payload: AppSettings = dirtyRef.current
-      ? { ...settings, [key]: enabled }
-      : { ...draft, [key]: enabled };
+      ? { ...settings, ...patch }
+      : { ...draft, ...patch };
 
     try {
       lastSyncedJsonRef.current = JSON.stringify(payload);
       await onSaveSettings(payload);
+      if (key === "ghostMode") {
+        setNotice({
+          type: "ok",
+          text: enabled
+            ? "Đã bật Chế độ Bóng Ma: tự động ghi hình ngầm không cần duyệt và tắt toàn bộ thông báo."
+            : "Đã tắt Chế độ Bóng Ma. Cài đặt xét duyệt và thông báo trước đó đã được khôi phục.",
+        });
+      }
     } catch (err) {
-      setDraft((p) => ({ ...p, [key]: prevValue }));
+      setDraft(prevDraft);
       lastSyncedJsonRef.current = JSON.stringify(settings);
       setNotice({
         type: "err",
@@ -228,6 +267,68 @@ export function SettingsView({
       setDownloadingYtdlp(false);
     }
   };
+
+  const handleScanJunk = async () => {
+    setScanningJunk(true);
+    setCleanFeedback(null);
+    try {
+      const report = await api.scanSystemJunk();
+      setJunkReport(report);
+    } catch (err) {
+      setCleanFeedback({
+        type: "err",
+        text: typeof err === "string" ? err : String(err),
+      });
+    } finally {
+      setScanningJunk(false);
+    }
+  };
+
+  useEffect(() => {
+    void handleScanJunk();
+  }, [settings.saveDir]);
+
+  const handleCleanJunk = async () => {
+    setCleaningJunk(true);
+    setCleanFeedback(null);
+    try {
+      const res = await api.cleanSystemJunk(selectedJunk);
+      setJunkReport(res.remaining);
+      if (res.removedFiles === 0 && res.removedDirs === 0) {
+        setCleanFeedback({
+          type: "ok",
+          text: "Không có file rác nào cần xóa trong các mục đã chọn.",
+        });
+      } else {
+        setCleanFeedback({
+          type: "ok",
+          text: `Đã dọn sạch ${res.removedFiles} file${
+            res.removedDirs > 0 ? ` (${res.removedDirs} thư mục)` : ""
+          }, giải phóng ${formatBytes(res.freedBytes)}.`,
+        });
+      }
+    } catch (err) {
+      setCleanFeedback({
+        type: "err",
+        text: typeof err === "string" ? err : String(err),
+      });
+    } finally {
+      setCleaningJunk(false);
+    }
+  };
+
+  const selectedJunkBytes = junkReport
+    ? junkReport.categories.reduce(
+        (sum, cat) => (selectedJunk[cat.id] ? sum + cat.totalBytes : sum),
+        0
+      )
+    : 0;
+  const selectedJunkFiles = junkReport
+    ? junkReport.categories.reduce(
+        (sum, cat) => (selectedJunk[cat.id] ? sum + cat.fileCount : sum),
+        0
+      )
+    : 0;
 
   const selectedSpec = supportedPlatforms.find((p) => p.id === selectedPlatform);
 
@@ -576,6 +677,149 @@ export function SettingsView({
         </div>
       </section>
 
+      {/* System Junk & Cache Cleaner */}
+      <section className="rounded-xl sv-card p-5 space-y-4">
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-emerald-500/12 border border-emerald-500/25 flex items-center justify-center text-emerald-400">
+              <Sparkles className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-100">
+                Dọn rác & Cache hệ thống
+              </h2>
+              <p className="text-[11px] text-zinc-400">
+                Quét và dọn các file tạm phát sinh khi quay livestream, dựng/xuất video (không đụng tới video đã quay hay bản Recovered).
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleScanJunk}
+              disabled={scanningJunk || cleaningJunk}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] disabled:opacity-50 border border-white/[0.08] text-xs font-medium text-zinc-200 transition-colors cursor-pointer"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${scanningJunk ? "animate-spin" : ""}`}
+              />
+              <span>{scanningJunk ? "Đang quét..." : "Quét lại"}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleCleanJunk}
+              disabled={cleaningJunk || scanningJunk || selectedJunkFiles === 0}
+              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-xs font-semibold text-white transition-colors cursor-pointer disabled:cursor-not-allowed"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>
+                {cleaningJunk
+                  ? "Đang dọn..."
+                  : selectedJunkBytes > 0
+                  ? `Dọn ngay (${formatBytes(selectedJunkBytes)})`
+                  : "Dọn rác ngay"}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-4 rounded-lg sv-well p-3">
+          <div className="space-y-0.5">
+            <div className="text-xs font-medium text-zinc-200">
+              Tự động dọn rác thông minh (khi mở app & định kỳ mỗi 6 giờ)
+            </div>
+            <div className="text-[11px] text-zinc-500">
+              Tự xóa ngay job xuất lỗi, phiên quay rỗng, ảnh mồ côi; xóa Proxy không dùng quá 7 ngày và tự xóa Proxy ngay khi bạn xóa video gốc.
+            </div>
+          </div>
+          <ToggleSwitch
+            checked={draft.autoCleanupJunk}
+            disabled={savingToggleKey === "autoCleanupJunk"}
+            onChange={(v) => handleImmediateToggle("autoCleanupJunk", v)}
+          />
+        </div>
+
+        {junkReport && (junkReport.activeRecordingsSkipped > 0 || junkReport.activeExportSkipped) && (
+          <div className="rounded-lg bg-amber-500/10 border border-amber-500/25 px-3 py-2 text-[11px] text-amber-200">
+            Đang tự động bỏ qua{" "}
+            {junkReport.activeRecordingsSkipped > 0
+              ? `${junkReport.activeRecordingsSkipped} phiên quay đang chạy`
+              : ""}
+            {junkReport.activeRecordingsSkipped > 0 && junkReport.activeExportSkipped
+              ? " và "
+              : ""}
+            {junkReport.activeExportSkipped
+              ? "tiến trình xuất video đang hoạt động"
+              : ""}{" "}
+            để đảm bảo an toàn.
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+          {(junkReport?.categories ?? []).map((cat) => {
+            const checked = selectedJunk[cat.id];
+            const hasJunk = cat.fileCount > 0 || cat.totalBytes > 0;
+            return (
+              <label
+                key={cat.id}
+                className={`rounded-lg border p-3 flex items-start gap-2.5 cursor-pointer transition-colors ${
+                  checked
+                    ? "bg-white/[0.04] border-emerald-500/35"
+                    : "bg-black/20 border-white/[0.06] opacity-70"
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  onChange={(e) =>
+                    setSelectedJunk((prev) => ({
+                      ...prev,
+                      [cat.id]: e.target.checked,
+                    }))
+                  }
+                  className="mt-0.5 accent-emerald-500 cursor-pointer"
+                />
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-zinc-200 truncate">
+                      {cat.label}
+                    </span>
+                    <span
+                      className={`text-[11px] font-mono tabular-nums shrink-0 ${
+                        hasJunk ? "text-emerald-300 font-semibold" : "text-zinc-500"
+                      }`}
+                    >
+                      {cat.fileCount} mục • {formatBytes(cat.totalBytes)}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-zinc-500 leading-relaxed">
+                    {cat.description}
+                  </p>
+                </div>
+              </label>
+            );
+          })}
+        </div>
+
+        {cleanFeedback && (
+          <div
+            className={`rounded-lg px-3 py-2 text-xs flex items-center gap-2 border ${
+              cleanFeedback.type === "ok"
+                ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-200"
+                : "bg-rose-500/10 border-rose-500/30 text-rose-200"
+            }`}
+          >
+            {cleanFeedback.type === "ok" ? (
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <XCircle className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span>{cleanFeedback.text}</span>
+          </div>
+        )}
+      </section>
+
       {/* Approval & Live Notification Settings */}
       <section className="rounded-xl sv-card p-5 space-y-4">
         <div className="flex items-center gap-2.5">
@@ -591,6 +835,15 @@ export function SettingsView({
             </p>
           </div>
         </div>
+
+        {draft.ghostMode && (
+          <div className="rounded-lg bg-violet-500/10 border border-violet-500/30 px-3.5 py-2 text-[11px] text-violet-200 flex items-center gap-2">
+            <Ghost className="w-3.5 h-3.5 text-violet-300 shrink-0" />
+            <span>
+              Chế độ Bóng Ma đang bật: mọi kênh tự động ghi hình ngầm và tắt hoàn toàn popup/âm thanh (các tùy chọn bên dưới vẫn được giữ nguyên cho tới khi bạn tắt Bóng Ma).
+            </span>
+          </div>
+        )}
 
         <div>
           <label className="block text-xs font-medium text-zinc-300 mb-1.5">
@@ -652,6 +905,101 @@ export function SettingsView({
         </div>
       </section>
 
+      {/* Live Screenshot Settings */}
+      <section className="rounded-xl sv-card p-5 space-y-4">
+        <div className="flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-lg bg-teal-500/12 border border-teal-500/25 flex items-center justify-center text-teal-400">
+            <Camera className="w-4 h-4" />
+          </div>
+          <div>
+            <h2 className="text-sm font-semibold text-zinc-100">
+              Ảnh chụp xem nhanh khi đang ghi hình (Live Screenshot)
+            </h2>
+            <p className="text-[11px] text-zinc-400">
+              Tự động trích 1 khung hình trực tiếp từ phân đoạn đang ghi trên đĩa (không tốn băng thông mạng, chỉ giữ 1 ảnh mới nhất).
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-4 pt-1">
+          <div>
+            <div className="text-xs font-medium text-zinc-200">
+              Mặc định bật tự động chụp ảnh trên các thẻ kênh đang ghi hình
+            </div>
+            <div className="text-[11px] text-zinc-400 mt-0.5">
+              Vẫn có thể bật/tắt hoặc đổi chu kỳ riêng cho từng kênh ở Trung tâm theo dõi.
+            </div>
+          </div>
+          <ToggleSwitch
+            disabled={savingToggleKey === "liveScreenshotEnabled"}
+            checked={draft.liveScreenshotEnabled}
+            onChange={(checked) =>
+              handleImmediateToggle("liveScreenshotEnabled", checked)
+            }
+            ariaLabel="Mặc định bật chụp ảnh xem nhanh"
+          />
+        </div>
+
+        <div className="pt-3 border-t border-white/[0.06] flex items-center justify-between gap-4 flex-wrap">
+          <div>
+            <label
+              htmlFor="default-screenshot-interval"
+              className="block text-xs font-medium text-zinc-200"
+            >
+              Chu kỳ chụp mặc định (4 – 3600 giây)
+            </label>
+            <p className="text-[11px] text-zinc-400 mt-0.5">
+              Hệ thống sẽ lặp lại việc cập nhật ảnh trên thẻ theo khoảng thời gian này cho tới khi ngừng live hoặc tắt.
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            <div className="inline-flex items-center gap-1">
+              {[5, 10, 15, 30, 60].map((secs) => (
+                <button
+                  key={secs}
+                  type="button"
+                  onClick={() =>
+                    updateDraft((p) => ({
+                      ...p,
+                      liveScreenshotIntervalSecs: secs,
+                    }))
+                  }
+                  className={`px-2 py-1 rounded-md text-[11px] font-mono cursor-pointer transition-colors border ${
+                    draft.liveScreenshotIntervalSecs === secs
+                      ? "bg-teal-500/20 border-teal-400/50 text-teal-200"
+                      : "bg-white/[0.04] border-white/[0.07] text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  {secs}s
+                </button>
+              ))}
+            </div>
+            <div className="inline-flex items-center gap-1.5">
+              <input
+                id="default-screenshot-interval"
+                type="number"
+                min={4}
+                max={3600}
+                value={draft.liveScreenshotIntervalSecs}
+                onChange={(e) => {
+                  const raw = Number(e.target.value);
+                  const val = Number.isFinite(raw)
+                    ? Math.max(4, Math.min(3600, Math.floor(raw)))
+                    : 15;
+                  updateDraft((p) => ({
+                    ...p,
+                    liveScreenshotIntervalSecs: val,
+                  }));
+                }}
+                className="w-20 px-2.5 py-1.5 rounded-lg sv-input text-xs font-mono tabular-nums"
+              />
+              <span className="text-xs text-zinc-400 font-mono">giây</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
       {/* Discreet & Tray Behavior */}
       <section className="rounded-xl sv-card p-5 space-y-3.5">
         <div className="flex items-center gap-2.5">
@@ -678,7 +1026,7 @@ export function SettingsView({
             </div>
           </div>
           <ToggleSwitch
-            disabled={savingToggleKey === "minimizeToTray"}
+            disabled={savingToggleKey === "minimizeToTray" || draft.ghostMode}
             checked={draft.minimizeToTray}
             onChange={(checked) =>
               handleImmediateToggle("minimizeToTray", checked)
@@ -727,10 +1075,39 @@ export function SettingsView({
             </div>
           </div>
           <ToggleSwitch
-            disabled={togglingAutoStart}
+            disabled={togglingAutoStart || draft.ghostMode}
             checked={draft.autoStart}
             onChange={handleToggleAutoStart}
             ariaLabel="Khởi động ngầm cùng Windows"
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-4 pt-3 border-t border-white/[0.06]">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 flex-wrap">
+              <Ghost className="w-3.5 h-3.5 text-violet-400 shrink-0" />
+              <span className="text-xs font-semibold text-zinc-100">
+                Chế độ Bóng Ma (Ẩn hoàn toàn & Tự ghi hình ngầm)
+              </span>
+              <span
+                className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
+                  draft.ghostMode
+                    ? "bg-violet-500/20 text-violet-200 border border-violet-500/35"
+                    : "bg-white/[0.05] text-zinc-400 border border-white/[0.08]"
+                }`}
+              >
+                {draft.ghostMode ? "Đang kích hoạt" : "Đang tắt"}
+              </span>
+            </div>
+            <div className="text-[11px] text-zinc-400 leading-relaxed">
+              Tự động ghi hình tất cả kênh khi phát hiện live mà không cần duyệt, tắt hoàn toàn popup và âm thanh, tự bật khởi động ngầm cùng Windows và ẩn cửa sổ xuống khay hệ thống ngay lập tức. Khi đang bật, nhấp chuột trái vào icon khay sẽ không mở app (chuột phải → Mở để vào lại).
+            </div>
+          </div>
+          <ToggleSwitch
+            disabled={savingToggleKey === "ghostMode"}
+            checked={draft.ghostMode}
+            onChange={(checked) => handleImmediateToggle("ghostMode", checked)}
+            ariaLabel="Chế độ Bóng Ma"
           />
         </div>
       </section>

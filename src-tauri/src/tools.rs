@@ -22,6 +22,98 @@ pub fn apply_no_window_tokio(cmd: &mut tokio::process::Command) {
     }
 }
 
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ExplorerOpenAction {
+    SelectFile(String),
+    OpenDirectory(String),
+}
+
+#[cfg(windows)]
+pub(crate) fn normalize_windows_explorer_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_unc = if let Some(rest) = trimmed.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", rest)
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let normalized = without_unc.replace('/', "\\").replace('"', "");
+    if normalized == r"\\" {
+        return normalized;
+    }
+    let trimmed_end = normalized.trim_end_matches('\\');
+    if trimmed_end.len() == 2 && trimmed_end.as_bytes()[1] == b':' {
+        format!(r"{}\", trimmed_end)
+    } else {
+        trimmed_end.to_string()
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn resolve_explorer_open_action(raw_path: &str) -> Result<ExplorerOpenAction, String> {
+    let clean = normalize_windows_explorer_path(raw_path);
+    if clean.is_empty() {
+        return Err("Đường dẫn tệp không hợp lệ.".to_string());
+    }
+
+    let path = Path::new(&clean);
+    if path.is_file() {
+        return Ok(ExplorerOpenAction::SelectFile(clean));
+    }
+    if path.is_dir() {
+        return Ok(ExplorerOpenAction::OpenDirectory(clean));
+    }
+    if path.exists() {
+        return Ok(ExplorerOpenAction::SelectFile(clean));
+    }
+
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.is_dir() {
+            let dir_str = normalize_windows_explorer_path(&ancestor.to_string_lossy());
+            if !dir_str.is_empty() {
+                return Ok(ExplorerOpenAction::OpenDirectory(dir_str));
+            }
+        }
+    }
+
+    Err(format!("Không tìm thấy tệp hoặc thư mục: {}", clean))
+}
+
+/// Opens `raw_path` in the OS file manager, selecting the file when it exists
+/// or opening its nearest existing ancestor directory.
+pub fn open_in_file_explorer(raw_path: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        let action = resolve_explorer_open_action(raw_path)?;
+        let mut cmd = std::process::Command::new("explorer.exe");
+        match action {
+            ExplorerOpenAction::SelectFile(file_path) => {
+                // Keep `/select,` unquoted and quote only the path; passing `/select,<path>`
+                // to `Command::arg` quotes the whole token when `<path>` contains spaces,
+                // causing explorer.exe to ignore `/select,` and fall back to Documents.
+                cmd.raw_arg(format!("/select,\"{}\"", file_path));
+            }
+            ExplorerOpenAction::OpenDirectory(dir_path) => {
+                cmd.arg(dir_path);
+            }
+        }
+        apply_no_window_std(&mut cmd);
+        cmd.spawn()
+            .map_err(|e| format!("Không mở được Explorer: {}", e))?;
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = raw_path;
+    }
+
+    Ok(())
+}
+
 fn find_in_path(names: &[&str]) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
@@ -128,7 +220,7 @@ pub fn query_disk_space(save_dir: &str) -> (u64, u64) {
     (best_free, best_total)
 }
 
-fn is_completed_video_file(path: &Path) -> bool {
+pub fn is_completed_video_file(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
@@ -138,7 +230,7 @@ fn is_completed_video_file(path: &Path) -> bool {
     )
 }
 
-/// Sums the byte size of completed video files under `save_dir`, skipping `.tmp_sessions`.
+/// Sums the byte size of completed video files under `save_dir`, skipping hidden/temp dirs (`.tmp_sessions`, `.tmp_editor`, etc.).
 pub fn query_save_dir_video_bytes(save_dir: &str) -> u64 {
     let trimmed = save_dir.trim();
     if trimmed.is_empty() {
@@ -162,7 +254,7 @@ pub fn query_save_dir_video_bytes(save_dir: &str) -> u64 {
                 continue;
             };
             if ft.is_dir() {
-                if entry.file_name() == ".tmp_sessions" {
+                if entry.file_name().to_string_lossy().starts_with('.') {
                     continue;
                 }
                 stack.push(path);
@@ -465,5 +557,61 @@ mod tests {
             format_autostart_command(&p),
             "\"C:\\Program Files\\StreamVault\\StreamVault.exe\" --minimized"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_windows_explorer_path_handles_unc_slashes_and_trailing_backslash() {
+        assert_eq!(
+            normalize_windows_explorer_path(
+                r"\\?\D:/DEV/Self_Video_Game/Live Record/chaturbate/ginacali/video.mp4"
+            ),
+            r"D:\DEV\Self_Video_Game\Live Record\chaturbate\ginacali\video.mp4"
+        );
+        assert_eq!(
+            normalize_windows_explorer_path(r"\\?\UNC\server\share\Live Record\"),
+            r"\\server\share\Live Record"
+        );
+        assert_eq!(normalize_windows_explorer_path("D:///"), r"D:\");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_explorer_open_action_selects_existing_file_and_falls_back_to_ancestor_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "streamvault_explorer_test_{} with spaces",
+            uuid::Uuid::new_v4()
+        ));
+        let nested_dir = base.join("Live Record").join("ginacali");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        let file = nested_dir.join("2026-12-11_11-26-12_p1.mp4");
+        std::fs::write(&file, b"mp4").unwrap();
+
+        assert_eq!(
+            resolve_explorer_open_action(&file.to_string_lossy()).unwrap(),
+            ExplorerOpenAction::SelectFile(normalize_windows_explorer_path(
+                &file.to_string_lossy()
+            ))
+        );
+
+        let missing_file = nested_dir.join("missing_clip.mp4");
+        assert_eq!(
+            resolve_explorer_open_action(&missing_file.to_string_lossy()).unwrap(),
+            ExplorerOpenAction::OpenDirectory(normalize_windows_explorer_path(
+                &nested_dir.to_string_lossy()
+            ))
+        );
+
+        let missing_sub = nested_dir.join("deleted_sub").join("missing_clip.mp4");
+        assert_eq!(
+            resolve_explorer_open_action(&missing_sub.to_string_lossy()).unwrap(),
+            ExplorerOpenAction::OpenDirectory(normalize_windows_explorer_path(
+                &nested_dir.to_string_lossy()
+            ))
+        );
+
+        assert!(resolve_explorer_open_action("   ").is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

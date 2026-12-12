@@ -1,16 +1,18 @@
+use crate::cleaner::{CleanJunkRequest, CleanJunkResult, JunkScanReport};
 use crate::editor::{
-    probe_media_file, run_editor_export, EditorExportRequest, EditorExportResult, EditorImageInfo,
-    EditorMediaInfo,
+    create_preview_proxy_file, probe_media_file, remove_proxy_for_source, run_editor_export,
+    EditorExportRequest, EditorExportResult, EditorImageInfo, EditorMediaInfo,
 };
 use crate::models::{
     AppSettings, AppStateSnapshot, BulkAddResult, Channel, ChannelStatus, EnginePreference,
-    EngineStatus, Platform, PlatformSpec, RecordMode, RecordingEntry, ResolutionCap,
+    EngineStatus, Platform, PlatformSpec, RecordMode, RecordingEntry, RefreshAllResult,
+    ResolutionCap,
 };
 use crate::monitor::AppCore;
 use crate::platform::{parse_channel_url, supported_platform_specs};
 use crate::resolver::{probe_channel, ProbeResult};
 use crate::tools::{
-    apply_no_window_std, download_or_update_ytdlp, is_windows_autostart_enabled,
+    download_or_update_ytdlp, is_windows_autostart_enabled, open_in_file_explorer,
     resolve_ffmpeg_path, resolve_streamlink_path, resolve_ytdlp_path, set_windows_autostart,
 };
 use chrono::{Duration, Utc};
@@ -76,6 +78,10 @@ pub async fn add_channel(
         grace_until: None,
         last_checked_at: None,
         created_at: Utc::now().to_rfc3339(),
+        avatar_images: Vec::new(),
+        screenshot_enabled_override: None,
+        screenshot_interval_override: None,
+        last_screenshot_at: None,
     };
 
     core.db.upsert_channel(&channel)?;
@@ -145,6 +151,10 @@ pub async fn add_channels_bulk(
             grace_until: None,
             last_checked_at: None,
             created_at: Utc::now().to_rfc3339(),
+            avatar_images: Vec::new(),
+            screenshot_enabled_override: None,
+            screenshot_interval_override: None,
+            last_screenshot_at: None,
         };
 
         if let Err(err) = core.db.upsert_channel(&channel) {
@@ -272,6 +282,8 @@ pub async fn delete_channel(
         let mut map = core.channels.write().expect("channels lock");
         map.remove(&id);
     }
+    let img_dir = core.app_data_dir.join("channel_images").join(&id);
+    let _ = tokio::fs::remove_dir_all(&img_dir).await;
     {
         let mut np = core.next_poll_at.lock().await;
         np.remove(&id);
@@ -279,6 +291,178 @@ pub async fn delete_channel(
     core.emit_state(&app);
     core.sync_alert_window(&app);
     Ok(())
+}
+
+fn sanitize_image_ext(path: &Path) -> Result<String, String> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" => Ok(ext),
+        _ => Err("Chỉ hỗ trợ định dạng ảnh PNG, JPG, WEBP, GIF hoặc BMP.".to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn add_channel_images(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+    channel_id: String,
+    source_paths: Vec<String>,
+) -> Result<Channel, String> {
+    const MAX_AVATAR_IMAGES: usize = 3;
+
+    let current_count = {
+        let map = core.channels.read().expect("channels lock");
+        let ch = map
+            .get(&channel_id)
+            .ok_or_else(|| "Không tìm thấy kênh.".to_string())?;
+        ch.avatar_images.len()
+    };
+
+    if current_count >= MAX_AVATAR_IMAGES {
+        return Err("Mỗi kênh chỉ lưu tối đa 3 hình ảnh.".to_string());
+    }
+
+    let remaining = MAX_AVATAR_IMAGES - current_count;
+    let target_dir = core.app_data_dir.join("channel_images").join(&channel_id);
+    tokio::fs::create_dir_all(&target_dir)
+        .await
+        .map_err(|e| format!("Không tạo được thư mục lưu ảnh kênh: {}", e))?;
+
+    let mut added_names: Vec<String> = Vec::new();
+    for raw_path in source_paths.into_iter().take(remaining) {
+        let src = PathBuf::from(raw_path.trim());
+        if !src.is_file() {
+            continue;
+        }
+        let ext = sanitize_image_ext(&src)?;
+        let file_name = format!("{}.{}", Uuid::new_v4(), ext);
+        let dest = target_dir.join(&file_name);
+        tokio::fs::copy(&src, &dest)
+            .await
+            .map_err(|e| format!("Không sao chép được hình ảnh: {}", e))?;
+        added_names.push(file_name);
+    }
+
+    if added_names.is_empty() {
+        return Err("Không có tệp hình ảnh hợp lệ nào được chọn.".to_string());
+    }
+
+    core.update_channel_state(&channel_id, |ch| {
+        for name in &added_names {
+            if ch.avatar_images.len() < MAX_AVATAR_IMAGES {
+                ch.avatar_images.push(name.clone());
+            }
+        }
+    });
+
+    core.emit_state(&app);
+    let map = core.channels.read().expect("channels lock");
+    map.get(&channel_id)
+        .cloned()
+        .ok_or_else(|| "Không tìm thấy kênh.".to_string())
+}
+
+#[tauri::command]
+pub async fn remove_channel_image(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+    channel_id: String,
+    image_name: String,
+) -> Result<Channel, String> {
+    if image_name.contains('/') || image_name.contains('\\') || image_name.contains("..") {
+        return Err("Tên tệp ảnh không hợp lệ.".to_string());
+    }
+
+    let existed = {
+        let map = core.channels.read().expect("channels lock");
+        let ch = map
+            .get(&channel_id)
+            .ok_or_else(|| "Không tìm thấy kênh.".to_string())?;
+        ch.avatar_images.iter().any(|n| n == &image_name)
+    };
+
+    if existed {
+        core.update_channel_state(&channel_id, |ch| {
+            ch.avatar_images.retain(|n| n != &image_name);
+        });
+        let img_path = core
+            .app_data_dir
+            .join("channel_images")
+            .join(&channel_id)
+            .join(&image_name);
+        let _ = tokio::fs::remove_file(&img_path).await;
+        core.emit_state(&app);
+    }
+
+    let map = core.channels.read().expect("channels lock");
+    map.get(&channel_id)
+        .cloned()
+        .ok_or_else(|| "Không tìm thấy kênh.".to_string())
+}
+
+#[tauri::command]
+pub async fn set_channel_screenshot_config(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+    id: String,
+    enabled_override: Option<bool>,
+    interval_override: Option<u64>,
+) -> Result<Channel, String> {
+    let clamped_interval = interval_override.map(|v| v.clamp(4, 3600));
+
+    core.update_channel_state(&id, |ch| {
+        ch.screenshot_enabled_override = enabled_override;
+        ch.screenshot_interval_override = clamped_interval;
+    });
+
+    let (is_recording, effective_enabled) = {
+        let settings = core.settings.read().expect("settings lock").clone();
+        let map = core.channels.read().expect("channels lock");
+        let ch = map
+            .get(&id)
+            .ok_or_else(|| "Không tìm thấy kênh.".to_string())?;
+        let rec = ch.status == ChannelStatus::Recording;
+        let en = ch
+            .screenshot_enabled_override
+            .unwrap_or(settings.live_screenshot_enabled);
+        (rec, en)
+    };
+
+    if is_recording && effective_enabled {
+        {
+            let mut sessions = core.sessions.lock().await;
+            if let Some(sess) = sessions.get_mut(&id) {
+                sess.last_screenshot_attempt_at = Some(Utc::now());
+            }
+        }
+        let core_cloned = Arc::clone(core.inner());
+        let app_cloned = app.clone();
+        let cid = id.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = core_cloned
+                .trigger_channel_screenshot(&app_cloned, &cid, true)
+                .await;
+        });
+    }
+
+    core.emit_state(&app);
+    let map = core.channels.read().expect("channels lock");
+    map.get(&id)
+        .cloned()
+        .ok_or_else(|| "Không tìm thấy kênh.".to_string())
+}
+
+#[tauri::command]
+pub async fn capture_channel_screenshot_now(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+    id: String,
+) -> Result<(), String> {
+    core.trigger_channel_screenshot(&app, &id, true).await
 }
 
 #[tauri::command]
@@ -299,6 +483,60 @@ pub async fn check_channel_now(
     core.sync_alert_window(&app);
     core.schedule_immediate_poll(&id).await;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn check_all_channels_now(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+) -> Result<RefreshAllResult, String> {
+    let paused = {
+        core.settings
+            .read()
+            .expect("settings lock")
+            .global_monitoring_paused
+    };
+    if paused {
+        let total = core.channels.read().expect("channels lock").len();
+        return Ok(RefreshAllResult {
+            queued: 0,
+            skipped: total,
+        });
+    }
+
+    let (updated_channels, queued_ids, skipped) = {
+        let mut map = core.channels.write().expect("channels lock");
+        let mut updated = Vec::new();
+        let mut queued = Vec::new();
+        let mut skipped_count = 0usize;
+
+        for ch in map.values_mut() {
+            if AppCore::is_channel_refreshable(ch) {
+                ch.status = ChannelStatus::Monitoring;
+                ch.status_detail = Some("Đang kiểm tra ngay...".to_string());
+                ch.live_detected_at = None;
+                queued.push(ch.id.clone());
+                updated.push(ch.clone());
+            } else {
+                skipped_count += 1;
+            }
+        }
+        (updated, queued, skipped_count)
+    };
+
+    for ch in &updated_channels {
+        let _ = core.db.upsert_channel(ch);
+    }
+
+    if !queued_ids.is_empty() {
+        core.emit_state(&app);
+        core.schedule_immediate_polls(&queued_ids).await;
+    }
+
+    Ok(RefreshAllResult {
+        queued: queued_ids.len(),
+        skipped,
+    })
 }
 
 #[tauri::command]
@@ -535,7 +773,17 @@ pub fn show_main_window_cmd(app: AppHandle) {
 
 #[tauri::command]
 pub async fn list_recordings(core: State<'_, Arc<AppCore>>) -> Result<Vec<RecordingEntry>, String> {
-    core.db.list_recordings()
+    core.sync_library_with_save_dir(None, false).await
+}
+
+async fn remove_recording_thumbnail(core: &AppCore, recording_id: &str) {
+    let thumb_path =
+        crate::preview_server::recording_thumbnail_path(&core.app_data_dir, recording_id);
+    if thumb_path.is_file() {
+        let _ = tokio::fs::remove_file(&thumb_path).await;
+    }
+    let mut locks = core.thumb_locks.lock().await;
+    locks.remove(recording_id);
 }
 
 #[tauri::command]
@@ -546,9 +794,12 @@ pub async fn delete_recording(
     delete_file: bool,
 ) -> Result<(), String> {
     let path_opt = core.db.delete_recording(&id)?;
+    remove_recording_thumbnail(&core, &id).await;
     if delete_file {
         if let Some(p) = path_opt {
             let path = Path::new(&p);
+            let save_dir = core.settings.read().expect("settings lock").save_dir.clone();
+            remove_proxy_for_source(&save_dir, path).await;
             if path.is_file() {
                 let _ = tokio::fs::remove_file(path).await;
             }
@@ -570,26 +821,7 @@ pub async fn open_recording_in_folder(
         .db
         .get_recording(&id)?
         .ok_or_else(|| "Không tìm thấy bản ghi.".to_string())?;
-    let path = Path::new(&rec.file_path);
-
-    #[cfg(windows)]
-    {
-        if path.exists() {
-            let mut cmd = std::process::Command::new("explorer.exe");
-            cmd.arg(format!("/select,{}", rec.file_path));
-            apply_no_window_std(&mut cmd);
-            cmd.spawn()
-                .map_err(|e| format!("Không mở được Explorer: {}", e))?;
-        } else if let Some(parent) = path.parent() {
-            let mut cmd = std::process::Command::new("explorer.exe");
-            cmd.arg(parent);
-            apply_no_window_std(&mut cmd);
-            cmd.spawn()
-                .map_err(|e| format!("Không mở được thư mục: {}", e))?;
-        }
-    }
-
-    Ok(())
+    open_in_file_explorer(&rec.file_path)
 }
 
 #[tauri::command]
@@ -603,10 +835,17 @@ pub async fn update_settings(
     settings.max_concurrent_recordings = settings.max_concurrent_recordings.clamp(1, 20);
     settings.min_free_disk_gb = settings.min_free_disk_gb.clamp(1, 500);
     settings.max_folder_size_gb = settings.max_folder_size_gb.clamp(0, 100_000);
+    settings.live_screenshot_interval_secs = settings.live_screenshot_interval_secs.clamp(4, 3600);
 
-    let prev_autostart = {
-        core.settings.read().expect("settings lock").auto_start
+    let (prev_autostart, prev_ghost_mode) = {
+        let lock = core.settings.read().expect("settings lock");
+        (lock.auto_start, lock.ghost_mode)
     };
+    if settings.ghost_mode {
+        settings.auto_start = true;
+        settings.minimize_to_tray = true;
+    }
+
     if prev_autostart != settings.auto_start
         || (settings.auto_start && !is_windows_autostart_enabled())
     {
@@ -625,9 +864,34 @@ pub async fn update_settings(
     if let Some(menu_state) = app.try_state::<crate::TrayAutostartMenuItem>() {
         let _ = menu_state.0.set_checked(settings.auto_start);
     }
+    crate::sync_tray_ghost_appearance(&app, settings.ghost_mode);
+
     core.refresh_engine_status().await;
     core.recover_storage_full_channels(&app).await;
+    {
+        let core_recovery = Arc::clone(core.inner());
+        let app_recovery = app.clone();
+        tauri::async_runtime::spawn(async move {
+            core_recovery
+                .recover_orphaned_sessions(Some(&app_recovery))
+                .await;
+        });
+    }
+    let _ = core.sync_library_with_save_dir(Some(&app), true).await;
     core.emit_state(&app);
+
+    if !prev_ghost_mode && settings.ghost_mode {
+        crate::hide_alert_window(&app);
+        crate::hide_main_window(&app);
+        let core_cloned = Arc::clone(core.inner());
+        let app_cloned = app.clone();
+        tauri::async_runtime::spawn(async move {
+            core_cloned.flush_pending_approvals_for_ghost_mode(&app_cloned).await;
+        });
+    } else if settings.ghost_mode {
+        crate::hide_alert_window(&app);
+    }
+
     Ok(settings)
 }
 
@@ -637,18 +901,20 @@ pub async fn set_auto_start(
     core: State<'_, Arc<AppCore>>,
     enabled: bool,
 ) -> Result<bool, String> {
-    set_windows_autostart(enabled)?;
+    let ghost = core.settings.read().expect("settings lock").ghost_mode;
+    let effective = if ghost { true } else { enabled };
+    set_windows_autostart(effective)?;
     let updated = {
         let mut lock = core.settings.write().expect("settings lock");
-        lock.auto_start = enabled;
+        lock.auto_start = effective;
         lock.clone()
     };
     core.db.save_settings(&updated)?;
     if let Some(menu_state) = app.try_state::<crate::TrayAutostartMenuItem>() {
-        let _ = menu_state.0.set_checked(enabled);
+        let _ = menu_state.0.set_checked(effective);
     }
     core.emit_state(&app);
-    Ok(enabled)
+    Ok(effective)
 }
 
 #[tauri::command]
@@ -770,6 +1036,40 @@ pub async fn register_editor_image(
     })
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorProxyInfo {
+    pub token: String,
+    pub file_path: String,
+}
+
+#[tauri::command]
+pub async fn create_editor_preview_proxy(
+    core: State<'_, Arc<AppCore>>,
+    file_path: String,
+) -> Result<EditorProxyInfo, String> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return Err("Đường dẫn video không hợp lệ.".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_file() {
+        return Err(format!("Không tìm thấy file video: {}", trimmed));
+    }
+
+    let settings = core.settings.read().expect("settings lock").clone();
+    let ffmpeg_path = resolve_ffmpeg_path(&settings, &core.app_data_dir)
+        .ok_or_else(|| "Chưa tìm thấy FFmpeg trên hệ thống.".to_string())?;
+
+    let proxy_path = create_preview_proxy_file(&ffmpeg_path, &settings.save_dir, &path).await?;
+    let token = register_media_token(&core, &proxy_path);
+
+    Ok(EditorProxyInfo {
+        token,
+        file_path: proxy_path.to_string_lossy().to_string(),
+    })
+}
+
 #[tauri::command]
 pub async fn export_edited_video(
     app: AppHandle,
@@ -795,6 +1095,7 @@ pub async fn export_edited_video(
         &request,
         Some(&app),
         Some(&mut rx),
+        Some(&core.active_write_paths),
     )
     .await;
 
@@ -843,8 +1144,28 @@ pub async fn export_edited_video(
             started_at: now_str.clone(),
             ended_at: now_str,
             is_edited: true,
+            is_external: false,
         };
         if core.db.insert_recording(&entry).is_ok() {
+            let app_data_dir = core.app_data_dir.clone();
+            let ffmpeg_clone = ffmpeg_path.clone();
+            let thumb_sem = Arc::clone(&core.thumb_semaphore);
+            let thumb_locks = Arc::clone(&core.thumb_locks);
+            let rec_id = entry.id.clone();
+            let video_path = PathBuf::from(&entry.file_path);
+            let dur = entry.duration_secs;
+            tokio::spawn(async move {
+                let _ = crate::preview_server::ensure_recording_thumbnail(
+                    &app_data_dir,
+                    &ffmpeg_clone,
+                    &thumb_sem,
+                    &thumb_locks,
+                    &rec_id,
+                    &video_path,
+                    dur,
+                )
+                .await;
+            });
             result.recording = Some(entry);
         }
     }
@@ -860,6 +1181,7 @@ pub async fn export_edited_video(
                 if let Some(ref rid) = clip.recording_id {
                     if seen_rec_ids.insert(rid.clone()) {
                         let _ = core.db.delete_recording(rid);
+                        remove_recording_thumbnail(&core, rid).await;
                     }
                 }
                 let p_norm = clip.file_path.trim().to_lowercase();
@@ -868,6 +1190,7 @@ pub async fn export_edited_video(
                     && seen_paths.insert(p_norm)
                 {
                     let p = Path::new(&clip.file_path);
+                    remove_proxy_for_source(&settings.save_dir, p).await;
                     if p.is_file() && tokio::fs::remove_file(p).await.is_ok() {
                         deleted_count += 1;
                     }
@@ -896,24 +1219,19 @@ pub async fn cancel_editor_export(core: State<'_, Arc<AppCore>>) -> Result<(), S
 
 #[tauri::command]
 pub async fn open_path_in_folder(file_path: String) -> Result<(), String> {
-    let path = Path::new(&file_path);
+    open_in_file_explorer(&file_path)
+}
 
-    #[cfg(windows)]
-    {
-        if path.exists() {
-            let mut cmd = std::process::Command::new("explorer.exe");
-            cmd.arg(format!("/select,{}", file_path));
-            apply_no_window_std(&mut cmd);
-            cmd.spawn()
-                .map_err(|e| format!("Không mở được Explorer: {}", e))?;
-        } else if let Some(parent) = path.parent() {
-            let mut cmd = std::process::Command::new("explorer.exe");
-            cmd.arg(parent);
-            apply_no_window_std(&mut cmd);
-            cmd.spawn()
-                .map_err(|e| format!("Không mở được thư mục: {}", e))?;
-        }
-    }
+#[tauri::command]
+pub async fn scan_system_junk(core: State<'_, Arc<AppCore>>) -> Result<JunkScanReport, String> {
+    Ok(core.scan_system_junk().await)
+}
 
-    Ok(())
+#[tauri::command]
+pub async fn clean_system_junk(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+    request: CleanJunkRequest,
+) -> Result<CleanJunkResult, String> {
+    Ok(core.clean_system_junk(Some(&app), request, false).await)
 }

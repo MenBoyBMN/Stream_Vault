@@ -3,7 +3,10 @@ import type {
   AppSettings,
   AppStateSnapshot,
   Channel,
+  CleanJunkRequest,
+  CleanJunkResult,
   EditorMediaInfo,
+  JunkScanReport,
   Platform,
   PlatformSpec,
   RecordingEntry,
@@ -49,11 +52,15 @@ const MOCK_STATE: AppStateSnapshot = {
     maxFolderSizeGb: 100,
     minimizeToTray: true,
     discreetMode: true,
+    ghostMode: false,
     autoStart: true,
     globalMonitoringPaused: false,
     defaultRecordMode: "askApproval",
     alertMaskDetails: false,
     alertSoundEnabled: true,
+    liveScreenshotEnabled: true,
+    liveScreenshotIntervalSecs: 15,
+    autoCleanupJunk: true,
     ffmpegPathOverride: null,
     ytdlpPathOverride: null,
     streamlinkPathOverride: null,
@@ -82,6 +89,13 @@ const MOCK_STATE: AppStateSnapshot = {
       graceUntil: null,
       lastCheckedAt: nowIso(),
       createdAt: nowIso(),
+      avatarImages: [
+        "data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cdefs%3E%3ClinearGradient id='g1' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2314b8a6'/%3E%3Cstop offset='1' stop-color='%230f172a'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='100' height='100' fill='url(%23g1)'/%3E%3Ccircle cx='50' cy='38' r='16' fill='%23f4f4f5' opacity='0.85'/%3E%3Cpath d='M22 86c4-18 52-18 56 0' fill='%23f4f4f5' opacity='0.85'/%3E%3C/svg%3E",
+        "data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cdefs%3E%3ClinearGradient id='g2' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23f43f5e'/%3E%3Cstop offset='1' stop-color='%231e1b4b'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='100' height='100' fill='url(%23g2)'/%3E%3Ccircle cx='50' cy='38' r='16' fill='%23f4f4f5' opacity='0.85'/%3E%3Cpath d='M22 86c4-18 52-18 56 0' fill='%23f4f4f5' opacity='0.85'/%3E%3C/svg%3E",
+      ],
+      screenshotEnabledOverride: null,
+      screenshotIntervalOverride: null,
+      lastScreenshotAt: "data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 320 180'%3E%3Cdefs%3E%3ClinearGradient id='bg' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%230f172a'/%3E%3Cstop offset='1' stop-color='%23134e4a'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='320' height='180' fill='url(%23bg)'/%3E%3Ccircle cx='160' cy='80' r='28' fill='%2314b8a6' opacity='0.35'/%3E%3Ctext x='160' y='96' text-anchor='middle' fill='%23e4e4e7' font-family='monospace' font-size='14'%3ELIVE SNAPSHOT%3C/text%3E%3C/svg%3E",
     },
     {
       id: "ch-2",
@@ -105,6 +119,10 @@ const MOCK_STATE: AppStateSnapshot = {
       graceUntil: null,
       lastCheckedAt: nowIso(),
       createdAt: nowIso(),
+      avatarImages: [],
+      screenshotEnabledOverride: null,
+      screenshotIntervalOverride: null,
+      lastScreenshotAt: null,
     },
     {
       id: "ch-3",
@@ -128,6 +146,10 @@ const MOCK_STATE: AppStateSnapshot = {
       graceUntil: null,
       lastCheckedAt: nowIso(),
       createdAt: nowIso(),
+      avatarImages: [],
+      screenshotEnabledOverride: null,
+      screenshotIntervalOverride: null,
+      lastScreenshotAt: null,
     },
     {
       id: "ch-4",
@@ -151,6 +173,10 @@ const MOCK_STATE: AppStateSnapshot = {
       graceUntil: null,
       lastCheckedAt: nowIso(),
       createdAt: nowIso(),
+      avatarImages: [],
+      screenshotEnabledOverride: null,
+      screenshotIntervalOverride: null,
+      lastScreenshotAt: null,
     },
   ],
 };
@@ -171,6 +197,7 @@ const MOCK_RECORDINGS: RecordingEntry[] = [
     startedAt: nowIso(),
     endedAt: nowIso(),
     isEdited: false,
+    isExternal: false,
   },
   {
     id: "rec-2",
@@ -187,6 +214,24 @@ const MOCK_RECORDINGS: RecordingEntry[] = [
     startedAt: nowIso(),
     endedAt: nowIso(),
     isEdited: true,
+    isExternal: false,
+  },
+  {
+    id: "rec-3",
+    channelId: "external",
+    channelName: "highlight_ngoai_app",
+    platform: "generic",
+    streamerSlug: "external",
+    filePath: "D:\\Videos\\StreamVault\\highlight_ngoai_app.mp4",
+    fileName: "highlight_ngoai_app.mp4",
+    partNumber: 1,
+    durationSecs: 315,
+    fileSizeBytes: 120_000_000,
+    resolution: "1080p",
+    startedAt: nowIso(),
+    endedAt: nowIso(),
+    isEdited: false,
+    isExternal: true,
   },
 ];
 
@@ -249,5 +294,78 @@ export function createMockChannel(url: string, displayName?: string | null): Cha
     graceUntil: null,
     lastCheckedAt: nowIso(),
     createdAt: nowIso(),
+    avatarImages: [],
+    screenshotEnabledOverride: null,
+    screenshotIntervalOverride: null,
+    lastScreenshotAt: null,
+  };
+}
+
+export function getMockJunkReport(): JunkScanReport {
+  return {
+    scannedAt: nowIso(),
+    categories: [
+      {
+        id: "proxies",
+        label: "Proxy xem trước Video Studio",
+        description: "Bản video 720p tạm để tua mượt (.tmp_editor/proxies). Xóa xong có thể tạo lại bất cứ lúc nào.",
+        fileCount: 2,
+        totalBytes: 185 * 1024 * 1024,
+      },
+      {
+        id: "editorJobs",
+        label: "File tạm xuất video lỗi",
+        description: "Thư mục tạm còn sót từ các lần xuất/ghép video bị ngắt ngang trong .tmp_editor.",
+        fileCount: 0,
+        totalBytes: 0,
+      },
+      {
+        id: "brokenSessions",
+        label: "Phiên quay tạm rỗng / hỏng",
+        description: "Thư mục rỗng trong .tmp_sessions không chứa dữ liệu video (luôn giữ nguyên phiên có thể khôi phục).",
+        fileCount: 0,
+        totalBytes: 0,
+      },
+      {
+        id: "orphanedAssets",
+        label: "Thumbnail & ảnh kênh mồ côi",
+        description: "Ảnh thu nhỏ video hoặc ảnh kênh cũ còn sót trong AppData khi video/kênh đã bị xóa.",
+        fileCount: 3,
+        totalBytes: 420 * 1024,
+      },
+    ],
+    totalBytes: 185 * 1024 * 1024 + 420 * 1024,
+    totalFiles: 5,
+    activeRecordingsSkipped: 0,
+    activeExportSkipped: false,
+  };
+}
+
+export function mockCleanJunk(req: CleanJunkRequest): CleanJunkResult {
+  const base = getMockJunkReport();
+  const remainingCats = base.categories.map((c) => {
+    const selected = req[c.id];
+    return selected ? { ...c, fileCount: 0, totalBytes: 0 } : c;
+  });
+  const freedBytes = base.categories.reduce(
+    (sum, c) => (req[c.id] ? sum + c.totalBytes : sum),
+    0
+  );
+  const removedFiles = base.categories.reduce(
+    (sum, c) => (req[c.id] ? sum + c.fileCount : sum),
+    0
+  );
+  return {
+    cleanedAt: nowIso(),
+    removedFiles,
+    removedDirs: 0,
+    freedBytes,
+    removedProxyPaths: [],
+    remaining: {
+      ...base,
+      categories: remainingCats,
+      totalBytes: remainingCats.reduce((s, c) => s + c.totalBytes, 0),
+      totalFiles: remainingCats.reduce((s, c) => s + c.fileCount, 0),
+    },
   };
 }

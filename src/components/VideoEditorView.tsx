@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   ArrowDown,
@@ -17,16 +17,21 @@ import {
   Pause,
   Play,
   Plus,
+  Redo2,
   RotateCcw,
   RotateCw,
   Scissors,
   Sliders,
+  Sparkles,
   Trash2,
   Type,
+  Undo2,
   Upload,
   Volume2,
   VolumeX,
   X,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import { api } from "../lib/api";
 import {
@@ -35,6 +40,7 @@ import {
   formatDuration,
   platformMeta,
 } from "../lib/format";
+import { VideoThumbnail } from "./VideoThumbnail";
 import type {
   CropConfig,
   EditorExportProgress,
@@ -52,6 +58,7 @@ interface EditorClipState {
   filePath: string;
   fileName: string;
   token: string;
+  proxyToken: string | null;
   durationSecs: number;
   width: number;
   height: number;
@@ -59,10 +66,19 @@ interface EditorClipState {
   vcodec: string | null;
   fileSizeBytes: number;
   segments: TrimSegment[];
+  historyPast: TrimSegment[][];
+  historyFuture: TrimSegment[][];
 }
 
 type ToolTab = "trim" | "frame" | "audio" | "overlay" | "export";
 type CropPreset = "original" | "16:9" | "9:16" | "1:1" | "4:3" | "free";
+
+interface ContextMenuState {
+  x: number;
+  y: number;
+  timeSecs: number;
+  segIdx: number | null;
+}
 
 interface VideoEditorViewProps {
   recordings: RecordingEntry[];
@@ -89,9 +105,15 @@ function formatTimeSec(secs: number): string {
   const whole = Math.floor(rem);
   const tenths = Math.floor((rem - whole) * 10);
   if (hrs > 0) {
-    return `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(whole).padStart(2, "0")}.${tenths}`;
+    return `${String(hrs).padStart(2, "0")}:${String(mins).padStart(
+      2,
+      "0"
+    )}:${String(whole).padStart(2, "0")}.${tenths}`;
   }
-  return `${String(mins).padStart(2, "0")}:${String(whole).padStart(2, "0")}.${tenths}`;
+  return `${String(mins).padStart(2, "0")}:${String(whole).padStart(
+    2,
+    "0"
+  )}.${tenths}`;
 }
 
 function formatRulerTick(secs: number): string {
@@ -100,7 +122,10 @@ function formatRulerTick(secs: number): string {
   const mins = Math.floor((s % 3600) / 60);
   const rem = s % 60;
   if (hrs > 0) {
-    return `${hrs}:${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+    return `${hrs}:${String(mins).padStart(2, "0")}:${String(rem).padStart(
+      2,
+      "0"
+    )}`;
   }
   return `${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
 }
@@ -168,7 +193,11 @@ function overlayBoxPositionStyle(pos: OverlayPosition): React.CSSProperties {
   }
 }
 
-export function VideoEditorView({
+function sortSegments(segs: TrimSegment[]): TrimSegment[] {
+  return [...segs].sort((a, b) => a.startSecs - b.startSecs);
+}
+
+export const VideoEditorView = memo(function VideoEditorView({
   recordings,
   previewPort,
   saveDir,
@@ -182,19 +211,39 @@ export function VideoEditorView({
   const [activeClipUid, setActiveClipUid] = useState<string | null>(null);
   const [activeSegmentIdx, setActiveSegmentIdx] = useState<number>(0);
 
-  // Loading & library modal
+  // Loading, proxy & library modal
   const [loadingMedia, setLoadingMedia] = useState(false);
+  const [generatingProxyUid, setGeneratingProxyUid] = useState<string | null>(
+    null
+  );
+  const [videoPlaybackError, setVideoPlaybackError] = useState(false);
   const [libraryPickerOpen, setLibraryPickerOpen] = useState(false);
   const [librarySearch, setLibrarySearch] = useState("");
   const [editorError, setEditorError] = useState<string | null>(null);
 
-  // Preview playback
+  // Smooth zero-rerender playback & timeline DOM refs
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const timelineRef = useRef<HTMLDivElement | null>(null);
+  const timelineScrollRef = useRef<HTMLDivElement | null>(null);
+  const timelineTrackRef = useRef<HTMLDivElement | null>(null);
+  const playheadRef = useRef<HTMLDivElement | null>(null);
+  const timecodeRef = useRef<HTMLSpanElement | null>(null);
+  const hoverLineRef = useRef<HTMLDivElement | null>(null);
+  const hoverLabelRef = useRef<HTMLSpanElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
+
+  const currentTimeRef = useRef<number>(0);
+  const pendingSeekRef = useRef<number | null>(null);
+  const scrubbingRef = useRef(false);
+  const lastTimecodeRef = useRef("");
+  const autoProxyTriedRef = useRef(new Set<string>());
+  const [inspectorTime, setInspectorTime] = useState(0);
   const [playing, setPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
   const [previewMuted, setPreviewMuted] = useState(discreetMode);
+  const [skipDeletedGaps, setSkipDeletedGaps] = useState(true);
+  const [timelineZoom, setTimelineZoom] = useState(1);
+
+  // Right-click context menu
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
   // Tool tab & parameters
   const [toolTab, setToolTab] = useState<ToolTab>("trim");
@@ -251,9 +300,24 @@ export function VideoEditorView({
     const unlisten = api.onEditorExportProgress((prog) => {
       if (mounted) setExportProgress(prog);
     });
+    const unlistenProxies = api.onEditorProxiesCleared((removedPaths) => {
+      if (!mounted || removedPaths.length === 0) return;
+      const savedTime = currentTimeRef.current;
+      setClips((prev) => {
+        if (!prev.some((c) => c.proxyToken !== null)) return prev;
+        return prev.map((c) => (c.proxyToken ? { ...c, proxyToken: null } : c));
+      });
+      setVideoPlaybackError(false);
+      setTimeout(() => {
+        if (videoRef.current) {
+          videoRef.current.currentTime = savedTime;
+        }
+      }, 80);
+    });
     return () => {
       mounted = false;
       unlisten.then((u) => u());
+      unlistenProxies.then((u) => u());
     };
   }, []);
 
@@ -270,21 +334,344 @@ export function VideoEditorView({
   );
   const activeSegment = activeSegments[safeSegIdx] ?? null;
 
+  const sortedActiveSegments = useMemo(
+    () => sortSegments(activeSegments),
+    [activeSegments]
+  );
+  const sortedSegmentsRef = useRef<TrimSegment[]>(sortedActiveSegments);
+  sortedSegmentsRef.current = sortedActiveSegments;
+  const durationRef = useRef<number>(activeClip?.durationSecs ?? 1);
+  durationRef.current = activeClip?.durationSecs ?? 1;
+  const skipGapsRef = useRef<boolean>(skipDeletedGaps);
+  skipGapsRef.current = skipDeletedGaps;
+
   const postRotateSize = useMemo(() => {
     const w = activeClip?.width ?? 1280;
     const h = activeClip?.height ?? 720;
     return rotateDeg % 180 === 90 ? { w: h, h: w } : { w, h };
   }, [activeClip, rotateDeg]);
 
+  const activeMediaToken = activeClip?.proxyToken ?? activeClip?.token ?? null;
+
+  // Sync visual playhead & timecode DOM directly without React re-renders
+  const paintPlayheadDom = useCallback(
+    (t: number, durationSecs: number) => {
+      currentTimeRef.current = t;
+      if (timecodeRef.current) {
+        const formatted = formatTimeSec(t);
+        if (formatted !== lastTimecodeRef.current) {
+          lastTimecodeRef.current = formatted;
+          timecodeRef.current.textContent = formatted;
+        }
+      }
+      if (playheadRef.current && durationSecs > 0) {
+        const pct = clamp((t / durationSecs) * 100, 0, 100);
+        playheadRef.current.style.left = `${pct}%`;
+      }
+    },
+    []
+  );
+
   useEffect(() => {
+    pendingSeekRef.current = null;
+    setVideoPlaybackError(false);
     const el = videoRef.current;
     if (!el) return;
     el.playbackRate = speed;
     el.volume = clamp(volume, 0, 1);
     el.muted = previewMuted || muted;
-  }, [speed, volume, muted, previewMuted, activeClip?.token]);
+  }, [speed, volume, muted, previewMuted, activeMediaToken]);
 
-  // NLE Spacebar play/pause shortcut when editor has an active clip
+  // Reset playhead visual when switching clips
+  useEffect(() => {
+    if (!activeClip) {
+      paintPlayheadDom(0, 1);
+      setInspectorTime(0);
+      return;
+    }
+    paintPlayheadDom(currentTimeRef.current, activeClip.durationSecs);
+  }, [activeClip?.uid, activeClip?.durationSecs, paintPlayheadDom]);
+
+  // High-FPS playhead animation loop & smooth gap-skipping during playback
+  useEffect(() => {
+    if (!playing || !activeClip?.uid) return;
+    let rafId = 0;
+    let lastGapJumpAt = 0;
+
+    const tick = () => {
+      const el = videoRef.current;
+      if (el && !el.paused) {
+        const t = el.currentTime;
+        const dur = durationRef.current;
+        paintPlayheadDom(t, dur);
+
+        if (skipGapsRef.current && sortedSegmentsRef.current.length > 0) {
+          const sorted = sortedSegmentsRef.current;
+          const inside = sorted.find(
+            (s) => t >= s.startSecs - 0.05 && t < s.endSecs - 0.03
+          );
+          if (!inside) {
+            const nowMs = performance.now();
+            if (nowMs - lastGapJumpAt > 120) {
+              const nextSeg = sorted.find((s) => s.startSecs > t - 0.02);
+              if (nextSeg) {
+                lastGapJumpAt = nowMs;
+                el.currentTime = nextSeg.startSecs;
+                paintPlayheadDom(nextSeg.startSecs, dur);
+              } else {
+                const lastEnd = sorted[sorted.length - 1].endSecs;
+                if (t >= lastEnd - 0.04) {
+                  el.pause();
+                  el.currentTime = lastEnd;
+                  paintPlayheadDom(lastEnd, dur);
+                  setInspectorTime(lastEnd);
+                }
+              }
+            }
+          }
+        }
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [playing, activeClip?.uid, activeClip?.durationSecs, paintPlayheadDom]);
+
+  // Close context menu on outside click / Escape / scroll
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setContextMenu(null);
+    };
+    window.addEventListener("mousedown", close);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("blur", close);
+    return () => {
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("blur", close);
+    };
+  }, [contextMenu]);
+
+  const requestSmoothSeek = useCallback((t: number) => {
+    const el = videoRef.current;
+    if (!el) return;
+    if (el.seeking) {
+      pendingSeekRef.current = t;
+      return;
+    }
+    pendingSeekRef.current = null;
+    el.currentTime = t;
+  }, []);
+
+  const seekTo = useCallback(
+    (t: number, syncInspector = true) => {
+      if (!activeClip) return;
+      const clamped = clamp(t, 0, activeClip.durationSecs);
+      paintPlayheadDom(clamped, activeClip.durationSecs);
+      requestSmoothSeek(clamped);
+      if (syncInspector) {
+        setInspectorTime(clamped);
+      }
+    },
+    [activeClip, paintPlayheadDom, requestSmoothSeek]
+  );
+
+  const togglePlay = useCallback(() => {
+    const el = videoRef.current;
+    if (!el || !activeClip) return;
+    if (el.paused) {
+      if (skipGapsRef.current && sortedSegmentsRef.current.length > 0) {
+        const sorted = sortedSegmentsRef.current;
+        const t = el.currentTime;
+        const inSeg = sorted.some(
+          (s) => t >= s.startSecs - 0.05 && t < s.endSecs - 0.05
+        );
+        if (!inSeg) {
+          const nextSeg = sorted.find((s) => s.startSecs > t) ?? sorted[0];
+          el.currentTime = nextSeg.startSecs;
+          paintPlayheadDom(nextSeg.startSecs, activeClip.durationSecs);
+        }
+      }
+      el.play().catch(() => {});
+    } else {
+      el.pause();
+      setInspectorTime(el.currentTime);
+    }
+  }, [activeClip, paintPlayheadDom]);
+
+  const updateActiveSegments = useCallback(
+    (updater: (segs: TrimSegment[]) => TrimSegment[], recordHistory = true) => {
+      if (!activeClip) return;
+      setClips((prev) =>
+        prev.map((c) => {
+          if (c.uid !== activeClip.uid) return c;
+          const nextSegs = sortSegments(updater(c.segments));
+          return {
+            ...c,
+            segments: nextSegs,
+            historyPast: recordHistory
+              ? [...c.historyPast.slice(-29), c.segments]
+              : c.historyPast,
+            historyFuture: recordHistory ? [] : c.historyFuture,
+          };
+        })
+      );
+    },
+    [activeClip]
+  );
+
+  const handleUndo = useCallback(() => {
+    if (!activeClip || activeClip.historyPast.length === 0) return;
+    setClips((prev) =>
+      prev.map((c) => {
+        if (c.uid !== activeClip.uid || c.historyPast.length === 0) return c;
+        const previous = c.historyPast[c.historyPast.length - 1];
+        return {
+          ...c,
+          segments: previous,
+          historyPast: c.historyPast.slice(0, -1),
+          historyFuture: [c.segments, ...c.historyFuture.slice(0, 29)],
+        };
+      })
+    );
+    setActiveSegmentIdx(0);
+    setEditorError(null);
+  }, [activeClip]);
+
+  const handleRedo = useCallback(() => {
+    if (!activeClip || activeClip.historyFuture.length === 0) return;
+    setClips((prev) =>
+      prev.map((c) => {
+        if (c.uid !== activeClip.uid || c.historyFuture.length === 0) return c;
+        const next = c.historyFuture[0];
+        return {
+          ...c,
+          segments: next,
+          historyPast: [...c.historyPast.slice(-29), c.segments],
+          historyFuture: c.historyFuture.slice(1),
+        };
+      })
+    );
+    setActiveSegmentIdx(0);
+    setEditorError(null);
+  }, [activeClip]);
+
+  const splitAtTime = useCallback(
+    (t: number, targetSegIdx?: number) => {
+      if (!activeClip) return;
+      const segs = activeClip.segments;
+      let idx =
+        typeof targetSegIdx === "number"
+          ? targetSegIdx
+          : segs.findIndex((s) => t > s.startSecs + 0.15 && t < s.endSecs - 0.15);
+
+      if (idx < 0 || idx >= segs.length) {
+        const fallback = segs[safeSegIdx];
+        if (
+          fallback &&
+          t > fallback.startSecs + 0.15 &&
+          t < fallback.endSecs - 0.15
+        ) {
+          idx = safeSegIdx;
+        }
+      }
+
+      if (idx < 0 || idx >= segs.length) {
+        setEditorError(
+          "Hãy đặt vị trí cắt vào bên trong một đoạn video (cách 2 mép ít nhất 0.15 giây)."
+        );
+        return;
+      }
+
+      const seg = segs[idx];
+      if (t <= seg.startSecs + 0.15 || t >= seg.endSecs - 0.15) {
+        setEditorError(
+          "Vị trí cắt quá gần mép đoạn (cần cách ít nhất 0.15 giây)."
+        );
+        return;
+      }
+
+      setEditorError(null);
+      updateActiveSegments((curr) => {
+        const next = [...curr];
+        next.splice(
+          idx,
+          1,
+          { startSecs: seg.startSecs, endSecs: t },
+          { startSecs: t, endSecs: seg.endSecs }
+        );
+        return next;
+      });
+      setActiveSegmentIdx(idx + 1);
+    },
+    [activeClip, safeSegIdx, updateActiveSegments]
+  );
+
+  const deleteSegmentAtIndex = useCallback(
+    (idx: number) => {
+      if (!activeClip) return;
+      if (activeClip.segments.length <= 1) {
+        setEditorError(
+          "Mỗi clip phải giữ lại ít nhất 1 đoạn. Nếu muốn bỏ hẳn clip này, hãy bấm biểu tượng Thùng rác ở Kho Clip."
+        );
+        return;
+      }
+      setEditorError(null);
+      updateActiveSegments((segs) => segs.filter((_, i) => i !== idx));
+      setActiveSegmentIdx((prev) =>
+        clamp(prev >= idx ? Math.max(0, prev - 1) : prev, 0, activeClip.segments.length - 2)
+      );
+    },
+    [activeClip, updateActiveSegments]
+  );
+
+  const trimSegmentStartAtTime = useCallback(
+    (idx: number, t: number) => {
+      if (!activeClip) return;
+      const seg = activeClip.segments[idx];
+      if (!seg) return;
+      const nextStart = clamp(t, 0, seg.endSecs - 0.1);
+      setEditorError(null);
+      updateActiveSegments((segs) =>
+        segs.map((s, i) => (i === idx ? { ...s, startSecs: nextStart } : s))
+      );
+      setActiveSegmentIdx(idx);
+    },
+    [activeClip, updateActiveSegments]
+  );
+
+  const trimSegmentEndAtTime = useCallback(
+    (idx: number, t: number) => {
+      if (!activeClip) return;
+      const seg = activeClip.segments[idx];
+      if (!seg) return;
+      const nextEnd = clamp(t, seg.startSecs + 0.1, activeClip.durationSecs);
+      setEditorError(null);
+      updateActiveSegments((segs) =>
+        segs.map((s, i) => (i === idx ? { ...s, endSecs: nextEnd } : s))
+      );
+      setActiveSegmentIdx(idx);
+    },
+    [activeClip, updateActiveSegments]
+  );
+
+  const keepOnlySegmentAtIndex = useCallback(
+    (idx: number) => {
+      if (!activeClip) return;
+      const seg = activeClip.segments[idx];
+      if (!seg) return;
+      setEditorError(null);
+      updateActiveSegments(() => [seg]);
+      setActiveSegmentIdx(0);
+      seekTo(seg.startSecs);
+    },
+    [activeClip, updateActiveSegments, seekTo]
+  );
+
+  // Keyboard shortcuts (Space, S/C split, Delete, Left/Right, Ctrl+Z/Y)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!activeClip) return;
@@ -294,20 +681,71 @@ export function VideoEditorView({
         if (e.key === "Escape") setLibraryPickerOpen(false);
         return;
       }
+      if (
+        !timelineTrackRef.current ||
+        timelineTrackRef.current.offsetParent === null
+      ) {
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+
       if (e.code === "Space") {
-        // Only intercept if editor is visible in DOM
-        if (timelineRef.current && timelineRef.current.offsetParent !== null) {
-          e.preventDefault();
-          const el = videoRef.current;
-          if (!el) return;
-          if (el.paused) el.play().catch(() => {});
-          else el.pause();
+        e.preventDefault();
+        togglePlay();
+      } else if (
+        (e.key.toLowerCase() === "s" || e.key.toLowerCase() === "c") &&
+        !e.ctrlKey &&
+        !e.metaKey
+      ) {
+        e.preventDefault();
+        splitAtTime(currentTimeRef.current);
+      } else if (e.key === "Delete" || e.key === "Backspace") {
+        e.preventDefault();
+        deleteSegmentAtIndex(safeSegIdx);
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        seekTo(currentTimeRef.current - (e.shiftKey ? 5 : 1));
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        seekTo(currentTimeRef.current + (e.shiftKey ? 5 : 1));
+      } else if (e.key === "," && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        if (videoRef.current && !videoRef.current.paused) {
+          videoRef.current.pause();
         }
+        seekTo(currentTimeRef.current - 1 / 30);
+      } else if (e.key === "." && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        if (videoRef.current && !videoRef.current.paused) {
+          videoRef.current.pause();
+        }
+        seekTo(currentTimeRef.current + 1 / 30);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeClip, libraryPickerOpen]);
+  }, [
+    activeClip,
+    libraryPickerOpen,
+    safeSegIdx,
+    togglePlay,
+    splitAtTime,
+    deleteSegmentAtIndex,
+    seekTo,
+    handleUndo,
+    handleRedo,
+  ]);
 
   const addMediaPath = async (
     filePath: string,
@@ -325,6 +763,7 @@ export function VideoEditorView({
         filePath: info.filePath,
         fileName: info.fileName,
         token: info.token,
+        proxyToken: null,
         durationSecs: info.durationSecs,
         width: info.width,
         height: info.height,
@@ -332,6 +771,8 @@ export function VideoEditorView({
         vcodec: info.vcodec,
         fileSizeBytes: info.fileSizeBytes,
         segments: [{ startSecs: 0, endSecs: info.durationSecs }],
+        historyPast: [],
+        historyFuture: [],
       };
 
       setClips((prev) => {
@@ -343,8 +784,10 @@ export function VideoEditorView({
       });
       setActiveClipUid(newClip.uid);
       setActiveSegmentIdx(0);
-      setCurrentTime(0);
+      setTimelineZoom(1);
       setPlaying(false);
+      paintPlayheadDom(0, newClip.durationSecs);
+      setInspectorTime(0);
     } catch (err) {
       setEditorError(typeof err === "string" ? err : String(err));
     } finally {
@@ -360,6 +803,84 @@ export function VideoEditorView({
     addMediaPath(rec.filePath, rec.id, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingHandoff?.seq]);
+
+  const enableProxyForClip = useCallback(
+    async (clip: EditorClipState, silent = false) => {
+      const wasPlaying = !!(videoRef.current && !videoRef.current.paused);
+      setGeneratingProxyUid(clip.uid);
+      if (!silent) {
+        setEditorError(null);
+      }
+      try {
+        const proxy = await api.createEditorPreviewProxy(clip.filePath);
+        const savedTime = currentTimeRef.current;
+        setClips((prev) =>
+          prev.map((c) =>
+            c.uid === clip.uid ? { ...c, proxyToken: proxy.token } : c
+          )
+        );
+        setVideoPlaybackError(false);
+        setTimeout(() => {
+          seekTo(savedTime);
+          if (wasPlaying) {
+            videoRef.current?.play().catch(() => {});
+          }
+        }, 80);
+      } catch (err) {
+        if (silent) {
+          console.warn("Auto proxy failed:", err);
+        } else {
+          setEditorError(typeof err === "string" ? err : String(err));
+        }
+      } finally {
+        setGeneratingProxyUid((curr) => (curr === clip.uid ? null : curr));
+      }
+    },
+    [seekTo]
+  );
+
+  useEffect(() => {
+    if (!activeClip || !ffmpegAvailable) return;
+    if (activeClip.proxyToken || generatingProxyUid !== null) return;
+    if (autoProxyTriedRef.current.has(activeClip.uid)) return;
+
+    const codec = (activeClip.vcodec ?? "").toLowerCase();
+    const isH264 = codec === "h264" || codec === "avc1";
+    const isHeavy = !isH264 || activeClip.width > 1920 || activeClip.height > 1080;
+    if (!isHeavy) return;
+
+    autoProxyTriedRef.current.add(activeClip.uid);
+    void enableProxyForClip(activeClip, true);
+  }, [
+    activeClip?.uid,
+    ffmpegAvailable,
+    activeClip,
+    generatingProxyUid,
+    enableProxyForClip,
+  ]);
+
+  const handleToggleProxyPreview = async () => {
+    if (!activeClip) return;
+    if (activeClip.proxyToken) {
+      // Switch back to original stream
+      const wasPlaying = !!(videoRef.current && !videoRef.current.paused);
+      const savedTime = currentTimeRef.current;
+      setClips((prev) =>
+        prev.map((c) =>
+          c.uid === activeClip.uid ? { ...c, proxyToken: null } : c
+        )
+      );
+      setTimeout(() => {
+        seekTo(savedTime);
+        if (wasPlaying) {
+          videoRef.current?.play().catch(() => {});
+        }
+      }, 60);
+      return;
+    }
+
+    await enableProxyForClip(activeClip, false);
+  };
 
   const handlePickLocalFiles = async () => {
     const selected = await openDialog({
@@ -431,93 +952,18 @@ export function VideoEditorView({
       if (activeClipUid === uid) {
         setActiveClipUid(next[0]?.uid ?? null);
         setActiveSegmentIdx(0);
-        setCurrentTime(0);
+        paintPlayheadDom(0, next[0]?.durationSecs ?? 1);
+        setInspectorTime(0);
         setPlaying(false);
       }
       return next;
     });
   };
 
-  const updateActiveSegments = (
-    updater: (segs: TrimSegment[]) => TrimSegment[]
-  ) => {
-    if (!activeClip) return;
-    setClips((prev) =>
-      prev.map((c) =>
-        c.uid === activeClip.uid ? { ...c, segments: updater(c.segments) } : c
-      )
-    );
-  };
-
-  const seekTo = (t: number) => {
-    if (!activeClip || !videoRef.current) return;
-    const clamped = clamp(t, 0, activeClip.durationSecs);
-    videoRef.current.currentTime = clamped;
-    setCurrentTime(clamped);
-  };
-
-  const togglePlay = () => {
-    const el = videoRef.current;
-    if (!el) return;
-    if (el.paused) {
-      el.play().catch(() => {});
-    } else {
-      el.pause();
-    }
-  };
-
-  const handleSetSegmentStartAtPlayhead = () => {
-    if (!activeClip || !activeSegment) return;
-    const t = clamp(currentTime, 0, activeSegment.endSecs - 0.1);
-    updateActiveSegments((segs) =>
-      segs.map((s, i) => (i === safeSegIdx ? { ...s, startSecs: t } : s))
-    );
-  };
-
-  const handleSetSegmentEndAtPlayhead = () => {
-    if (!activeClip || !activeSegment) return;
-    const t = clamp(
-      currentTime,
-      activeSegment.startSecs + 0.1,
-      activeClip.durationSecs
-    );
-    updateActiveSegments((segs) =>
-      segs.map((s, i) => (i === safeSegIdx ? { ...s, endSecs: t } : s))
-    );
-  };
-
-  const handleSplitAtPlayhead = () => {
-    if (!activeClip || !activeSegment) return;
-    const t = currentTime;
-    if (
-      t <= activeSegment.startSecs + 0.15 ||
-      t >= activeSegment.endSecs - 0.15
-    ) {
-      setEditorError(
-        "Hãy đặt con trỏ vào bên trong đoạn đang chọn (cách 2 đầu ít nhất 0.15s) để tách."
-      );
-      return;
-    }
-    setEditorError(null);
-    updateActiveSegments((segs) => {
-      const next = [...segs];
-      const left: TrimSegment = {
-        startSecs: activeSegment.startSecs,
-        endSecs: t,
-      };
-      const right: TrimSegment = {
-        startSecs: t,
-        endSecs: activeSegment.endSecs,
-      };
-      next.splice(safeSegIdx, 1, left, right);
-      return next;
-    });
-    setActiveSegmentIdx(safeSegIdx + 1);
-  };
-
   const handleAddSegment = () => {
     if (!activeClip) return;
-    const lastEnd = activeSegments[activeSegments.length - 1]?.endSecs ?? 0;
+    const sorted = sortSegments(activeSegments);
+    const lastEnd = sorted[sorted.length - 1]?.endSecs ?? 0;
     const start =
       lastEnd + 0.5 < activeClip.durationSecs
         ? lastEnd
@@ -536,44 +982,152 @@ export function VideoEditorView({
     setActiveSegmentIdx(0);
   };
 
+  // rAF-coalesced timeline scrubbing with instant frame-accurate seek
   const startTimelineDrag = (
     kind: "playhead" | "start" | "end",
     segIdx: number
   ) => {
-    if (!activeClip || !timelineRef.current) return;
-    const rect = timelineRef.current.getBoundingClientRect();
+    if (!activeClip || !timelineTrackRef.current) return;
     const dur = activeClip.durationSecs;
+    scrubbingRef.current = true;
+    const el = videoRef.current;
+    const wasPlaying = !!el && !el.paused;
+    if (wasPlaying) {
+      el.pause();
+    }
 
-    const onMove = (ev: MouseEvent) => {
-      const ratio = clamp((ev.clientX - rect.left) / rect.width, 0, 1);
-      const t = ratio * dur;
+    let latestT: number | null = null;
+    let raf = 0;
+
+    const getTimeFromClientX = (clientX: number) => {
+      if (!timelineTrackRef.current) return 0;
+      const rect = timelineTrackRef.current.getBoundingClientRect();
+      const ratio = clamp((clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+      return ratio * dur;
+    };
+
+    const apply = () => {
+      raf = 0;
+      if (latestT === null) return;
+      const t = latestT;
       if (kind === "playhead") {
-        seekTo(t);
+        paintPlayheadDom(t, dur);
+        requestSmoothSeek(t);
       } else if (kind === "start") {
-        updateActiveSegments((segs) =>
-          segs.map((s, i) =>
-            i === segIdx
-              ? { ...s, startSecs: clamp(t, 0, s.endSecs - 0.1) }
-              : s
-          )
+        setClips((prev) =>
+          prev.map((c) => {
+            if (c.uid !== activeClip.uid) return c;
+            return {
+              ...c,
+              segments: c.segments.map((s, i) =>
+                i === segIdx
+                  ? { ...s, startSecs: clamp(t, 0, s.endSecs - 0.1) }
+                  : s
+              ),
+            };
+          })
         );
+        paintPlayheadDom(t, dur);
+        requestSmoothSeek(t);
       } else if (kind === "end") {
-        updateActiveSegments((segs) =>
-          segs.map((s, i) =>
-            i === segIdx
-              ? { ...s, endSecs: clamp(t, s.startSecs + 0.1, dur) }
-              : s
-          )
+        setClips((prev) =>
+          prev.map((c) => {
+            if (c.uid !== activeClip.uid) return c;
+            return {
+              ...c,
+              segments: c.segments.map((s, i) =>
+                i === segIdx
+                  ? { ...s, endSecs: clamp(t, s.startSecs + 0.1, dur) }
+                  : s
+              ),
+            };
+          })
         );
+        paintPlayheadDom(t, dur);
+        requestSmoothSeek(t);
       }
     };
 
-    const onUp = () => {
+    const onMove = (ev: MouseEvent) => {
+      latestT = getTimeFromClientX(ev.clientX);
+      if (!raf) {
+        raf = requestAnimationFrame(apply);
+      }
+    };
+
+    const onUp = (ev: MouseEvent) => {
+      cancelAnimationFrame(raf);
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      scrubbingRef.current = false;
+      pendingSeekRef.current = null;
+      if (kind === "playhead") {
+        const finalT = getTimeFromClientX(ev.clientX);
+        seekTo(finalT, true);
+      } else {
+        if (latestT !== null) {
+          apply();
+        }
+        setInspectorTime(currentTimeRef.current);
+      }
+      if (wasPlaying) {
+        videoRef.current?.play().catch(() => {});
+      }
     };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
+  };
+
+  const handleTimelineContextMenu = (
+    e: React.MouseEvent,
+    explicitSegIdx: number | null = null
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!activeClip || !timelineTrackRef.current) return;
+
+    const rect = timelineTrackRef.current.getBoundingClientRect();
+    const ratio = clamp((e.clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+    const timeSecs = ratio * activeClip.durationSecs;
+
+    let segIdx = explicitSegIdx;
+    if (segIdx === null) {
+      const found = activeSegments.findIndex(
+        (s) => timeSecs >= s.startSecs && timeSecs <= s.endSecs
+      );
+      segIdx = found >= 0 ? found : null;
+    }
+
+    const menuW = 248;
+    const menuH = 265;
+    const x = Math.min(e.clientX, window.innerWidth - menuW - 12);
+    const y = Math.min(e.clientY, window.innerHeight - menuH - 12);
+    setContextMenu({
+      x: Math.max(8, x),
+      y: Math.max(8, y),
+      timeSecs,
+      segIdx,
+    });
+  };
+
+  const handleTimelineHover = (e: React.MouseEvent) => {
+    if (!activeClip || !timelineTrackRef.current) return;
+    const rect = timelineTrackRef.current.getBoundingClientRect();
+    const ratio = clamp((e.clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+    const t = ratio * activeClip.durationSecs;
+    if (hoverLineRef.current) {
+      hoverLineRef.current.style.opacity = "1";
+      hoverLineRef.current.style.left = `${ratio * 100}%`;
+    }
+    if (hoverLabelRef.current) {
+      hoverLabelRef.current.textContent = formatTimeSec(t);
+    }
+  };
+
+  const handleTimelineHoverLeave = () => {
+    if (hoverLineRef.current) {
+      hoverLineRef.current.style.opacity = "0";
+    }
   };
 
   const startCropDrag = (mode: "move" | "se", e: React.MouseEvent) => {
@@ -770,31 +1324,46 @@ export function VideoEditorView({
       if (!q) return true;
       return (
         r.channelName.toLowerCase().includes(q) ||
-        r.fileName.toLowerCase().includes(q)
+        r.fileName.toLowerCase().includes(q) ||
+        (r.isExternal && "bên ngoài ben ngoai".includes(q))
       );
     });
   }, [recordings, librarySearch]);
 
-  const previewTransformStyle: React.CSSProperties = {
-    transform: `rotate(${rotateDeg}deg) scaleX(${flipH ? -1 : 1}) scaleY(${
-      flipV ? -1 : 1
-    })`,
-  };
+  const previewTransformStyle = useMemo<React.CSSProperties | undefined>(() => {
+    if (rotateDeg === 0 && !flipH && !flipV) {
+      return undefined;
+    }
+    return {
+      transform: `rotate(${rotateDeg}deg) scaleX(${
+        flipH ? -1 : 1
+      }) scaleY(${flipV ? -1 : 1})`,
+    };
+  }, [rotateDeg, flipH, flipV]);
 
   const rulerTicks = useMemo(() => {
     const dur = activeClip?.durationSecs ?? 0;
-    const count = 6;
+    const count = Math.min(24, Math.max(6, Math.round(6 * timelineZoom)));
     return Array.from({ length: count + 1 }, (_, i) => {
       const pct = (i / count) * 100;
       const secs = (i / count) * dur;
       return { pct, label: dur > 0 ? formatRulerTick(secs) : "00:00" };
     });
-  }, [activeClip?.durationSecs]);
+  }, [activeClip?.durationSecs, timelineZoom]);
 
-  const playheadPct =
-    activeClip && activeClip.durationSecs > 0
-      ? clamp((currentTime / activeClip.durationSecs) * 100, 0, 100)
-      : 0;
+  // Context menu target segment evaluation
+  const ctxSeg =
+    contextMenu && contextMenu.segIdx !== null
+      ? activeSegments[contextMenu.segIdx] ?? null
+      : null;
+  const ctxCanSplit =
+    contextMenu !== null &&
+    ctxSeg !== null &&
+    contextMenu.timeSecs > ctxSeg.startSecs + 0.15 &&
+    contextMenu.timeSecs < ctxSeg.endSecs - 0.15;
+
+  const canUndo = (activeClip?.historyPast.length ?? 0) > 0;
+  const canRedo = (activeClip?.historyFuture.length ?? 0) > 0;
 
   return (
     <div className="flex-1 min-h-0 flex flex-col gap-2.5 select-none">
@@ -862,7 +1431,7 @@ export function VideoEditorView({
         </div>
       </div>
 
-      {/* Inline Notifications (FFmpeg missing / Error / Export Success) */}
+      {/* Inline Notifications */}
       {!ffmpegAvailable && (
         <div className="shrink-0 rounded-xl bg-amber-500/10 border border-amber-500/30 px-4 py-2 text-xs text-amber-200">
           Chưa tìm thấy FFmpeg trên hệ thống. Vui lòng cài FFmpeg (hoặc cấu hình trong Cài đặt) để dùng chức năng cắt ghép & xuất video.
@@ -928,9 +1497,9 @@ export function VideoEditorView({
         </div>
       )}
 
-      {/* 2. MIDDLE NLE 3-PANE WORKSPACE: Media Pool | Program Monitor | Inspector */}
-      <div className="flex-1 min-h-[340px] md:min-h-0 grid grid-cols-1 md:grid-cols-12 gap-2.5">
-        {/* LEFT PANE: Media Pool (Kho Clip) */}
+      {/* 2. MIDDLE NLE 3-PANE WORKSPACE */}
+      <div className="flex-1 min-h-[320px] md:min-h-0 grid grid-cols-1 md:grid-cols-12 gap-2.5">
+        {/* LEFT PANE: Media Pool */}
         <section className="md:col-span-3 rounded-xl sv-card flex flex-col min-h-0 overflow-hidden">
           <div className="px-3.5 py-2.5 border-b border-white/[0.06] flex items-center justify-between gap-2 shrink-0 bg-black/20">
             <div className="flex items-center gap-1.5">
@@ -972,7 +1541,9 @@ export function VideoEditorView({
                     onClick={() => {
                       setActiveClipUid(clip.uid);
                       setActiveSegmentIdx(0);
-                      setCurrentTime(clip.segments[0]?.startSecs ?? 0);
+                      const startT = clip.segments[0]?.startSecs ?? 0;
+                      paintPlayheadDom(startT, clip.durationSecs);
+                      setInspectorTime(startT);
                       setPlaying(false);
                     }}
                     className={`rounded-xl border p-2.5 cursor-pointer transition-all space-y-2 ${
@@ -981,7 +1552,6 @@ export function VideoEditorView({
                         : "bg-[#0B0E15] border-white/[0.07] hover:border-white/[0.14]"
                     }`}
                   >
-                    {/* Card top row: #idx + Filename + Action icons (clean, no overlap) */}
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5 min-w-0 flex-1">
                         <span
@@ -1037,7 +1607,6 @@ export function VideoEditorView({
                       </div>
                     </div>
 
-                    {/* Card meta row */}
                     <div className="flex items-center justify-between gap-1.5 text-[10px] font-mono tabular-nums text-zinc-400">
                       <span className="text-teal-300/90 whitespace-nowrap">
                         {formatDuration(keptSec)}/{formatDuration(clip.durationSecs)}
@@ -1068,7 +1637,6 @@ export function VideoEditorView({
 
         {/* CENTER PANE: Program Monitor & Transport */}
         <section className="md:col-span-5 xl:col-span-6 rounded-xl sv-card flex flex-col min-h-0 overflow-hidden">
-          {/* Monitor Top Micro-header */}
           <div className="px-3.5 py-2 border-b border-white/[0.06] flex items-center justify-between gap-2 shrink-0 bg-black/20">
             <div className="flex items-center gap-2 min-w-0">
               <span className="w-1.5 h-1.5 rounded-full bg-teal-400 shrink-0" />
@@ -1083,6 +1651,28 @@ export function VideoEditorView({
             </div>
             {activeClip && (
               <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10.5px] text-zinc-400">
+                {ffmpegAvailable && (
+                  <button
+                    type="button"
+                    disabled={generatingProxyUid === activeClip.uid}
+                    onClick={handleToggleProxyPreview}
+                    title="Tạo bản xem trước 720p tối ưu keyframe để phát và tua siêu mượt (không ảnh hưởng chất lượng xuất)"
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border font-sans text-[10.5px] font-medium transition-colors cursor-pointer disabled:opacity-60 ${
+                      activeClip.proxyToken
+                        ? "bg-teal-500/20 border-teal-400/50 text-teal-200"
+                        : "bg-white/[0.05] hover:bg-white/[0.1] border-white/[0.08] text-zinc-300"
+                    }`}
+                  >
+                    <Sparkles className="w-3 h-3 text-teal-400" />
+                    <span>
+                      {generatingProxyUid === activeClip.uid
+                        ? "Đang tạo mượt..."
+                        : activeClip.proxyToken
+                        ? "Đang bật Proxy mượt"
+                        : "Xem mượt (Proxy)"}
+                    </span>
+                  </button>
+                )}
                 <span className="px-1.5 py-0.5 rounded bg-white/[0.05] border border-white/[0.07]">
                   {postRotateSize.w}×{postRotateSize.h}
                 </span>
@@ -1105,8 +1695,10 @@ export function VideoEditorView({
                 <div className="text-sm font-semibold text-zinc-200">
                   Chọn video để bắt đầu dựng & cắt ghép
                 </div>
-                <div className="text-xs text-zinc-500 max-w-sm">
-                  Hỗ trợ phím Space để Phát/Tạm dừng, kéo thanh timeline bên dưới để chọn đoạn cắt chính xác.
+                <div className="text-xs text-zinc-500 max-w-md leading-relaxed">
+                  Phím <kbd className="px-1.5 py-0.5 rounded bg-white/[0.08] text-zinc-300 font-mono">Space</kbd> để Phát/Dừng,{" "}
+                  <kbd className="px-1.5 py-0.5 rounded bg-white/[0.08] text-zinc-300 font-mono">S</kbd> để cắt tại con trỏ,{" "}
+                  <strong className="text-teal-300">chuột phải trên timeline</strong> để cắt và xóa đoạn nhanh.
                 </div>
                 <div className="flex items-center gap-2 pt-1">
                   <button
@@ -1130,20 +1722,67 @@ export function VideoEditorView({
                 ref={stageRef}
                 className="relative aspect-video max-h-full max-w-full w-full flex items-center justify-center overflow-hidden rounded-lg bg-black ring-1 ring-white/[0.06]"
               >
-                <video
-                  ref={videoRef}
-                  key={activeClip.token}
-                  src={`http://127.0.0.1:${previewPort}/editor-media/${activeClip.token}`}
-                  onTimeUpdate={(e) =>
-                    setCurrentTime(e.currentTarget.currentTime)
-                  }
-                  onPlay={() => setPlaying(true)}
-                  onPause={() => setPlaying(false)}
-                  onEnded={() => setPlaying(false)}
-                  onClick={togglePlay}
-                  style={previewTransformStyle}
-                  className="max-w-full max-h-full object-contain cursor-pointer transition-transform duration-150"
-                />
+                {videoPlaybackError ? (
+                  <div className="p-6 text-center space-y-3 max-w-md">
+                    <div className="text-xs font-medium text-zinc-200">
+                      Trình phát trực tiếp gặp khó khăn với định dạng/codec của file này ({activeClip.vcodec ?? "unknown"}).
+                    </div>
+                    <div className="text-[11px] text-zinc-400">
+                      Bấm nút bên dưới để tạo bản Proxy 720p xem mượt (file gốc vẫn được giữ nguyên để xuất chất lượng cao).
+                    </div>
+                    <button
+                      type="button"
+                      disabled={generatingProxyUid === activeClip.uid || !ffmpegAvailable}
+                      onClick={handleToggleProxyPreview}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-xs font-semibold text-white cursor-pointer"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>
+                        {generatingProxyUid === activeClip.uid
+                          ? "Đang tạo bản xem mượt..."
+                          : "Tạo bản xem trước mượt"}
+                      </span>
+                    </button>
+                  </div>
+                ) : (
+                  <video
+                    ref={videoRef}
+                    key={activeMediaToken ?? activeClip.token}
+                    src={`http://127.0.0.1:${previewPort}/editor-media/${activeMediaToken}`}
+                    preload="auto"
+                    playsInline
+                    onTimeUpdate={(e) => {
+                      if (!scrubbingRef.current && e.currentTarget.paused) {
+                        paintPlayheadDom(
+                          e.currentTarget.currentTime,
+                          activeClip.durationSecs
+                        );
+                      }
+                    }}
+                    onSeeked={(e) => {
+                      const el = e.currentTarget;
+                      if (pendingSeekRef.current !== null) {
+                        const n = pendingSeekRef.current;
+                        pendingSeekRef.current = null;
+                        el.currentTime = n;
+                        return;
+                      }
+                      if (scrubbingRef.current) return;
+                      paintPlayheadDom(el.currentTime, activeClip.durationSecs);
+                      setInspectorTime(el.currentTime);
+                    }}
+                    onPlay={() => setPlaying(true)}
+                    onPause={(e) => {
+                      setPlaying(false);
+                      setInspectorTime(e.currentTarget.currentTime);
+                    }}
+                    onEnded={() => setPlaying(false)}
+                    onError={() => setVideoPlaybackError(true)}
+                    onClick={togglePlay}
+                    style={previewTransformStyle}
+                    className="max-w-full max-h-full object-contain cursor-pointer"
+                  />
+                )}
 
                 {/* Crop Box Overlay */}
                 {cropActive && (
@@ -1204,7 +1843,10 @@ export function VideoEditorView({
                         ...overlayBoxPositionStyle(textPos),
                         color: textColor,
                         opacity: textOpacity,
-                        fontSize: `${Math.max(10, Math.round(textFontSize * 0.45))}px`,
+                        fontSize: `${Math.max(
+                          10,
+                          Math.round(textFontSize * 0.45)
+                        )}px`,
                         textShadow: "1px 1px 3px rgba(0,0,0,0.8)",
                       }}
                       className="absolute font-semibold whitespace-pre-wrap leading-tight max-w-[85%]"
@@ -1219,10 +1861,9 @@ export function VideoEditorView({
 
           {/* Transport Bar */}
           <div className="shrink-0 px-4 py-2 border-t border-white/[0.06] bg-[#0B0E15] flex items-center justify-between gap-3">
-            {/* Timecode Left */}
             <div className="text-xs font-mono tabular-nums flex items-center gap-1.5 min-w-[130px]">
-              <span className="text-teal-300 font-semibold">
-                {formatTimeSec(currentTime)}
+              <span ref={timecodeRef} className="text-teal-300 font-semibold">
+                {formatTimeSec(inspectorTime)}
               </span>
               <span className="text-zinc-600">/</span>
               <span className="text-zinc-400">
@@ -1230,16 +1871,24 @@ export function VideoEditorView({
               </span>
             </div>
 
-            {/* Playback Controls Center */}
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 disabled={!activeClip}
-                onClick={() => seekTo(currentTime - 5)}
-                title="Lùi 5 giây"
+                onClick={() => seekTo(currentTimeRef.current - 5)}
+                title="Lùi 5 giây (Shift + ←)"
                 className="px-2 py-1 rounded-md bg-white/[0.05] hover:bg-white/[0.1] disabled:opacity-35 text-[11px] font-mono text-zinc-200 cursor-pointer disabled:cursor-not-allowed"
               >
                 -5s
+              </button>
+              <button
+                type="button"
+                disabled={!activeClip}
+                onClick={() => seekTo(currentTimeRef.current - 1)}
+                title="Lùi 1 giây (←)"
+                className="px-1.5 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.09] disabled:opacity-35 text-[11px] font-mono text-zinc-300 cursor-pointer disabled:cursor-not-allowed"
+              >
+                -1s
               </button>
               <button
                 type="button"
@@ -1258,15 +1907,23 @@ export function VideoEditorView({
               <button
                 type="button"
                 disabled={!activeClip}
-                onClick={() => seekTo(currentTime + 5)}
-                title="Tua tới 5 giây"
+                onClick={() => seekTo(currentTimeRef.current + 1)}
+                title="Tua tới 1 giây (→)"
+                className="px-1.5 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.09] disabled:opacity-35 text-[11px] font-mono text-zinc-300 cursor-pointer disabled:cursor-not-allowed"
+              >
+                +1s
+              </button>
+              <button
+                type="button"
+                disabled={!activeClip}
+                onClick={() => seekTo(currentTimeRef.current + 5)}
+                title="Tua tới 5 giây (Shift + →)"
                 className="px-2 py-1 rounded-md bg-white/[0.05] hover:bg-white/[0.1] disabled:opacity-35 text-[11px] font-mono text-zinc-200 cursor-pointer disabled:cursor-not-allowed"
               >
                 +5s
               </button>
             </div>
 
-            {/* Volume & Speed Badge Right */}
             <div className="flex items-center justify-end gap-2 min-w-[130px]">
               <span className="text-[11px] font-mono tabular-nums text-zinc-400">
                 {speed.toFixed(2).replace(/\.00$/, "")}x
@@ -1293,9 +1950,8 @@ export function VideoEditorView({
           </div>
         </section>
 
-        {/* RIGHT PANE: Inspector (Thuộc tính & Xuất file) */}
+        {/* RIGHT PANE: Inspector */}
         <section className="md:col-span-4 xl:col-span-3 rounded-xl sv-card flex flex-col min-h-0 overflow-hidden">
-          {/* 5 Segmented Inspector Tabs */}
           <div className="p-2 border-b border-white/[0.06] bg-black/20 shrink-0">
             <div className="grid grid-cols-5 gap-1 bg-[#090B10] p-1 rounded-lg border border-white/[0.06] text-[10.5px]">
               {(
@@ -1328,7 +1984,6 @@ export function VideoEditorView({
             </div>
           </div>
 
-          {/* Scrollable Inspector Body */}
           <div className="flex-1 overflow-y-auto p-3.5 space-y-3 text-xs">
             {toolTab === "trim" && (
               <>
@@ -1343,7 +1998,10 @@ export function VideoEditorView({
                       </span>
                       <span className="font-mono text-teal-300 tabular-nums">
                         {formatDuration(
-                          Math.max(0, activeSegment.endSecs - activeSegment.startSecs)
+                          Math.max(
+                            0,
+                            activeSegment.endSecs - activeSegment.startSecs
+                          )
                         )}
                       </span>
                     </div>
@@ -1365,11 +2023,7 @@ export function VideoEditorView({
                               0,
                               activeSegment.endSecs - 0.1
                             );
-                            updateActiveSegments((segs) =>
-                              segs.map((s, i) =>
-                                i === safeSegIdx ? { ...s, startSecs: v } : s
-                              )
-                            );
+                            trimSegmentStartAtTime(safeSegIdx, v);
                           }}
                           className="w-full px-2.5 py-1.5 rounded-lg sv-input text-xs font-mono tabular-nums"
                         />
@@ -1391,20 +2045,23 @@ export function VideoEditorView({
                               activeSegment.startSecs + 0.1,
                               activeClip.durationSecs
                             );
-                            updateActiveSegments((segs) =>
-                              segs.map((s, i) =>
-                                i === safeSegIdx ? { ...s, endSecs: v } : s
-                              )
-                            );
+                            trimSegmentEndAtTime(safeSegIdx, v);
                           }}
                           className="w-full px-2.5 py-1.5 rounded-lg sv-input text-xs font-mono tabular-nums"
                         />
                       </div>
                     </div>
 
-                    <div className="rounded-lg sv-well p-2.5 text-[11px] text-zinc-400 leading-relaxed">
-                      Mẹo: Đặt con trỏ trên timeline rồi nhấn{" "}
-                      <strong className="text-amber-300">Tách đoạn</strong> để chia đôi clip, sau đó xóa đoạn thừa hoặc kéo trực tiếp 2 mép xanh trên track V1.
+                    <div className="rounded-lg sv-well p-2.5 text-[11px] text-zinc-400 leading-relaxed space-y-1.5">
+                      <div>
+                        <strong className="text-teal-300">Chuột phải trên timeline</strong> để cắt đôi tại vị trí chuột, cắt bỏ phần trước/sau, hoặc xóa đoạn đã chọn.
+                      </div>
+                      <div className="text-zinc-500">
+                        Phím tắt: <span className="text-zinc-300 font-mono">S</span> tách đoạn •{" "}
+                        <span className="text-zinc-300 font-mono">Del</span> xóa đoạn •{" "}
+                        <span className="text-zinc-300 font-mono">, / .</span> lùi/tiến 1 frame •{" "}
+                        <span className="text-zinc-300 font-mono">Ctrl+Z</span> hoàn tác
+                      </div>
                     </div>
                   </div>
                 ) : (
@@ -1866,7 +2523,7 @@ export function VideoEditorView({
             )}
           </div>
 
-          {/* Pinned Bottom Export Action Bar (always visible in Inspector) */}
+          {/* Pinned Bottom Export Action Bar */}
           <div className="shrink-0 p-3 border-t border-white/[0.06] bg-black/25 space-y-2.5">
             {exporting && exportProgress && (
               <div className="space-y-1.5 rounded-lg bg-[#090B10] border border-white/[0.08] p-2">
@@ -1921,27 +2578,38 @@ export function VideoEditorView({
       </div>
 
       {/* 3. BOTTOM FULL-WIDTH NLE TIMELINE DOCK */}
-      <section className="h-[200px] xl:h-[224px] shrink-0 rounded-xl sv-card flex flex-col overflow-hidden">
-        {/* Timeline Action Toolbar (CapCut / DaVinci style) */}
-        <div className="h-10 shrink-0 px-3.5 border-b border-white/[0.06] bg-black/25 flex items-center justify-between gap-3 overflow-x-auto">
+      <section className="h-[222px] xl:h-[240px] shrink-0 rounded-xl sv-card flex flex-col overflow-hidden">
+        {/* Timeline Action Toolbar */}
+        <div className="h-10 shrink-0 px-3.5 border-b border-white/[0.06] bg-black/25 flex items-center justify-between gap-2 overflow-x-auto">
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               disabled={!activeClip}
-              onClick={handleSplitAtPlayhead}
-              title="Tách đôi đoạn tại vị trí con trỏ"
+              onClick={() => splitAtTime(currentTimeRef.current)}
+              title="Tách đôi đoạn tại vị trí con trỏ (S)"
               className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 disabled:opacity-35 text-[11px] font-medium text-amber-200 cursor-pointer disabled:cursor-not-allowed"
             >
               <Scissors className="w-3 h-3" />
-              <span>Tách đoạn</span>
+              <span>Cắt tại con trỏ</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={!activeClip || activeSegments.length <= 1}
+              onClick={() => deleteSegmentAtIndex(safeSegIdx)}
+              title="Xóa đoạn đang chọn (Delete)"
+              className="flex items-center gap-1 px-2 py-1 rounded-md bg-rose-500/12 hover:bg-rose-500/22 border border-rose-500/25 disabled:opacity-35 text-[11px] font-medium text-rose-200 cursor-pointer disabled:cursor-not-allowed"
+            >
+              <Trash2 className="w-3 h-3" />
+              <span>Xóa đoạn</span>
             </button>
 
             <button
               type="button"
               disabled={!activeClip}
-              onClick={handleSetSegmentStartAtPlayhead}
-              title="Đặt điểm bắt đầu đoạn tại con trỏ"
-              className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.07] disabled:opacity-35 text-[11px] text-teal-300 cursor-pointer disabled:cursor-not-allowed"
+              onClick={() => trimSegmentStartAtTime(safeSegIdx, currentTimeRef.current)}
+              title="Đặt điểm bắt đầu đoạn tại con trỏ (bỏ phần trước)"
+              className="flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.07] disabled:opacity-35 text-[11px] text-teal-300 cursor-pointer disabled:cursor-not-allowed"
             >
               <ChevronFirst className="w-3.5 h-3.5" />
               <span>Đặt Đầu</span>
@@ -1950,9 +2618,9 @@ export function VideoEditorView({
             <button
               type="button"
               disabled={!activeClip}
-              onClick={handleSetSegmentEndAtPlayhead}
-              title="Đặt điểm kết thúc đoạn tại con trỏ"
-              className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.07] disabled:opacity-35 text-[11px] text-teal-300 cursor-pointer disabled:cursor-not-allowed"
+              onClick={() => trimSegmentEndAtTime(safeSegIdx, currentTimeRef.current)}
+              title="Đặt điểm kết thúc đoạn tại con trỏ (bỏ phần sau)"
+              className="flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.07] disabled:opacity-35 text-[11px] text-teal-300 cursor-pointer disabled:cursor-not-allowed"
             >
               <span>Đặt Cuối</span>
               <ChevronLast className="w-3.5 h-3.5" />
@@ -1962,27 +2630,106 @@ export function VideoEditorView({
 
             <button
               type="button"
+              disabled={!canUndo}
+              onClick={handleUndo}
+              title="Hoàn tác (Ctrl+Z)"
+              aria-label="Hoàn tác"
+              className="p-1.5 rounded-md bg-white/[0.04] hover:bg-white/[0.1] disabled:opacity-30 text-zinc-300 cursor-pointer disabled:cursor-not-allowed"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={!canRedo}
+              onClick={handleRedo}
+              title="Làm lại (Ctrl+Y)"
+              aria-label="Làm lại"
+              className="p-1.5 rounded-md bg-white/[0.04] hover:bg-white/[0.1] disabled:opacity-30 text-zinc-300 cursor-pointer disabled:cursor-not-allowed"
+            >
+              <Redo2 className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
               disabled={!activeClip}
               onClick={handleAddSegment}
-              className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/[0.05] hover:bg-white/[0.1] disabled:opacity-35 text-[11px] text-zinc-200 cursor-pointer disabled:cursor-not-allowed"
+              title="Thêm một đoạn mới"
+              className="flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.05] hover:bg-white/[0.1] disabled:opacity-35 text-[11px] text-zinc-200 cursor-pointer disabled:cursor-not-allowed"
             >
               <Plus className="w-3 h-3" />
-              <span>Thêm đoạn</span>
+              <span>Thêm</span>
             </button>
 
             <button
               type="button"
               disabled={!activeClip}
               onClick={handleResetSegments}
-              className="flex items-center gap-1 px-2 py-1 rounded-md hover:bg-white/[0.07] disabled:opacity-35 text-[11px] text-zinc-400 hover:text-zinc-200 cursor-pointer disabled:cursor-not-allowed"
+              title="Đặt lại toàn bộ clip thành 1 đoạn"
+              className="p-1.5 rounded-md hover:bg-white/[0.07] disabled:opacity-35 text-zinc-400 hover:text-zinc-200 cursor-pointer disabled:cursor-not-allowed"
             >
-              <RotateCcw className="w-3 h-3" />
-              <span>Đặt lại</span>
+              <RotateCcw className="w-3.5 h-3.5" />
             </button>
           </div>
 
-          {/* Segment Selector Pills */}
-          <div className="flex items-center gap-1.5 overflow-x-auto">
+          <div className="flex items-center gap-2 shrink-0">
+            <label
+              title="Khi phát xem trước, tự động nhảy qua các phần đã bị cắt bỏ"
+              className="flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer px-2 py-1 rounded-md bg-white/[0.03] border border-white/[0.06]"
+            >
+              <input
+                type="checkbox"
+                checked={skipDeletedGaps}
+                onChange={(e) => setSkipDeletedGaps(e.target.checked)}
+                className="accent-teal-500"
+              />
+              <span>Chỉ phát phần giữ</span>
+            </label>
+
+            {/* Timeline Zoom Controls */}
+            <div className="flex items-center gap-1 bg-[#090B10] border border-white/[0.07] rounded-md px-1.5 py-0.5">
+              <button
+                type="button"
+                disabled={!activeClip || timelineZoom <= 1}
+                onClick={() =>
+                  setTimelineZoom((z) => Math.max(1, Number((z / 1.5).toFixed(1))))
+                }
+                title="Thu nhỏ timeline"
+                aria-label="Thu nhỏ timeline"
+                className="p-0.5 text-zinc-400 hover:text-zinc-100 disabled:opacity-30 cursor-pointer"
+              >
+                <ZoomOut className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={!activeClip}
+                onClick={() => setTimelineZoom(1)}
+                title="Đặt lại zoom 1x"
+                className="text-[10.5px] font-mono tabular-nums text-zinc-300 px-1 cursor-pointer"
+              >
+                {timelineZoom}x
+              </button>
+              <button
+                type="button"
+                disabled={!activeClip || timelineZoom >= 20}
+                onClick={() =>
+                  setTimelineZoom((z) => Math.min(20, Number((z * 1.5).toFixed(1))))
+                }
+                title="Phóng to timeline (hoặc Ctrl + Cuộn chuột)"
+                aria-label="Phóng to timeline"
+                className="p-0.5 text-zinc-400 hover:text-zinc-100 disabled:opacity-30 cursor-pointer"
+              >
+                <ZoomIn className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Segment Selector Pills */}
+        {activeClip && (
+          <div className="h-8 shrink-0 px-3.5 border-b border-white/[0.05] bg-[#0B0E15] flex items-center gap-1.5 overflow-x-auto">
+            <span className="text-[10.5px] text-zinc-500 shrink-0 mr-1">
+              Chuột phải trên timeline để cắt / xóa đoạn:
+            </span>
             {activeSegments.map((seg, i) => (
               <div
                 key={i}
@@ -1990,26 +2737,24 @@ export function VideoEditorView({
                   setActiveSegmentIdx(i);
                   seekTo(seg.startSecs);
                 }}
-                className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-mono tabular-nums border cursor-pointer shrink-0 transition-colors ${
+                onContextMenu={(e) => handleTimelineContextMenu(e, i)}
+                className={`flex items-center gap-1.5 px-2 py-0.5 rounded text-[10.5px] font-mono tabular-nums border cursor-pointer shrink-0 transition-colors ${
                   i === safeSegIdx
                     ? "bg-teal-500/18 border-teal-400/50 text-teal-200"
                     : "bg-white/[0.03] border-white/[0.07] text-zinc-400 hover:text-zinc-200"
                 }`}
               >
                 <span>
-                  Đoạn {i + 1}: {formatTimeSec(seg.startSecs)} → {formatTimeSec(seg.endSecs)}
+                  #{i + 1}: {formatTimeSec(seg.startSecs)}→{formatTimeSec(seg.endSecs)}
                 </span>
                 {activeSegments.length > 1 && (
                   <button
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      updateActiveSegments((segs) =>
-                        segs.filter((_, idx) => idx !== i)
-                      );
-                      setActiveSegmentIdx(0);
+                      deleteSegmentAtIndex(i);
                     }}
-                    title="Bỏ đoạn này"
+                    title="Xóa đoạn này"
                     className="text-zinc-400 hover:text-rose-300 cursor-pointer"
                   >
                     <X className="w-3 h-3" />
@@ -2018,75 +2763,81 @@ export function VideoEditorView({
               </div>
             ))}
           </div>
-        </div>
+        )}
 
-        {/* Multi-Track Canvas */}
-        <div className="flex-1 min-h-0 flex flex-col bg-[#080A0F]">
-          {/* Time Ruler Row */}
-          <div className="h-6 shrink-0 flex border-b border-white/[0.06] bg-[#0B0E15]">
-            <div className="w-16 shrink-0 border-r border-white/[0.06] flex items-center justify-center text-[10px] font-mono text-zinc-500">
+        {/* Multi-Track Canvas with Scroll & Zoom */}
+        <div className="flex-1 min-h-0 flex bg-[#080A0F]">
+          {/* Fixed Left Track Labels Column */}
+          <div className="w-16 shrink-0 border-r border-white/[0.06] bg-[#0B0E15] flex flex-col">
+            <div className="h-6 shrink-0 border-b border-white/[0.06] flex items-center justify-center text-[10px] font-mono text-zinc-500">
               TC
             </div>
-            <div
-              onMouseDown={(e) => {
-                if (!activeClip || !timelineRef.current) return;
-                const rect = timelineRef.current.getBoundingClientRect();
-                const r = clamp((e.clientX - rect.left) / rect.width, 0, 1);
-                seekTo(r * activeClip.durationSecs);
-                startTimelineDrag("playhead", safeSegIdx);
-              }}
-              className="relative flex-1 cursor-pointer sv-timeline-grid overflow-hidden"
-            >
-              {rulerTicks.map((tick, idx) => (
-                <div
-                  key={idx}
-                  style={{ left: `${tick.pct}%` }}
-                  className={`absolute top-0 bottom-0 flex items-center text-[9.5px] font-mono tabular-nums text-zinc-500 pointer-events-none ${
-                    idx === rulerTicks.length - 1
-                      ? "-translate-x-full pr-1.5"
-                      : idx > 0
-                      ? "-translate-x-1/2"
-                      : "pl-1.5"
-                  }`}
-                >
-                  {tick.label}
-                </div>
-              ))}
+            <div className="flex-1 flex items-center justify-center gap-1 text-[10.5px] font-mono font-semibold text-teal-300 border-b border-white/[0.05]">
+              <Film className="w-3 h-3 text-teal-400" />
+              <span>V1</span>
+            </div>
+            <div className="h-9 flex items-center justify-center gap-1 text-[10.5px] font-mono font-semibold text-emerald-300/90 border-b border-white/[0.05]">
+              <Volume2 className="w-3 h-3 text-emerald-400/80" />
+              <span>A1</span>
+            </div>
+            <div className="h-6 flex items-center justify-center gap-1 text-[10px] font-mono font-semibold text-zinc-400">
+              <Type className="w-3 h-3 text-zinc-500" />
+              <span>T1</span>
             </div>
           </div>
 
-          {/* Synchronized Tracks Body (V1, A1, T1) */}
-          <div className="flex-1 min-h-0 flex relative">
-            {/* Left Track Headers Column */}
-            <div className="w-16 shrink-0 border-r border-white/[0.06] bg-[#0B0E15] flex flex-col divide-y divide-white/[0.05]">
-              <div className="flex-1 flex items-center justify-center gap-1 text-[10.5px] font-mono font-semibold text-teal-300">
-                <Film className="w-3 h-3 text-teal-400" />
-                <span>V1</span>
-              </div>
-              <div className="h-10 flex items-center justify-center gap-1 text-[10.5px] font-mono font-semibold text-emerald-300/90">
-                <Volume2 className="w-3 h-3 text-emerald-400/80" />
-                <span>A1</span>
-              </div>
-              <div className="h-7 flex items-center justify-center gap-1 text-[10px] font-mono font-semibold text-zinc-400">
-                <Type className="w-3 h-3 text-zinc-500" />
-                <span>T1</span>
-              </div>
-            </div>
-
-            {/* Right Multi-Track Timeline Canvas */}
+          {/* Scrollable Zoomed Track Viewport */}
+          <div
+            ref={timelineScrollRef}
+            onWheel={(e) => {
+              if (!activeClip) return;
+              if (e.ctrlKey) {
+                e.preventDefault();
+                setTimelineZoom((z) => {
+                  const next = e.deltaY < 0 ? z * 1.25 : z / 1.25;
+                  return clamp(Number(next.toFixed(1)), 1, 20);
+                });
+              }
+            }}
+            className="flex-1 min-w-0 overflow-x-auto overflow-y-hidden relative"
+          >
             <div
-              ref={timelineRef}
+              ref={timelineTrackRef}
+              style={{ width: `${timelineZoom * 100}%`, minWidth: "100%" }}
+              onMouseMove={handleTimelineHover}
+              onMouseLeave={handleTimelineHoverLeave}
+              onContextMenu={(e) => handleTimelineContextMenu(e, null)}
               onMouseDown={(e) => {
-                if (!activeClip || !timelineRef.current) return;
-                const rect = timelineRef.current.getBoundingClientRect();
+                if (e.button !== 0 || !activeClip || !timelineTrackRef.current)
+                  return;
+                const rect = timelineTrackRef.current.getBoundingClientRect();
                 const r = clamp((e.clientX - rect.left) / rect.width, 0, 1);
                 seekTo(r * activeClip.durationSecs);
                 startTimelineDrag("playhead", safeSegIdx);
               }}
-              className="relative flex-1 flex flex-col divide-y divide-white/[0.05] sv-timeline-grid cursor-pointer overflow-hidden"
+              className="h-full flex flex-col relative sv-timeline-grid cursor-pointer"
             >
+              {/* Time Ruler */}
+              <div className="h-6 shrink-0 relative border-b border-white/[0.06] bg-[#0B0E15] overflow-hidden">
+                {rulerTicks.map((tick, idx) => (
+                  <div
+                    key={idx}
+                    style={{ left: `${tick.pct}%` }}
+                    className={`absolute top-0 bottom-0 flex items-center text-[9.5px] font-mono tabular-nums text-zinc-500 pointer-events-none ${
+                      idx === rulerTicks.length - 1
+                        ? "-translate-x-full pr-1.5"
+                        : idx > 0
+                        ? "-translate-x-1/2"
+                        : "pl-1.5"
+                    }`}
+                  >
+                    {tick.label}
+                  </div>
+                ))}
+              </div>
+
               {/* Track V1: Video Segments */}
-              <div className="relative flex-1 bg-black/25">
+              <div className="relative flex-1 bg-black/25 border-b border-white/[0.05]">
                 {!activeClip ? (
                   <div className="h-full flex items-center justify-center text-[11px] text-zinc-600">
                     Chưa có clip trên track V1
@@ -2104,12 +2855,13 @@ export function VideoEditorView({
                       <div
                         key={i}
                         onMouseDown={(e) => {
-                          e.stopPropagation();
+                          if (e.button !== 0) return;
                           setActiveSegmentIdx(i);
                         }}
+                        onContextMenu={(e) => handleTimelineContextMenu(e, i)}
                         style={{
                           left: `${leftPct}%`,
-                          width: `${Math.max(1.5, widthPct)}%`,
+                          width: `${Math.max(1.2, widthPct)}%`,
                         }}
                         className={`absolute top-1.5 bottom-1.5 rounded-md overflow-hidden transition-colors ${
                           selected
@@ -2126,30 +2878,41 @@ export function VideoEditorView({
                           </span>
                         </div>
 
-                        {selected && (
-                          <>
-                            <div
-                              onMouseDown={(e) => {
-                                e.stopPropagation();
-                                startTimelineDrag("start", i);
-                              }}
-                              title="Kéo chỉnh điểm đầu"
-                              className="absolute left-0 top-0 bottom-0 w-2.5 bg-teal-400 hover:bg-teal-300 cursor-ew-resize flex items-center justify-center"
-                            >
-                              <span className="w-0.5 h-3 bg-zinc-950/70 rounded-full" />
-                            </div>
-                            <div
-                              onMouseDown={(e) => {
-                                e.stopPropagation();
-                                startTimelineDrag("end", i);
-                              }}
-                              title="Kéo chỉnh điểm cuối"
-                              className="absolute right-0 top-0 bottom-0 w-2.5 bg-teal-400 hover:bg-teal-300 cursor-ew-resize flex items-center justify-center"
-                            >
-                              <span className="w-0.5 h-3 bg-zinc-950/70 rounded-full" />
-                            </div>
-                          </>
-                        )}
+                        {/* Left Trim Handle */}
+                        <div
+                          onMouseDown={(e) => {
+                            if (e.button !== 0) return;
+                            e.stopPropagation();
+                            setActiveSegmentIdx(i);
+                            startTimelineDrag("start", i);
+                          }}
+                          title="Kéo chỉnh điểm đầu"
+                          className={`absolute left-0 top-0 bottom-0 w-2.5 cursor-ew-resize flex items-center justify-center transition-colors ${
+                            selected
+                              ? "bg-teal-400 hover:bg-teal-300"
+                              : "bg-emerald-400/50 hover:bg-teal-400"
+                          }`}
+                        >
+                          <span className="w-0.5 h-3 bg-zinc-950/70 rounded-full" />
+                        </div>
+
+                        {/* Right Trim Handle */}
+                        <div
+                          onMouseDown={(e) => {
+                            if (e.button !== 0) return;
+                            e.stopPropagation();
+                            setActiveSegmentIdx(i);
+                            startTimelineDrag("end", i);
+                          }}
+                          title="Kéo chỉnh điểm cuối"
+                          className={`absolute right-0 top-0 bottom-0 w-2.5 cursor-ew-resize flex items-center justify-center transition-colors ${
+                            selected
+                              ? "bg-teal-400 hover:bg-teal-300"
+                              : "bg-emerald-400/50 hover:bg-teal-400"
+                          }`}
+                        >
+                          <span className="w-0.5 h-3 bg-zinc-950/70 rounded-full" />
+                        </div>
                       </div>
                     );
                   })
@@ -2157,7 +2920,7 @@ export function VideoEditorView({
               </div>
 
               {/* Track A1: Audio Waveform Lane */}
-              <div className="relative h-10 bg-black/15">
+              <div className="relative h-9 shrink-0 bg-black/15 border-b border-white/[0.05]">
                 {activeClip &&
                   activeSegments.map((seg, i) => {
                     const leftPct =
@@ -2170,9 +2933,10 @@ export function VideoEditorView({
                     return (
                       <div
                         key={i}
+                        onContextMenu={(e) => handleTimelineContextMenu(e, i)}
                         style={{
                           left: `${leftPct}%`,
-                          width: `${Math.max(1.5, widthPct)}%`,
+                          width: `${Math.max(1.2, widthPct)}%`,
                         }}
                         className={`absolute top-1 bottom-1 rounded px-1 flex items-center gap-[2px] overflow-hidden border ${
                           isAudioOff
@@ -2202,13 +2966,14 @@ export function VideoEditorView({
                   })}
               </div>
 
-              {/* Track T1: Text / Logo Overlay Lane */}
+              {/* Track T1: Overlay Lane */}
               <div
+                onMouseDown={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation();
                   setToolTab("overlay");
                 }}
-                className="relative h-7 bg-black/10 flex items-center px-2.5 gap-2"
+                className="relative h-6 shrink-0 bg-black/10 flex items-center px-2.5 gap-2"
               >
                 {textActive || logoActive ? (
                   <>
@@ -2232,19 +2997,150 @@ export function VideoEditorView({
                 )}
               </div>
 
-              {/* Full-Height Playhead Line */}
+              {/* Hover Cursor Line + Timecode Tooltip */}
               {activeClip && (
                 <div
-                  style={{ left: `${playheadPct}%` }}
-                  className="absolute top-0 bottom-0 w-[2px] bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.8)] pointer-events-none z-10"
+                  ref={hoverLineRef}
+                  style={{ opacity: 0 }}
+                  className="absolute top-0 bottom-0 w-px bg-white/30 pointer-events-none z-10 transition-opacity duration-75"
                 >
-                  <div className=" -translate-x-[5px] -translate-y-0.5 w-3 h-2.5 bg-rose-500 rounded-b-sm" />
+                  <span
+                    ref={hoverLabelRef}
+                    className="absolute top-0.5 left-1 px-1 py-0.2 rounded bg-zinc-900/90 border border-white/15 text-[9px] font-mono tabular-nums text-zinc-200 whitespace-nowrap"
+                  />
+                </div>
+              )}
+
+              {/* Smooth DOM-Driven Playhead Line */}
+              {activeClip && (
+                <div
+                  ref={playheadRef}
+                  style={{ left: "0%" }}
+                  className="absolute top-0 bottom-0 w-[2px] bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.8)] pointer-events-none z-20"
+                >
+                  <div className="-translate-x-[5px] -translate-y-0.5 w-3 h-2.5 bg-rose-500 rounded-b-sm" />
                 </div>
               )}
             </div>
           </div>
         </div>
       </section>
+
+      {/* RIGHT-CLICK TIMELINE CONTEXT MENU */}
+      {contextMenu && activeClip && (
+        <div
+          onMouseDown={(e) => e.stopPropagation()}
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          className="fixed z-50 w-64 rounded-xl bg-[#131824] border border-white/[0.14] shadow-2xl py-1.5 text-xs text-zinc-200"
+        >
+          <div className="px-3 py-1.5 border-b border-white/[0.07] flex items-center justify-between text-[11px] font-mono text-zinc-400">
+            <span>Vị trí: {formatTimeSec(contextMenu.timeSecs)}</span>
+            {contextMenu.segIdx !== null && (
+              <span className="text-teal-300">Đoạn #{contextMenu.segIdx + 1}</span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            disabled={!ctxCanSplit}
+            onClick={() => {
+              const t = contextMenu.timeSecs;
+              const sIdx = contextMenu.segIdx ?? undefined;
+              setContextMenu(null);
+              splitAtTime(t, sIdx);
+              seekTo(t);
+            }}
+            className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-white/[0.07] disabled:opacity-35 disabled:hover:bg-transparent cursor-pointer disabled:cursor-not-allowed"
+          >
+            <Scissors className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span>Cắt (Tách đoạn) tại đây</span>
+          </button>
+
+          {contextMenu.segIdx !== null && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  const idx = contextMenu.segIdx!;
+                  const t = contextMenu.timeSecs;
+                  setContextMenu(null);
+                  trimSegmentStartAtTime(idx, t);
+                  seekTo(t);
+                }}
+                className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-white/[0.07] cursor-pointer"
+              >
+                <ChevronFirst className="w-3.5 h-3.5 text-teal-400 shrink-0" />
+                <span>Cắt bỏ phần trước vị trí này</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const idx = contextMenu.segIdx!;
+                  const t = contextMenu.timeSecs;
+                  setContextMenu(null);
+                  trimSegmentEndAtTime(idx, t);
+                  seekTo(t);
+                }}
+                className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-white/[0.07] cursor-pointer"
+              >
+                <ChevronLast className="w-3.5 h-3.5 text-teal-400 shrink-0" />
+                <span>Cắt bỏ phần sau vị trí này</span>
+              </button>
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              const t = contextMenu.timeSecs;
+              setContextMenu(null);
+              seekTo(t);
+            }}
+            className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-white/[0.07] cursor-pointer"
+          >
+            <Play className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+            <span>Đưa con trỏ tới vị trí này</span>
+          </button>
+
+          {contextMenu.segIdx !== null && (
+            <>
+              <div className="my-1 border-t border-white/[0.07]" />
+              {activeSegments.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const idx = contextMenu.segIdx!;
+                    setContextMenu(null);
+                    keepOnlySegmentAtIndex(idx);
+                  }}
+                  className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-white/[0.07] cursor-pointer"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span>Chỉ giữ lại Đoạn #{contextMenu.segIdx + 1}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={activeSegments.length <= 1}
+                onClick={() => {
+                  const idx = contextMenu.segIdx!;
+                  setContextMenu(null);
+                  deleteSegmentAtIndex(idx);
+                }}
+                className="w-full px-3 py-2 text-left flex items-center gap-2 text-rose-300 hover:bg-rose-500/15 disabled:opacity-40 disabled:hover:bg-transparent cursor-pointer disabled:cursor-not-allowed"
+              >
+                <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  {activeSegments.length <= 1
+                    ? "Không thể xóa đoạn duy nhất"
+                    : `Xóa Đoạn #${contextMenu.segIdx + 1}`}
+                </span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
 
       {/* Library Picker Modal */}
       {libraryPickerOpen && (
@@ -2258,7 +3154,7 @@ export function VideoEditorView({
           >
             <div className="flex items-center justify-between px-4 py-3.5 border-b border-white/[0.07] bg-[#0D1017]">
               <span className="text-sm font-semibold text-zinc-100">
-                Chọn video từ Thư viện đã quay
+                Chọn video từ Thư viện
               </span>
               <button
                 type="button"
@@ -2295,23 +3191,43 @@ export function VideoEditorView({
                         setLibraryPickerOpen(false);
                         await addMediaPath(rec.filePath, rec.id, false);
                       }}
-                      className="rounded-lg bg-[#0A0D13] border border-white/[0.08] hover:border-teal-500/50 p-3 flex items-center justify-between gap-3 cursor-pointer"
+                      className="group/thumb rounded-lg bg-[#0A0D13] border border-white/[0.08] hover:border-teal-500/50 p-3 flex items-center justify-between gap-3 cursor-pointer"
                     >
+                      <VideoThumbnail
+                        recordingId={rec.id}
+                        previewPort={previewPort}
+                        alt={rec.fileName}
+                        className="w-20 aspect-video rounded-md border border-white/[0.08] shrink-0 flex items-center justify-center"
+                      >
+                        {(hasImage) =>
+                          !hasImage ? (
+                            <Film className="w-4 h-4 text-zinc-500" />
+                          ) : null
+                        }
+                      </VideoThumbnail>
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
                           <span
-                            className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border ${pMeta.badgeClass}`}
+                            className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border ${
+                              rec.isExternal
+                                ? "bg-amber-500/20 text-amber-300 border-amber-500/35"
+                                : pMeta.badgeClass
+                            }`}
                           >
-                            {pMeta.tag}
+                            {rec.isExternal ? "NGOÀI" : pMeta.tag}
                           </span>
                           <span className="text-xs font-semibold text-zinc-100 truncate">
                             {rec.channelName}
                           </span>
-                          {rec.isEdited && (
+                          {rec.isExternal ? (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                              Bên Ngoài
+                            </span>
+                          ) : rec.isEdited ? (
                             <span className="text-[10px] px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300 border border-violet-500/30">
                               Đã chỉnh sửa
                             </span>
-                          )}
+                          ) : null}
                         </div>
                         <div className="text-[11px] text-zinc-400 mt-1 font-mono truncate">
                           {rec.fileName} • {formatDuration(rec.durationSecs)} •{" "}
@@ -2332,4 +3248,4 @@ export function VideoEditorView({
       )}
     </div>
   );
-}
+});

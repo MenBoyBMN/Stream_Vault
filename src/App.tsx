@@ -1,18 +1,26 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
   AlertTriangle,
   BellRing,
+  Camera,
+  ChevronLeft,
+  ChevronRight,
   Download,
+  Eye,
+  Pause,
   PauseCircle,
+  Play,
   Plus,
   Radio,
+  RefreshCw,
   Search,
   Video,
   X,
 } from "lucide-react";
 import { api } from "./lib/api";
-import { formatDateTime, platformMeta } from "./lib/format";
+import { formatDateTime, formatDuration, platformMeta } from "./lib/format";
 import { Sidebar, type NavTab } from "./components/Sidebar";
 import { ChannelCard } from "./components/ChannelCard";
 import { AddChannelModal } from "./components/AddChannelModal";
@@ -63,7 +71,15 @@ export function App() {
   } | null>(null);
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [previewChannelId, setPreviewChannelId] = useState<string | null>(null);
+  const [imageLightbox, setImageLightbox] = useState<{
+    channelId: string;
+    index: number;
+  } | null>(null);
+  const [screenshotLightboxChannelId, setScreenshotLightboxChannelId] =
+    useState<string | null>(null);
+  const [capturingLightbox, setCapturingLightbox] = useState(false);
   const [installingYtdlp, setInstallingYtdlp] = useState(false);
+  const [refreshingAll, setRefreshingAll] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [approvalBusyIds, setApprovalBusyIds] = useState<
     Record<string, boolean>
@@ -180,6 +196,37 @@ export function App() {
     });
   }, [state, searchQuery, platformFilter, statusFilter]);
 
+  const handleRefreshRecordings = useCallback(async () => {
+    const list = await api.listRecordings();
+    setRecordings(list);
+  }, []);
+
+  const handleConsumeEditorHandoff = useCallback(() => {
+    setEditorHandoff(null);
+  }, []);
+
+  const handleGoToLibrary = useCallback(() => {
+    setActiveTab("library");
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === "library") {
+      api.listRecordings().then((list) => setRecordings(list)).catch(() => {});
+    }
+  }, [activeTab]);
+
+  useEffect(() => {
+    if (!imageLightbox && !screenshotLightboxChannelId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setImageLightbox(null);
+        setScreenshotLightboxChannelId(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [imageLightbox, screenshotLightboxChannelId]);
+
   if (!state) {
     return (
       <div className="h-full flex flex-col items-center justify-center gap-3 bg-[#090B10] text-zinc-400 text-sm">
@@ -213,6 +260,22 @@ export function App() {
 
   const handleToggleGlobalPause = async () => {
     await api.toggleGlobalMonitoring(!state.settings.globalMonitoringPaused);
+  };
+
+  const handleCheckAllChannelsNow = async () => {
+    if (refreshingAll) return;
+    setRefreshingAll(true);
+    setBannerError(null);
+    try {
+      await Promise.all([
+        api.checkAllChannelsNow(),
+        new Promise((resolve) => setTimeout(resolve, 450)),
+      ]);
+    } catch (err) {
+      setBannerError(typeof err === "string" ? err : String(err));
+    } finally {
+      setRefreshingAll(false);
+    }
   };
 
   const handleAddChannel = async (
@@ -298,6 +361,40 @@ export function App() {
     );
   };
 
+  const handleChangeScreenshotConfig = async (
+    ch: Channel,
+    enabledOverride: boolean | null,
+    intervalOverride: number | null
+  ) => {
+    try {
+      const updated = await api.setChannelScreenshotConfig(
+        ch.id,
+        enabledOverride,
+        intervalOverride
+      );
+      setState((prev) =>
+        prev
+          ? {
+              ...prev,
+              channels: prev.channels.map((c) =>
+                c.id === updated.id ? updated : c
+              ),
+            }
+          : prev
+      );
+    } catch (err) {
+      setBannerError(typeof err === "string" ? err : String(err));
+    }
+  };
+
+  const handleCaptureScreenshotNow = async (channelId: string) => {
+    try {
+      await api.captureChannelScreenshotNow(channelId);
+    } catch (err) {
+      setBannerError(typeof err === "string" ? err : String(err));
+    }
+  };
+
   const handleApproveChannel = async (id: string) => {
     setApprovalBusyIds((prev) => ({ ...prev, [id]: true }));
     setApprovalErrors((prev) => {
@@ -350,6 +447,87 @@ export function App() {
     await api.deleteRecording(entry.id, deleteFile);
   };
 
+  const handleAddChannelImages = async (ch: Channel) => {
+    const remaining = 3 - (ch.avatarImages?.length ?? 0);
+    if (remaining <= 0) return;
+    try {
+      const selected = await openDialog({
+        directory: false,
+        multiple: remaining > 1,
+        filters: [
+          {
+            name: "Hình ảnh",
+            extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp"],
+          },
+        ],
+        title: `Chọn tối đa ${remaining} ảnh gợi nhớ cho ${ch.displayName}`,
+      });
+      if (!selected) return;
+      const rawPaths: string[] = Array.isArray(selected)
+        ? selected
+        : [selected as string];
+      const paths = rawPaths.slice(0, remaining);
+      if (paths.length === 0) return;
+      const updated = await api.addChannelImages(ch.id, paths);
+      setState((prev) =>
+        prev
+          ? {
+              ...prev,
+              channels: prev.channels.map((c) =>
+                c.id === updated.id ? updated : c
+              ),
+            }
+          : prev
+      );
+    } catch (err) {
+      setBannerError(typeof err === "string" ? err : String(err));
+    }
+  };
+
+  const handleRemoveChannelImage = async (
+    channelId: string,
+    imageName: string
+  ) => {
+    try {
+      const updated = await api.removeChannelImage(channelId, imageName);
+      setState((prev) =>
+        prev
+          ? {
+              ...prev,
+              channels: prev.channels.map((c) =>
+                c.id === updated.id ? updated : c
+              ),
+            }
+          : prev
+      );
+      if (imageLightbox?.channelId === channelId) {
+        if (updated.avatarImages.length === 0) {
+          setImageLightbox(null);
+        } else {
+          setImageLightbox({
+            channelId,
+            index: Math.min(
+              imageLightbox.index,
+              updated.avatarImages.length - 1
+            ),
+          });
+        }
+      }
+    } catch (err) {
+      setBannerError(typeof err === "string" ? err : String(err));
+    }
+  };
+
+  const lightboxChannel =
+    imageLightbox !== null
+      ? state.channels.find((c) => c.id === imageLightbox.channelId) ?? null
+      : null;
+
+  const screenshotLightboxChannel =
+    screenshotLightboxChannelId !== null
+      ? state.channels.find((c) => c.id === screenshotLightboxChannelId) ?? null
+      : null;
+
   const filterTabs: { id: StatusFilter; label: string; count: number }[] = [
     { id: "all", label: "Tất cả", count: statusCounts.all },
     { id: "recording", label: "Đang quay", count: statusCounts.recording },
@@ -382,7 +560,7 @@ export function App() {
         onToggleGlobalPause={handleToggleGlobalPause}
         engineStatus={state.engineStatus}
         maxFolderSizeGb={state.settings.maxFolderSizeGb}
-        discreetMode={state.settings.discreetMode}
+        discreetMode={state.settings.discreetMode || state.settings.ghostMode}
       />
 
       <main
@@ -469,14 +647,39 @@ export function App() {
                   </p>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => setAddModalOpen(true)}
-                  className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-500 text-xs font-semibold text-white shadow-[0_1px_12px_rgba(20,184,166,0.3)] transition-colors cursor-pointer shrink-0"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>Thêm kênh</span>
-                </button>
+                <div className="flex items-center gap-2.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleCheckAllChannelsNow}
+                    disabled={
+                      refreshingAll ||
+                      state.settings.globalMonitoringPaused ||
+                      state.channels.length === 0
+                    }
+                    title={
+                      state.settings.globalMonitoringPaused
+                        ? "Đang tạm dừng theo dõi toàn bộ"
+                        : "Làm mới tất cả các kênh đang theo dõi (bỏ qua kênh đang quay, tạm ngừng hoặc không làm mới được)"
+                    }
+                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.09] disabled:opacity-45 disabled:cursor-not-allowed text-xs font-medium text-zinc-200 transition-colors cursor-pointer shrink-0"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${
+                        refreshingAll ? "animate-spin text-teal-400" : ""
+                      }`}
+                    />
+                    <span>Làm mới tất cả</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setAddModalOpen(true)}
+                    className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-500 text-xs font-semibold text-white shadow-[0_1px_12px_rgba(20,184,166,0.3)] transition-colors cursor-pointer shrink-0"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>Thêm kênh</span>
+                  </button>
+                </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
@@ -785,8 +988,15 @@ export function App() {
                     <ChannelCard
                       key={ch.id}
                       channel={ch}
+                      previewPort={state.previewPort}
                       defaultResolution={state.settings.defaultResolution}
                       defaultRecordMode={state.settings.defaultRecordMode}
+                      defaultScreenshotEnabled={
+                        state.settings.liveScreenshotEnabled
+                      }
+                      defaultScreenshotIntervalSecs={
+                        state.settings.liveScreenshotIntervalSecs
+                      }
                       approvalBusy={Boolean(approvalBusyIds[ch.id])}
                       onWatch={(c) => setPreviewChannelId(c.id)}
                       onStop={(id) => api.stopChannelRecording(id)}
@@ -798,8 +1008,18 @@ export function App() {
                       onChangeResolution={handleChangeResolution}
                       onChangeEngine={handleChangeEngine}
                       onChangeRecordMode={handleChangeRecordMode}
+                      onChangeScreenshotConfig={handleChangeScreenshotConfig}
+                      onCaptureScreenshotNow={handleCaptureScreenshotNow}
+                      onPreviewScreenshot={(c) =>
+                        setScreenshotLightboxChannelId(c.id)
+                      }
                       onRename={handleRenameChannel}
                       onDelete={handleDeleteChannel}
+                      onAddImages={handleAddChannelImages}
+                      onRemoveImage={handleRemoveChannelImage}
+                      onPreviewImage={(c, index) =>
+                        setImageLightbox({ channelId: c.id, index })
+                      }
                     />
                   ))}
                 </div>
@@ -811,8 +1031,14 @@ export function App() {
             <LibraryView
               recordings={recordings}
               previewPort={state.previewPort}
-              discreetMode={state.settings.discreetMode}
-              onOpenFolder={(id) => api.openRecordingInFolder(id)}
+              saveDir={state.settings.saveDir}
+              discreetMode={state.settings.discreetMode || state.settings.ghostMode}
+              onRefresh={handleRefreshRecordings}
+              onOpenFolder={(id) =>
+                api.openRecordingInFolder(id).catch((err) => {
+                  setBannerError(typeof err === "string" ? err : String(err));
+                })
+              }
               onEdit={(entry) => {
                 setEditorHandoff((prev) => ({
                   recording: entry,
@@ -835,11 +1061,11 @@ export function App() {
               recordings={recordings}
               previewPort={state.previewPort}
               saveDir={state.settings.saveDir}
-              discreetMode={state.settings.discreetMode}
+              discreetMode={state.settings.discreetMode || state.settings.ghostMode}
               ffmpegAvailable={state.engineStatus.ffmpegAvailable}
               pendingHandoff={editorHandoff}
-              onConsumeHandoff={() => setEditorHandoff(null)}
-              onGoToLibrary={() => setActiveTab("library")}
+              onConsumeHandoff={handleConsumeEditorHandoff}
+              onGoToLibrary={handleGoToLibrary}
             />
           </div>
 
@@ -873,11 +1099,260 @@ export function App() {
       <PreviewModal
         channel={previewChannel}
         previewPort={state.previewPort}
-        discreetMode={state.settings.discreetMode}
+        discreetMode={state.settings.discreetMode || state.settings.ghostMode}
         onClose={() => setPreviewChannelId(null)}
         onStop={(id) => api.stopChannelRecording(id)}
         onResume={(id) => api.resumeChannelRecording(id)}
       />
+
+      {lightboxChannel &&
+        imageLightbox &&
+        lightboxChannel.avatarImages.length > 0 && (
+          <div
+            onClick={() => setImageLightbox(null)}
+            className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              role="dialog"
+              aria-modal="true"
+              className="relative w-full max-w-xl rounded-2xl bg-[#111520] border border-white/[0.12] shadow-2xl overflow-hidden"
+            >
+              <div className="flex items-center justify-between px-4 py-3 border-b border-white/[0.07] bg-[#0D1017]">
+                <div className="text-sm font-semibold text-zinc-100 truncate">
+                  {lightboxChannel.displayName} — Ảnh{" "}
+                  {imageLightbox.index + 1}/{lightboxChannel.avatarImages.length}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setImageLightbox(null)}
+                  aria-label="Đóng xem ảnh"
+                  className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.07] cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="relative bg-black flex items-center justify-center aspect-square max-h-[70vh] w-full">
+                <img
+                  src={api.channelImageUrl(
+                    state.previewPort,
+                    lightboxChannel.id,
+                    lightboxChannel.avatarImages[imageLightbox.index] ??
+                      lightboxChannel.avatarImages[0]
+                  )}
+                  alt={lightboxChannel.displayName}
+                  className="max-w-full max-h-full object-contain"
+                />
+
+                {lightboxChannel.avatarImages.length > 1 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setImageLightbox({
+                          channelId: lightboxChannel.id,
+                          index:
+                            (imageLightbox.index -
+                              1 +
+                              lightboxChannel.avatarImages.length) %
+                            lightboxChannel.avatarImages.length,
+                        })
+                      }
+                      aria-label="Ảnh trước"
+                      className="absolute left-3 p-2 rounded-full bg-black/65 hover:bg-black/85 border border-white/[0.12] text-zinc-100 cursor-pointer"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setImageLightbox({
+                          channelId: lightboxChannel.id,
+                          index:
+                            (imageLightbox.index + 1) %
+                            lightboxChannel.avatarImages.length,
+                        })
+                      }
+                      aria-label="Ảnh sau"
+                      className="absolute right-3 p-2 rounded-full bg-black/65 hover:bg-black/85 border border-white/[0.12] text-zinc-100 cursor-pointer"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+      {screenshotLightboxChannel &&
+        screenshotLightboxChannel.activeSessionId && (
+          <div
+            onClick={() => setScreenshotLightboxChannelId(null)}
+            className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              role="dialog"
+              aria-modal="true"
+              className="w-full max-w-4xl rounded-2xl bg-[#111520] border border-white/[0.12] shadow-2xl overflow-hidden flex flex-col"
+            >
+              <div className="flex items-center justify-between px-5 py-3.5 border-b border-white/[0.07] bg-[#0D1017] gap-3 flex-wrap">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Camera className="w-4 h-4 text-teal-400 shrink-0" />
+                  <h2 className="text-sm font-semibold text-zinc-100 truncate">
+                    {screenshotLightboxChannel.displayName} — Ảnh chụp trực tiếp
+                  </h2>
+                  {screenshotLightboxChannel.lastScreenshotAt && (
+                    <span className="text-[11px] font-mono tabular-nums text-zinc-400 shrink-0">
+                      •{" "}
+                      {screenshotLightboxChannel.lastScreenshotAt.startsWith(
+                        "data:"
+                      )
+                        ? "Mẫu"
+                        : formatDateTime(
+                            screenshotLightboxChannel.lastScreenshotAt
+                          )}
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setScreenshotLightboxChannelId(null)}
+                  aria-label="Đóng cửa sổ ảnh chụp"
+                  className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.07] cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="relative bg-black aspect-video w-full flex items-center justify-center">
+                {screenshotLightboxChannel.lastScreenshotAt ? (
+                  <img
+                    src={
+                      api.liveScreenshotUrl(
+                        state.previewPort,
+                        screenshotLightboxChannel.activeSessionId,
+                        screenshotLightboxChannel.lastScreenshotAt
+                      ) ?? ""
+                    }
+                    alt={screenshotLightboxChannel.displayName}
+                    className="w-full h-full object-contain"
+                  />
+                ) : (
+                  <div className="text-sm text-zinc-400">
+                    Đang chờ khung hình đầu tiên...
+                  </div>
+                )}
+              </div>
+
+              <div className="px-5 py-3 bg-[#0D1017] border-t border-white/[0.07] flex items-center justify-between gap-3 flex-wrap">
+                <div className="flex items-center gap-3 text-xs font-mono tabular-nums text-zinc-300">
+                  <span>
+                    Đã quay:{" "}
+                    <strong className="text-teal-300">
+                      {formatDuration(
+                        screenshotLightboxChannel.recordedDurationSecs
+                      )}
+                    </strong>
+                  </span>
+                  {screenshotLightboxChannel.resolvedResolution && (
+                    <>
+                      <span className="text-zinc-600">•</span>
+                      <span>
+                        {screenshotLightboxChannel.resolvedResolution}
+                      </span>
+                    </>
+                  )}
+                  <span className="text-zinc-600">•</span>
+                  <span>
+                    Chu kỳ:{" "}
+                    {screenshotLightboxChannel.screenshotIntervalOverride ??
+                      state.settings.liveScreenshotIntervalSecs}
+                    s
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {screenshotLightboxChannel.status === "recording" && (
+                    <button
+                      type="button"
+                      disabled={capturingLightbox}
+                      onClick={async () => {
+                        setCapturingLightbox(true);
+                        try {
+                          await handleCaptureScreenshotNow(
+                            screenshotLightboxChannel.id
+                          );
+                        } finally {
+                          setCapturingLightbox(false);
+                        }
+                      }}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.08] disabled:opacity-50 text-xs font-medium text-zinc-200 transition-colors cursor-pointer"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${
+                          capturingLightbox ? "animate-spin" : ""
+                        }`}
+                      />
+                      <span>Chụp ngay</span>
+                    </button>
+                  )}
+
+                  {(() => {
+                    const en =
+                      screenshotLightboxChannel.screenshotEnabledOverride ??
+                      state.settings.liveScreenshotEnabled;
+                    return (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleChangeScreenshotConfig(
+                            screenshotLightboxChannel,
+                            !en,
+                            screenshotLightboxChannel.screenshotIntervalOverride
+                          )
+                        }
+                        className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+                          en
+                            ? "bg-white/[0.06] hover:bg-rose-500/20 border-white/[0.08] hover:border-rose-500/35 text-zinc-200 hover:text-rose-200"
+                            : "bg-emerald-600 hover:bg-emerald-500 border-emerald-500/40 text-white"
+                        }`}
+                      >
+                        {en ? (
+                          <>
+                            <Pause className="w-3.5 h-3.5" />
+                            <span>Tắt chụp</span>
+                          </>
+                        ) : (
+                          <>
+                            <Play className="w-3.5 h-3.5 fill-current" />
+                            <span>Bật chụp</span>
+                          </>
+                        )}
+                      </button>
+                    );
+                  })()}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const id = screenshotLightboxChannel.id;
+                      setScreenshotLightboxChannelId(null);
+                      setPreviewChannelId(id);
+                    }}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-xs font-semibold text-white transition-colors cursor-pointer"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>Xem video live</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
     </div>
   );
 }

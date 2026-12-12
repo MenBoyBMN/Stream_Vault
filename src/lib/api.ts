@@ -3,26 +3,33 @@ import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import {
   createMockChannel,
   getMockEditorMedia,
+  getMockJunkReport,
   getMockPlatforms,
   getMockRecordings,
   getMockState,
   isBrowserDevPreview,
+  mockCleanJunk,
 } from "./devMock";
 import type {
   AppSettings,
   AppStateSnapshot,
   BulkAddResult,
   Channel,
+  CleanJunkRequest,
+  CleanJunkResult,
   EditorExportProgress,
   EditorExportRequest,
   EditorExportResult,
   EditorImageInfo,
   EditorMediaInfo,
+  EditorProxyInfo,
   EnginePreference,
   EngineStatus,
+  JunkScanReport,
   PlatformSpec,
   RecordMode,
   RecordingEntry,
+  RefreshAllResult,
   ResolutionCap,
 } from "../types";
 
@@ -86,7 +93,48 @@ export const api = {
 
   deleteChannel: (id: string) => invoke<void>("delete_channel", { id }),
 
+  addChannelImages: (channelId: string, sourcePaths: string[]) =>
+    invoke<Channel>("add_channel_images", { channelId, sourcePaths }),
+
+  removeChannelImage: (channelId: string, imageName: string) =>
+    invoke<Channel>("remove_channel_image", { channelId, imageName }),
+
+  channelImageUrl: (previewPort: number, channelId: string, imageName: string) =>
+    imageName.startsWith("data:")
+      ? imageName
+      : `http://127.0.0.1:${previewPort}/channel-images/${channelId}/${encodeURIComponent(imageName)}`,
+
+  liveScreenshotUrl: (
+    previewPort: number,
+    sessionId: string,
+    version: string
+  ) =>
+    version.startsWith("data:")
+      ? version
+      : previewPort > 0
+      ? `http://127.0.0.1:${previewPort}/live/${encodeURIComponent(sessionId)}/snapshot.jpg?t=${encodeURIComponent(version)}`
+      : null,
+
+  setChannelScreenshotConfig: (
+    id: string,
+    enabledOverride: boolean | null,
+    intervalOverride: number | null
+  ) =>
+    invoke<Channel>("set_channel_screenshot_config", {
+      id,
+      enabledOverride,
+      intervalOverride,
+    }),
+
+  captureChannelScreenshotNow: (id: string) =>
+    invoke<void>("capture_channel_screenshot_now", { id }),
+
   checkChannelNow: (id: string) => invoke<void>("check_channel_now", { id }),
+
+  checkAllChannelsNow: () =>
+    isBrowserDevPreview()
+      ? Promise.resolve<RefreshAllResult>({ queued: 0, skipped: 0 })
+      : invoke<RefreshAllResult>("check_all_channels_now"),
 
   stopChannelRecording: (id: string) =>
     invoke<void>("stop_channel_recording", { id }),
@@ -108,6 +156,11 @@ export const api = {
     isBrowserDevPreview()
       ? getMockRecordings()
       : invoke<RecordingEntry[]>("list_recordings"),
+
+  recordingThumbnailUrl: (previewPort: number, recordingId: string) =>
+    previewPort > 0
+      ? `http://127.0.0.1:${previewPort}/recording-thumbnails/${encodeURIComponent(recordingId)}`
+      : null,
 
   deleteRecording: (id: string, deleteFile: boolean) =>
     invoke<void>("delete_recording", { id, deleteFile }),
@@ -139,6 +192,9 @@ export const api = {
   registerEditorImage: (filePath: string) =>
     invoke<EditorImageInfo>("register_editor_image", { filePath }),
 
+  createEditorPreviewProxy: (filePath: string) =>
+    invoke<EditorProxyInfo>("create_editor_preview_proxy", { filePath }),
+
   exportEditedVideo: (request: EditorExportRequest) =>
     invoke<EditorExportResult>("export_edited_video", { request }),
 
@@ -146,6 +202,21 @@ export const api = {
 
   openPathInFolder: (filePath: string) =>
     invoke<void>("open_path_in_folder", { filePath }),
+
+  scanSystemJunk: async () =>
+    isBrowserDevPreview()
+      ? getMockJunkReport()
+      : invoke<JunkScanReport>("scan_system_junk"),
+
+  cleanSystemJunk: async (request: CleanJunkRequest) =>
+    isBrowserDevPreview()
+      ? mockCleanJunk(request)
+      : invoke<CleanJunkResult>("clean_system_junk", { request }),
+
+  onEditorProxiesCleared: (cb: (paths: string[]) => void): Promise<UnlistenFn> =>
+    isBrowserDevPreview()
+      ? Promise.resolve(() => {})
+      : listen<string[]>("editor-proxies-cleared", (e) => cb(e.payload)),
 
   onStateUpdated: (cb: (snap: AppStateSnapshot) => void): Promise<UnlistenFn> =>
     isBrowserDevPreview()

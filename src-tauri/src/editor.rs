@@ -1,12 +1,14 @@
+use crate::library_sync::ActiveWriteGuard;
 use crate::models::RecordingEntry;
 use crate::platform::sanitize_filename_segment;
 use crate::tools::apply_no_window_tokio;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, RwLock};
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::watch;
@@ -527,12 +529,178 @@ fn emit_progress(
     }
 }
 
+pub fn proxy_cache_dir(save_dir: &str) -> PathBuf {
+    if !save_dir.trim().is_empty() {
+        PathBuf::from(save_dir).join(".tmp_editor").join("proxies")
+    } else {
+        std::env::temp_dir().join("streamvault_proxies")
+    }
+}
+
+fn compute_proxy_hash(source_path: &Path, file_len: u64, modified_secs: u64, legacy_v1: bool) -> u64 {
+    let key_str = if legacy_v1 {
+        format!(
+            "{}|{}|{}",
+            source_path.to_string_lossy().to_lowercase(),
+            file_len,
+            modified_secs
+        )
+    } else {
+        format!(
+            "v2|{}|{}|{}",
+            source_path.to_string_lossy().to_lowercase(),
+            file_len,
+            modified_secs
+        )
+    };
+    let mut hash: u64 = 14695981039346656037;
+    for b in key_str.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    hash
+}
+
+/// Removes any cached preview proxy (v2 or legacy v1) associated with `source_path`.
+pub async fn remove_proxy_for_source(save_dir: &str, source_path: &Path) {
+    let Ok(meta) = tokio::fs::metadata(source_path).await else {
+        return;
+    };
+    let modified_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let base_dir = proxy_cache_dir(save_dir);
+    if !base_dir.is_dir() {
+        return;
+    }
+    for legacy_v1 in [false, true] {
+        let hash = compute_proxy_hash(source_path, meta.len(), modified_secs, legacy_v1);
+        let candidate = base_dir.join(format!("proxy_{:016x}.mp4", hash));
+        if candidate.is_file() {
+            let _ = tokio::fs::remove_file(&candidate).await;
+        }
+    }
+}
+
+pub async fn create_preview_proxy_file(
+    ffmpeg_path: &Path,
+    save_dir: &str,
+    source_path: &Path,
+) -> Result<PathBuf, String> {
+    if !source_path.is_file() {
+        return Err(format!("Không tìm thấy file nguồn: {}", source_path.display()));
+    }
+
+    let meta = tokio::fs::metadata(source_path)
+        .await
+        .map_err(|e| format!("Không đọc được file nguồn: {}", e))?;
+    let modified_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let hash = compute_proxy_hash(source_path, meta.len(), modified_secs, false);
+
+    let base_dir = proxy_cache_dir(save_dir);
+    tokio::fs::create_dir_all(&base_dir)
+        .await
+        .map_err(|e| format!("Không tạo được thư mục proxy: {}", e))?;
+
+    let proxy_path = base_dir.join(format!("proxy_{:016x}.mp4", hash));
+    if proxy_path.is_file() {
+        if let Ok(pm) = tokio::fs::metadata(&proxy_path).await {
+            if pm.len() > 1024 {
+                // Refresh mtime so actively used proxies are not aged out by auto-cleanup.
+                let touched = proxy_path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&touched) {
+                        let _ = f.set_modified(std::time::SystemTime::now());
+                    }
+                })
+                .await;
+                return Ok(proxy_path);
+            }
+        }
+    }
+
+    let tmp_path = base_dir.join(format!("proxy_{:016x}_{}.tmp.mp4", hash, Uuid::new_v4()));
+    let mut cmd = tokio::process::Command::new(ffmpeg_path);
+    cmd.args([
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+    ])
+    .arg(source_path)
+    .args([
+        "-vf",
+        "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=30",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-tune",
+        "fastdecode",
+        "-crf",
+        "26",
+        "-g",
+        "6",
+        "-keyint_min",
+        "6",
+        "-bf",
+        "0",
+        "-sc_threshold",
+        "0",
+        "-pix_fmt",
+        "yuv420p",
+        "-af",
+        "aresample=async=1",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+    ])
+    .arg(&tmp_path);
+    apply_no_window_tokio(&mut cmd);
+
+    let out = cmd
+        .output()
+        .await
+        .map_err(|e| format!("Không chạy được FFmpeg tạo proxy: {}", e))?;
+
+    if !out.status.success() || !tmp_path.is_file() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        let err_msg = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("Tạo bản xem trước mượt thất bại: {}", err_msg.trim()));
+    }
+
+    if tokio::fs::rename(&tmp_path, &proxy_path).await.is_err() {
+        if proxy_path.is_file() {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Ok(proxy_path);
+        }
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err("Không lưu được file proxy xem trước.".to_string());
+    }
+
+    Ok(proxy_path)
+}
+
 pub async fn run_editor_export(
     ffmpeg_path: &Path,
     save_dir: &str,
     req: &EditorExportRequest,
     app: Option<&AppHandle>,
     mut cancel_rx: Option<&mut watch::Receiver<bool>>,
+    active_write_paths: Option<&Arc<RwLock<HashSet<String>>>>,
 ) -> Result<EditorExportResult, String> {
     if req.clips.is_empty() {
         return Err("Vui lòng thêm ít nhất 1 video để xuất.".to_string());
@@ -633,6 +801,7 @@ pub async fn run_editor_export(
         .map_err(|e| format!("Không tạo được thư mục xuất {}: {}", out_dir.display(), e))?;
 
     let out_path = build_unique_output_path(&out_dir, &req.output_file_name);
+    let _write_guard = active_write_paths.map(|set| ActiveWriteGuard::new(Arc::clone(set), &[&out_path]));
     let job_id = Uuid::new_v4().to_string();
     let tmp_dir = PathBuf::from(save_dir).join(".tmp_editor").join(&job_id);
     tokio::fs::create_dir_all(&tmp_dir)
@@ -1158,6 +1327,7 @@ mod tests {
             &fast_req,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1207,6 +1377,7 @@ mod tests {
             &ffmpeg,
             &temp_root.to_string_lossy(),
             &re_req,
+            None,
             None,
             None,
         )

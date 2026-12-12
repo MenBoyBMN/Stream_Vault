@@ -1,24 +1,81 @@
 use crate::db::Database;
 use crate::models::AppSettings;
+use crate::tools::{apply_no_window_tokio, resolve_ffmpeg_path};
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Request, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use futures_util::TryStreamExt;
 use regex::Regex;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use tokio::sync::{Mutex, Semaphore};
 use tower::ServiceExt;
 use tower_http::cors::CorsLayer;
 use tower_http::services::ServeFile;
+
+#[derive(Debug, Clone)]
+pub struct HlsRelayEntry {
+    pub origin: String,
+    pub base_dir: String,
+    pub playlist_url: String,
+    pub headers: HashMap<String, String>,
+    pub proxy_url: Option<String>,
+}
+
+impl HlsRelayEntry {
+    pub fn from_url(
+        playlist_url: &str,
+        headers: HashMap<String, String>,
+        proxy_url: Option<String>,
+    ) -> Option<Self> {
+        let parsed = reqwest::Url::parse(playlist_url).ok()?;
+        let scheme = parsed.scheme();
+        if scheme != "http" && scheme != "https" {
+            return None;
+        }
+        let host = parsed.host_str()?;
+        let origin = match parsed.port() {
+            Some(p) => format!("{}://{}:{}", scheme, host, p),
+            None => format!("{}://{}", scheme, host),
+        };
+        let path = parsed.path();
+        let dir_path = match path.rfind('/') {
+            Some(idx) => &path[..=idx],
+            None => "/",
+        };
+        let base_dir = format!("{}{}", origin, dir_path);
+        Some(Self {
+            origin,
+            base_dir,
+            playlist_url: playlist_url.to_string(),
+            headers,
+            proxy_url,
+        })
+    }
+}
+
+pub fn build_default_relay_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(12))
+        .pool_idle_timeout(std::time::Duration::from_secs(60))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
 
 #[derive(Clone)]
 pub struct PreviewServerState {
     pub settings: Arc<RwLock<AppSettings>>,
     pub db: Arc<Database>,
     pub editor_media: Arc<RwLock<HashMap<String, PathBuf>>>,
+    pub app_data_dir: PathBuf,
+    pub thumb_semaphore: Arc<Semaphore>,
+    pub thumb_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    pub hls_relays: Arc<RwLock<HashMap<String, HlsRelayEntry>>>,
+    pub relay_client: reqwest::Client,
 }
 
 fn is_valid_session_id(id: &str) -> bool {
@@ -33,6 +90,42 @@ fn is_valid_hls_filename(name: &str) -> bool {
     }
     let re = Regex::new(r"^seg_\d{1,8}\.ts$").expect("valid regex");
     re.is_match(name)
+}
+
+async fn serve_live_snapshot(
+    State(state): State<PreviewServerState>,
+    AxumPath(session_id): AxumPath<String>,
+) -> Response {
+    if !is_valid_session_id(&session_id) {
+        return (StatusCode::BAD_REQUEST, "Invalid session id").into_response();
+    }
+
+    let save_dir = {
+        let s = state.settings.read().expect("settings lock");
+        s.save_dir.clone()
+    };
+
+    let file_path = PathBuf::from(save_dir)
+        .join(".tmp_sessions")
+        .join(&session_id)
+        .join("live_snapshot.jpg");
+
+    let bytes = match tokio::fs::read(&file_path).await {
+        Ok(b) => b,
+        Err(_) => return (StatusCode::NOT_FOUND, "Snapshot not found").into_response(),
+    };
+
+    let mut resp = Response::new(Body::from(bytes));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("image/jpeg"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    resp
 }
 
 async fn serve_live_hls(
@@ -80,6 +173,41 @@ async fn serve_live_hls(
     resp
 }
 
+fn guess_video_content_type(path: &Path) -> Option<&'static str> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    match ext.as_str() {
+        "mp4" | "m4v" => Some("video/mp4"),
+        "webm" => Some("video/webm"),
+        "mov" => Some("video/quicktime"),
+        "mkv" => Some("video/x-matroska"),
+        "ts" => Some("video/mp2t"),
+        "flv" => Some("video/x-flv"),
+        "avi" => Some("video/x-msvideo"),
+        _ => None,
+    }
+}
+
+async fn serve_video_file(path: PathBuf, req: Request) -> Response {
+    let explicit_ct = guess_video_content_type(&path);
+    match ServeFile::new(path).oneshot(req).await {
+        Ok(mut res) => {
+            if let Some(ct) = explicit_ct {
+                res.headers_mut()
+                    .insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+            }
+            res.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=3600"),
+            );
+            res.into_response()
+        }
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to serve file").into_response(),
+    }
+}
+
 async fn serve_recording(
     State(state): State<PreviewServerState>,
     AxumPath(recording_id): AxumPath<String>,
@@ -95,10 +223,7 @@ async fn serve_recording(
         return (StatusCode::NOT_FOUND, "Recording file missing on disk").into_response();
     }
 
-    match ServeFile::new(path).oneshot(req).await {
-        Ok(res) => res.into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to serve file").into_response(),
-    }
+    serve_video_file(path, req).await
 }
 
 async fn serve_editor_media(
@@ -122,17 +247,458 @@ async fn serve_editor_media(
         return (StatusCode::NOT_FOUND, "Media file missing on disk").into_response();
     }
 
-    match ServeFile::new(path).oneshot(req).await {
-        Ok(res) => res.into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to serve media").into_response(),
+    serve_video_file(path, req).await
+}
+
+fn is_valid_image_filename(name: &str) -> bool {
+    if name.is_empty() || name.len() > 80 {
+        return false;
     }
+    let re = Regex::new(r"^[a-zA-Z0-9-]+\.(png|jpg|jpeg|webp|gif|bmp)$").expect("valid regex");
+    re.is_match(name)
+}
+
+async fn serve_channel_image(
+    State(state): State<PreviewServerState>,
+    AxumPath((channel_id, image_name)): AxumPath<(String, String)>,
+    req: Request,
+) -> Response {
+    if !is_valid_session_id(&channel_id) || !is_valid_image_filename(&image_name) {
+        return (StatusCode::BAD_REQUEST, "Invalid image path").into_response();
+    }
+
+    let path = state
+        .app_data_dir
+        .join("channel_images")
+        .join(&channel_id)
+        .join(&image_name);
+    if !path.is_file() {
+        return (StatusCode::NOT_FOUND, "Channel image not found").into_response();
+    }
+
+    match ServeFile::new(path).oneshot(req).await {
+        Ok(mut res) => {
+            res.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=86400"),
+            );
+            res.into_response()
+        }
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to serve image").into_response(),
+    }
+}
+
+pub fn recording_thumbnail_path(app_data_dir: &Path, recording_id: &str) -> PathBuf {
+    app_data_dir
+        .join("recording_thumbnails")
+        .join(format!("{}.jpg", recording_id))
+}
+
+async fn extract_thumbnail_frame(
+    ffmpeg_path: &Path,
+    video_path: &Path,
+    out_path: &Path,
+    seek_secs: u64,
+) -> bool {
+    let tmp_path = out_path.with_extension(format!("{}.tmp.jpg", uuid::Uuid::new_v4()));
+    let mut cmd = tokio::process::Command::new(ffmpeg_path);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    if seek_secs > 0 {
+        cmd.args(["-ss", &seek_secs.to_string()]);
+    }
+    cmd.arg("-i").arg(video_path);
+    cmd.args([
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale='min(480,iw)':-1",
+        "-q:v",
+        "4",
+        "-f",
+        "image2",
+    ]);
+    cmd.arg(&tmp_path);
+    apply_no_window_tokio(&mut cmd);
+
+    let ok = match tokio::time::timeout(std::time::Duration::from_secs(12), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => tokio::fs::metadata(&tmp_path)
+            .await
+            .map(|m| m.len() > 0)
+            .unwrap_or(false),
+        _ => false,
+    };
+
+    if ok && tokio::fs::rename(&tmp_path, out_path).await.is_ok() {
+        return true;
+    }
+    let _ = tokio::fs::remove_file(&tmp_path).await;
+    false
+}
+
+pub async fn ensure_recording_thumbnail(
+    app_data_dir: &Path,
+    ffmpeg_path: &Path,
+    thumb_semaphore: &Arc<Semaphore>,
+    thumb_locks: &Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    recording_id: &str,
+    video_path: &Path,
+    duration_secs: u64,
+) -> Option<PathBuf> {
+    if !is_valid_session_id(recording_id) || !video_path.is_file() {
+        return None;
+    }
+
+    let thumb_path = recording_thumbnail_path(app_data_dir, recording_id);
+    if thumb_path.is_file() {
+        return Some(thumb_path);
+    }
+
+    let per_id_lock = {
+        let mut map = thumb_locks.lock().await;
+        Arc::clone(
+            map.entry(recording_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    };
+    let _guard = per_id_lock.lock().await;
+
+    if thumb_path.is_file() {
+        return Some(thumb_path);
+    }
+
+    if let Some(parent) = thumb_path.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+
+    let _permit = thumb_semaphore.acquire().await.ok()?;
+
+    let primary_seek = if duration_secs >= 15 {
+        5
+    } else if duration_secs >= 4 {
+        duration_secs / 2
+    } else {
+        0
+    };
+
+    if extract_thumbnail_frame(ffmpeg_path, video_path, &thumb_path, primary_seek).await {
+        return Some(thumb_path);
+    }
+    if primary_seek > 0 && extract_thumbnail_frame(ffmpeg_path, video_path, &thumb_path, 0).await {
+        return Some(thumb_path);
+    }
+
+    None
+}
+
+async fn serve_recording_thumbnail(
+    State(state): State<PreviewServerState>,
+    AxumPath(recording_id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    if !is_valid_session_id(&recording_id) {
+        return (StatusCode::BAD_REQUEST, "Invalid recording id").into_response();
+    }
+
+    let thumb_path = recording_thumbnail_path(&state.app_data_dir, &recording_id);
+    if !thumb_path.is_file() {
+        let rec = match state.db.get_recording(&recording_id) {
+            Ok(Some(r)) => r,
+            _ => return (StatusCode::NOT_FOUND, "Recording not found").into_response(),
+        };
+        let video_path = PathBuf::from(&rec.file_path);
+        if !video_path.is_file() {
+            return (StatusCode::NOT_FOUND, "Recording file missing on disk").into_response();
+        }
+        let ffmpeg_opt = {
+            let s = state.settings.read().expect("settings lock");
+            resolve_ffmpeg_path(&s, &state.app_data_dir)
+        };
+        let Some(ffmpeg_path) = ffmpeg_opt else {
+            return (StatusCode::NOT_FOUND, "FFmpeg not available").into_response();
+        };
+
+        if ensure_recording_thumbnail(
+            &state.app_data_dir,
+            &ffmpeg_path,
+            &state.thumb_semaphore,
+            &state.thumb_locks,
+            &recording_id,
+            &video_path,
+            rec.duration_secs,
+        )
+        .await
+        .is_none()
+        {
+            return (StatusCode::NOT_FOUND, "Thumbnail unavailable").into_response();
+        }
+    }
+
+    match ServeFile::new(thumb_path).oneshot(req).await {
+        Ok(mut res) => {
+            res.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=86400"),
+            );
+            res.into_response()
+        }
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to serve thumbnail").into_response(),
+    }
+}
+
+fn rewrite_single_hls_uri(uri: &str, token: &str, origin: &str) -> String {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix(origin) {
+        let clean = rest.trim_start_matches('/');
+        return format!("/hls-relay/{}/root/{}", token, clean);
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return trimmed.to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix('/') {
+        return format!("/hls-relay/{}/root/{}", token, rest);
+    }
+    format!("/hls-relay/{}/rel/{}", token, trimmed)
+}
+
+pub fn rewrite_m3u8_uris(body: &str, token: &str, origin: &str) -> String {
+    let uri_attr_re = Regex::new(r#"URI="([^"]+)""#).expect("valid regex");
+    let mut out = String::with_capacity(body.len() + 256);
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            out.push('\n');
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if trimmed.contains("URI=\"") {
+                let replaced = uri_attr_re.replace_all(line, |caps: &regex::Captures<'_>| {
+                    let orig = &caps[1];
+                    let rewritten = rewrite_single_hls_uri(orig, token, origin);
+                    format!("URI=\"{}\"", rewritten)
+                });
+                out.push_str(&replaced);
+            } else {
+                out.push_str(line);
+            }
+        } else {
+            out.push_str(&rewrite_single_hls_uri(trimmed, token, origin));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+async fn fetch_upstream_for_relay(
+    state: &PreviewServerState,
+    entry: &HlsRelayEntry,
+    upstream_url: &str,
+) -> Result<reqwest::Response, String> {
+    let client = if let Some(ref proxy) = entry.proxy_url {
+        let trimmed = proxy.trim();
+        if !trimmed.is_empty() {
+            let p = reqwest::Proxy::all(trimmed).map_err(|e| e.to_string())?;
+            reqwest::Client::builder()
+                .proxy(p)
+                .connect_timeout(std::time::Duration::from_secs(12))
+                .build()
+                .map_err(|e| e.to_string())?
+        } else {
+            state.relay_client.clone()
+        }
+    } else {
+        state.relay_client.clone()
+    };
+
+    let mut req = client.get(upstream_url);
+    let mut has_ua = false;
+    for (k, v) in &entry.headers {
+        let lower = k.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host" | "accept-encoding" | "connection" | "content-length" | "sec-fetch-mode"
+        ) {
+            continue;
+        }
+        if lower == "user-agent" {
+            has_ua = true;
+        }
+        req = req.header(k.as_str(), v.as_str());
+    }
+    if !has_ua {
+        req = req.header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        );
+    }
+    req.send().await.map_err(|e| e.to_string())
+}
+
+async fn serve_hls_relay_playlist(
+    State(state): State<PreviewServerState>,
+    AxumPath(token): AxumPath<String>,
+    uri: Uri,
+) -> Response {
+    if !is_valid_session_id(&token) {
+        return (StatusCode::BAD_REQUEST, "Invalid relay token").into_response();
+    }
+    let entry_opt = {
+        let map = state.hls_relays.read().expect("hls_relays lock");
+        map.get(&token).cloned()
+    };
+    let Some(entry) = entry_opt else {
+        return (StatusCode::NOT_FOUND, "Relay not found").into_response();
+    };
+
+    let upstream_url = match uri.query() {
+        Some(q) if !q.is_empty() => {
+            if entry.playlist_url.contains('?') {
+                format!("{}&{}", entry.playlist_url, q)
+            } else {
+                format!("{}?{}", entry.playlist_url, q)
+            }
+        }
+        _ => entry.playlist_url.clone(),
+    };
+
+    let upstream = match fetch_upstream_for_relay(&state, &entry, &upstream_url).await {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_GATEWAY, format!("Upstream error: {}", e)).into_response(),
+    };
+
+    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let body_text = match upstream.text().await {
+        Ok(t) => t,
+        Err(e) => return (StatusCode::BAD_GATEWAY, format!("Read error: {}", e)).into_response(),
+    };
+
+    if !status.is_success() {
+        return (status, body_text).into_response();
+    }
+
+    let rewritten = rewrite_m3u8_uris(&body_text, &token, &entry.origin);
+    let mut resp = Response::new(Body::from(rewritten));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/vnd.apple.mpegurl"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    resp
+}
+
+async fn serve_hls_relay_asset(
+    state: PreviewServerState,
+    token: String,
+    rel_path: String,
+    uri: Uri,
+    is_root: bool,
+) -> Response {
+    if !is_valid_session_id(&token) {
+        return (StatusCode::BAD_REQUEST, "Invalid relay token").into_response();
+    }
+    let entry_opt = {
+        let map = state.hls_relays.read().expect("hls_relays lock");
+        map.get(&token).cloned()
+    };
+    let Some(entry) = entry_opt else {
+        return (StatusCode::NOT_FOUND, "Relay not found").into_response();
+    };
+
+    let base = if is_root {
+        format!("{}/{}", entry.origin, rel_path.trim_start_matches('/'))
+    } else {
+        format!("{}{}", entry.base_dir, rel_path.trim_start_matches('/'))
+    };
+    let upstream_url = match uri.query() {
+        Some(q) if !q.is_empty() => format!("{}?{}", base, q),
+        _ => base,
+    };
+
+    let upstream = match fetch_upstream_for_relay(&state, &entry, &upstream_url).await {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_GATEWAY, format!("Upstream error: {}", e)).into_response(),
+    };
+
+    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = upstream
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    let is_m3u8 = rel_path.to_ascii_lowercase().contains(".m3u8")
+        || content_type
+            .as_deref()
+            .map(|ct| ct.contains("mpegurl"))
+            .unwrap_or(false);
+
+    if is_m3u8 && status.is_success() {
+        let text = match upstream.text().await {
+            Ok(t) => t,
+            Err(e) => return (StatusCode::BAD_GATEWAY, format!("Read error: {}", e)).into_response(),
+        };
+        let rewritten = rewrite_m3u8_uris(&text, &token, &entry.origin);
+        let mut resp = Response::new(Body::from(rewritten));
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/vnd.apple.mpegurl"),
+        );
+        return resp;
+    }
+
+    let stream = upstream
+        .bytes_stream()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e));
+    let mut resp = Response::new(Body::from_stream(stream));
+    *resp.status_mut() = status;
+    if let Some(ct) = content_type {
+        if let Ok(hv) = HeaderValue::from_str(&ct) {
+            resp.headers_mut().insert(header::CONTENT_TYPE, hv);
+        }
+    }
+    resp
+}
+
+async fn serve_hls_relay_root(
+    State(state): State<PreviewServerState>,
+    AxumPath((token, rel_path)): AxumPath<(String, String)>,
+    uri: Uri,
+) -> Response {
+    serve_hls_relay_asset(state, token, rel_path, uri, true).await
+}
+
+async fn serve_hls_relay_rel(
+    State(state): State<PreviewServerState>,
+    AxumPath((token, rel_path)): AxumPath<(String, String)>,
+    uri: Uri,
+) -> Response {
+    serve_hls_relay_asset(state, token, rel_path, uri, false).await
 }
 
 pub fn build_router(state: PreviewServerState) -> Router {
     Router::new()
+        .route("/hls-relay/{token}/playlist.m3u8", get(serve_hls_relay_playlist))
+        .route("/hls-relay/{token}/root/{*rel_path}", get(serve_hls_relay_root))
+        .route("/hls-relay/{token}/rel/{*rel_path}", get(serve_hls_relay_rel))
+        .route("/live/{session_id}/snapshot.jpg", get(serve_live_snapshot))
         .route("/live/{session_id}/{filename}", get(serve_live_hls))
         .route("/recordings/{recording_id}", get(serve_recording))
+        .route(
+            "/recording-thumbnails/{recording_id}",
+            get(serve_recording_thumbnail),
+        )
         .route("/editor-media/{token}", get(serve_editor_media))
+        .route(
+            "/channel-images/{channel_id}/{image_name}",
+            get(serve_channel_image),
+        )
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -160,7 +726,8 @@ pub async fn start_preview_server(state: PreviewServerState) -> Result<u16, Stri
 mod tests {
     use super::*;
     use crate::recorder::{
-        finalize_session_to_mp4, start_or_resume_ffmpeg, graceful_stop_ffmpeg,
+        capture_latest_segment_snapshot, finalize_session_to_mp4, find_latest_segment,
+        graceful_stop_ffmpeg, start_or_resume_ffmpeg,
     };
     use crate::resolver::ResolvedStream;
     use crate::tools::apply_no_window_tokio;
@@ -176,6 +743,15 @@ mod tests {
         assert!(is_valid_hls_filename("seg_00001.ts"));
         assert!(!is_valid_hls_filename("../index.m3u8"));
         assert!(!is_valid_hls_filename("secret.txt"));
+    }
+
+    #[test]
+    fn rewrites_m3u8_root_and_relative_uris_for_hls_relay() {
+        let playlist = "#EXTM3U\n#EXT-X-MAP:URI=\"/v1/edge/init.m4s?s=1\"\n#EXTINF:1.6,\n/v1/edge/seg_1.m4s?s=1\nseg_2.ts\n";
+        let rewritten = rewrite_m3u8_uris(playlist, "tok-1", "https://edge27.live.mmcdn.com");
+        assert!(rewritten.contains("URI=\"/hls-relay/tok-1/root/v1/edge/init.m4s?s=1\""));
+        assert!(rewritten.contains("\n/hls-relay/tok-1/root/v1/edge/seg_1.m4s?s=1\n"));
+        assert!(rewritten.contains("\n/hls-relay/tok-1/rel/seg_2.ts\n"));
     }
 
     #[tokio::test]
@@ -263,8 +839,13 @@ mod tests {
         )));
         let port = start_preview_server(PreviewServerState {
             settings,
-            db,
+            db: Arc::clone(&db),
             editor_media: Arc::new(RwLock::new(HashMap::new())),
+            app_data_dir: temp_root.clone(),
+            thumb_semaphore: Arc::new(Semaphore::new(4)),
+            thumb_locks: Arc::new(Mutex::new(HashMap::new())),
+            hls_relays: Arc::new(RwLock::new(HashMap::new())),
+            relay_client: build_default_relay_client(),
         })
         .await
         .unwrap();
@@ -294,6 +875,32 @@ mod tests {
         assert_eq!(seg_resp.status(), 200);
         assert!(seg_resp.bytes().await.unwrap().len() > 100);
 
+        // 5b. Extract live snapshot from latest segment and verify /live/{id}/snapshot.jpg
+        let (latest_name, latest_path) =
+            find_latest_segment(&session_dir).expect("Expected latest .ts segment");
+        assert!(latest_name.starts_with("seg_"));
+        capture_latest_segment_snapshot(&ffmpeg, &session_dir, &latest_path)
+            .await
+            .unwrap();
+        let snap_resp = client
+            .get(format!("http://127.0.0.1:{}/live/{}/snapshot.jpg", port, session_id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(snap_resp.status(), 200);
+        assert_eq!(
+            snap_resp
+                .headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "image/jpeg"
+        );
+        let snap_bytes = snap_resp.bytes().await.unwrap();
+        assert!(snap_bytes.len() > 100);
+        assert_eq!(&snap_bytes[0..2], &[0xFF, 0xD8], "Expected JPEG header");
+
         // 6. Finalize to MP4 and verify output file exists & is valid
         let out_mp4 = temp_root.join("final_output.mp4");
         let finalized = finalize_session_to_mp4(&ffmpeg, &session_dir, &out_mp4)
@@ -304,6 +911,40 @@ mod tests {
         let meta = std::fs::metadata(&finalized).unwrap();
         assert!(meta.len() > 1000);
         assert!(!session_dir.exists(), "Temp session dir should be cleaned up");
+
+        // 7. Insert recording in DB and verify /recording-thumbnails/{id} returns a valid JPEG
+        let rec = crate::models::RecordingEntry {
+            id: "rec-thumb-test-01".into(),
+            channel_id: "ch1".into(),
+            channel_name: "Test".into(),
+            platform: crate::models::Platform::YouTube,
+            streamer_slug: "test".into(),
+            file_path: finalized.to_string_lossy().to_string(),
+            file_name: "final_output.mp4".into(),
+            part_number: 1,
+            duration_secs: 6,
+            file_size_bytes: meta.len(),
+            resolution: Some("240p".into()),
+            started_at: "2026-01-01T00:00:00Z".into(),
+            ended_at: "2026-01-01T00:00:06Z".into(),
+            is_edited: false,
+            is_external: false,
+        };
+        db.insert_recording(&rec).unwrap();
+
+        let thumb_resp = client
+            .get(format!(
+                "http://127.0.0.1:{}/recording-thumbnails/{}",
+                port, rec.id
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(thumb_resp.status(), 200);
+        let thumb_bytes = thumb_resp.bytes().await.unwrap();
+        assert!(thumb_bytes.len() > 100);
+        assert_eq!(&thumb_bytes[0..2], &[0xFF, 0xD8], "Expected JPEG header");
+        assert!(recording_thumbnail_path(&temp_root, &rec.id).is_file());
 
         let _ = std::fs::remove_dir_all(&temp_root);
     }

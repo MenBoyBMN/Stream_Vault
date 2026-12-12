@@ -242,6 +242,18 @@ fn default_record_mode() -> RecordMode {
     RecordMode::AskApproval
 }
 
+fn default_live_screenshot_enabled() -> bool {
+    true
+}
+
+fn default_live_screenshot_interval_secs() -> u64 {
+    15
+}
+
+fn default_auto_cleanup_junk() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ResolutionCap {
@@ -388,6 +400,14 @@ pub struct Channel {
     pub grace_until: Option<String>,
     pub last_checked_at: Option<String>,
     pub created_at: String,
+    #[serde(default)]
+    pub avatar_images: Vec<String>,
+    #[serde(default)]
+    pub screenshot_enabled_override: Option<bool>,
+    #[serde(default)]
+    pub screenshot_interval_override: Option<u64>,
+    #[serde(default)]
+    pub last_screenshot_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -408,6 +428,8 @@ pub struct RecordingEntry {
     pub ended_at: String,
     #[serde(default)]
     pub is_edited: bool,
+    #[serde(default)]
+    pub is_external: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -445,6 +467,8 @@ pub struct AppSettings {
     pub max_folder_size_gb: u64,
     pub minimize_to_tray: bool,
     pub discreet_mode: bool,
+    #[serde(default)]
+    pub ghost_mode: bool,
     pub auto_start: bool,
     pub global_monitoring_paused: bool,
     #[serde(default = "default_record_mode")]
@@ -453,6 +477,12 @@ pub struct AppSettings {
     pub alert_mask_details: bool,
     #[serde(default)]
     pub alert_sound_enabled: bool,
+    #[serde(default = "default_live_screenshot_enabled")]
+    pub live_screenshot_enabled: bool,
+    #[serde(default = "default_live_screenshot_interval_secs")]
+    pub live_screenshot_interval_secs: u64,
+    #[serde(default = "default_auto_cleanup_junk")]
+    pub auto_cleanup_junk: bool,
     pub ffmpeg_path_override: Option<String>,
     pub ytdlp_path_override: Option<String>,
     #[serde(default)]
@@ -477,11 +507,15 @@ impl AppSettings {
             max_folder_size_gb: 0,
             minimize_to_tray: true,
             discreet_mode: true,
+            ghost_mode: false,
             auto_start: false,
             global_monitoring_paused: false,
             default_record_mode: RecordMode::AskApproval,
             alert_mask_details: false,
             alert_sound_enabled: false,
+            live_screenshot_enabled: true,
+            live_screenshot_interval_secs: 15,
+            auto_cleanup_junk: true,
             ffmpeg_path_override: None,
             ytdlp_path_override: None,
             streamlink_path_override: None,
@@ -521,6 +555,13 @@ pub struct EngineStatus {
 pub struct BulkAddResult {
     pub added: Vec<Channel>,
     pub skipped: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshAllResult {
+    pub queued: usize,
+    pub skipped: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

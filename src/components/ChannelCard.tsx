@@ -1,10 +1,15 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
+  Camera,
+  CameraOff,
   Check,
   Clock,
   Cpu,
   Eye,
   HardDrive,
+  ImagePlus,
+  Maximize2,
+  Pause,
   Pencil,
   Play,
   Power,
@@ -15,6 +20,7 @@ import {
   Video,
   X,
 } from "lucide-react";
+import { api } from "../lib/api";
 import {
   engineLabel,
   formatBytes,
@@ -32,8 +38,11 @@ import type {
 
 interface ChannelCardProps {
   channel: Channel;
+  previewPort: number;
   defaultResolution: ResolutionCap;
   defaultRecordMode: RecordMode;
+  defaultScreenshotEnabled: boolean;
+  defaultScreenshotIntervalSecs: number;
   approvalBusy?: boolean;
   onWatch: (channel: Channel) => void;
   onStop: (id: string) => void;
@@ -45,14 +54,41 @@ interface ChannelCardProps {
   onChangeResolution: (channel: Channel, res: ResolutionCap | null) => void;
   onChangeEngine: (channel: Channel, engine: EnginePreference | null) => void;
   onChangeRecordMode: (channel: Channel, mode: RecordMode | null) => void;
+  onChangeScreenshotConfig: (
+    channel: Channel,
+    enabledOverride: boolean | null,
+    intervalOverride: number | null
+  ) => void;
+  onCaptureScreenshotNow: (id: string) => Promise<void> | void;
+  onPreviewScreenshot: (channel: Channel) => void;
   onRename: (channel: Channel, newName: string) => Promise<void>;
   onDelete: (channel: Channel) => void;
+  onAddImages: (channel: Channel) => void;
+  onRemoveImage: (channelId: string, imageName: string) => void;
+  onPreviewImage: (channel: Channel, index: number) => void;
+}
+
+const SCREENSHOT_INTERVAL_PRESETS = [5, 10, 15, 30, 60, 120] as const;
+
+function formatSnapTime(iso: string | null): string {
+  if (!iso) return "";
+  if (iso.startsWith("data:")) return "Mẫu trực tiếp";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString("vi-VN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
 }
 
 export function ChannelCard({
   channel,
+  previewPort,
   defaultResolution,
   defaultRecordMode,
+  defaultScreenshotEnabled,
+  defaultScreenshotIntervalSecs,
   approvalBusy = false,
   onWatch,
   onStop,
@@ -64,11 +100,32 @@ export function ChannelCard({
   onChangeResolution,
   onChangeEngine,
   onChangeRecordMode,
+  onChangeScreenshotConfig,
+  onCaptureScreenshotNow,
+  onPreviewScreenshot,
   onRename,
   onDelete,
+  onAddImages,
+  onRemoveImage,
+  onPreviewImage,
 }: ChannelCardProps) {
   const [editingName, setEditingName] = useState(false);
   const [draftName, setDraftName] = useState(channel.displayName);
+  const [capturingNow, setCapturingNow] = useState(false);
+  const [customIntervalMode, setCustomIntervalMode] = useState(false);
+  const [customIntervalDraft, setCustomIntervalDraft] = useState(
+    String(
+      channel.screenshotIntervalOverride ?? defaultScreenshotIntervalSecs
+    )
+  );
+
+  useEffect(() => {
+    setCustomIntervalDraft(
+      String(
+        channel.screenshotIntervalOverride ?? defaultScreenshotIntervalSecs
+      )
+    );
+  }, [channel.screenshotIntervalOverride, defaultScreenshotIntervalSecs]);
 
   const pMeta = platformMeta(channel.platform);
   const sMeta = statusMeta(channel.status);
@@ -87,6 +144,50 @@ export function ChannelCard({
   const canWatch = Boolean(channel.activeSessionId);
   const defaultModeText =
     defaultRecordMode === "askApproval" ? "Hỏi duyệt" : "Tự quay";
+  const images = (channel.avatarImages ?? []).slice(0, 3);
+
+  const effectiveScreenshotEnabled =
+    channel.screenshotEnabledOverride ?? defaultScreenshotEnabled;
+  const effectiveScreenshotInterval =
+    channel.screenshotIntervalOverride ?? defaultScreenshotIntervalSecs;
+  const snapshotUrl =
+    isRecordingOrGrace && channel.activeSessionId && channel.lastScreenshotAt
+      ? api.liveScreenshotUrl(
+          previewPort,
+          channel.activeSessionId,
+          channel.lastScreenshotAt
+        )
+      : null;
+  const snapTimeText = formatSnapTime(channel.lastScreenshotAt);
+  const isCustomPreset =
+    channel.screenshotIntervalOverride !== null &&
+    !SCREENSHOT_INTERVAL_PRESETS.includes(
+      channel.screenshotIntervalOverride as (typeof SCREENSHOT_INTERVAL_PRESETS)[number]
+    );
+
+  const handleManualSnap = async () => {
+    if (capturingNow) return;
+    setCapturingNow(true);
+    try {
+      await onCaptureScreenshotNow(channel.id);
+    } finally {
+      setCapturingNow(false);
+    }
+  };
+
+  const commitCustomInterval = () => {
+    const parsed = Number(customIntervalDraft);
+    const clamped = Number.isFinite(parsed)
+      ? Math.max(4, Math.min(3600, Math.round(parsed)))
+      : effectiveScreenshotInterval;
+    setCustomIntervalDraft(String(clamped));
+    setCustomIntervalMode(false);
+    onChangeScreenshotConfig(
+      channel,
+      channel.screenshotEnabledOverride,
+      clamped
+    );
+  };
 
   const saveRename = async () => {
     const trimmed = draftName.trim();
@@ -113,8 +214,9 @@ export function ChannelCard({
         className={`absolute left-0 top-0 bottom-0 w-[3px] ${sMeta.railClass}`}
       />
 
-      <div className="pl-5 pr-4 pt-3.5 pb-3 flex items-start justify-between gap-4 flex-wrap">
-        <div className="min-w-0 flex-1 space-y-1.5">
+      <div className="pl-5 pr-4 pt-3.5 pb-3 flex items-center justify-between gap-4 flex-wrap">
+        {/* Left: Channel Info & Telemetry */}
+        <div className="min-w-[220px] flex-1 space-y-1.5">
           <div className="flex items-center gap-2 flex-wrap">
             <span
               className={`text-[10px] font-mono font-bold tracking-wider px-2 py-0.5 rounded-md border ${pMeta.badgeClass}`}
@@ -241,6 +343,191 @@ export function ChannelCard({
           )}
         </div>
 
+        {/* Center: Live Realtime Screenshot Frame (only visible while recording / graceWait) */}
+        {isRecordingOrGrace && (
+          <div
+            className={`group/snap relative w-[184px] h-[104px] rounded-xl overflow-hidden bg-[#07090E] border shrink-0 shadow-[0_4px_14px_rgba(0,0,0,0.45)] transition-colors ${
+              effectiveScreenshotEnabled
+                ? "border-teal-500/35 hover:border-teal-400/60"
+                : "border-white/[0.1]"
+            }`}
+            aria-label="Ảnh chụp trực tiếp của kênh đang ghi hình"
+          >
+            {snapshotUrl ? (
+              <button
+                type="button"
+                onClick={() => onPreviewScreenshot(channel)}
+                title="Bấm để phóng to ảnh chụp màn hình"
+                className="w-full h-full block cursor-pointer focus-visible:outline-none"
+              >
+                <img
+                  src={snapshotUrl}
+                  alt={`Screenshot ${channel.displayName}`}
+                  className={`w-full h-full object-cover transition-all duration-200 ${
+                    effectiveScreenshotEnabled
+                      ? "group-hover/snap:scale-[1.03]"
+                      : "opacity-40 grayscale-[35%]"
+                  }`}
+                />
+              </button>
+            ) : (
+              <div className="w-full h-full flex flex-col items-center justify-center gap-1.5 px-2 text-center text-zinc-500">
+                {effectiveScreenshotEnabled && channel.status === "recording" ? (
+                  <>
+                    <span className="w-4 h-4 rounded-full border-2 border-teal-500/30 border-t-teal-400 animate-spin" />
+                    <span className="text-[10px] leading-tight text-zinc-400">
+                      Đang chờ ảnh đầu...
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <CameraOff className="w-4 h-4 text-zinc-500" />
+                    <span className="text-[10px] leading-tight">
+                      {channel.status === "graceWait"
+                        ? "Tạm gián đoạn"
+                        : "Đã tắt chụp"}
+                    </span>
+                  </>
+                )}
+              </div>
+            )}
+
+            {/* Top-left Status Badge */}
+            <div className="pointer-events-none absolute top-1.5 left-1.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/70 backdrop-blur-sm border border-white/[0.08] text-[9px] font-mono text-zinc-200">
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  channel.status === "graceWait"
+                    ? "bg-amber-400"
+                    : effectiveScreenshotEnabled
+                    ? "bg-emerald-400 animate-pulse"
+                    : "bg-zinc-500"
+                }`}
+              />
+              <span>
+                {effectiveScreenshotEnabled
+                  ? `${effectiveScreenshotInterval}s`
+                  : "Tắt"}
+              </span>
+            </div>
+
+            {/* Top-right Quick Controls */}
+            <div className="absolute top-1.5 right-1.5 flex items-center gap-1 opacity-0 group-hover/snap:opacity-100 focus-within:opacity-100 transition-opacity">
+              {channel.status === "recording" && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleManualSnap();
+                  }}
+                  disabled={capturingNow}
+                  title="Chụp khung hình ngay bây giờ"
+                  aria-label="Chụp khung hình ngay"
+                  className="p-1 rounded-md bg-black/75 hover:bg-teal-600 border border-white/[0.12] text-zinc-200 hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`w-3 h-3 ${capturingNow ? "animate-spin" : ""}`}
+                  />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onChangeScreenshotConfig(
+                    channel,
+                    !effectiveScreenshotEnabled,
+                    channel.screenshotIntervalOverride
+                  );
+                }}
+                title={
+                  effectiveScreenshotEnabled
+                    ? "Tắt tự động chụp ảnh"
+                    : "Bật tự động chụp ảnh"
+                }
+                aria-label={
+                  effectiveScreenshotEnabled
+                    ? "Tắt tự động chụp ảnh"
+                    : "Bật tự động chụp ảnh"
+                }
+                className={`p-1 rounded-md border border-white/[0.12] transition-colors cursor-pointer ${
+                  effectiveScreenshotEnabled
+                    ? "bg-black/75 hover:bg-rose-600 text-zinc-200 hover:text-white"
+                    : "bg-teal-600/90 hover:bg-teal-500 text-white"
+                }`}
+              >
+                {effectiveScreenshotEnabled ? (
+                  <Pause className="w-3 h-3" />
+                ) : (
+                  <Play className="w-3 h-3 fill-current" />
+                )}
+              </button>
+            </div>
+
+            {/* Bottom Timestamp & Zoom Hint */}
+            {snapshotUrl && (
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 px-2 py-1 bg-gradient-to-t from-black/85 via-black/45 to-transparent flex items-center justify-between text-[10px] font-mono tabular-nums text-zinc-200">
+                <span>{snapTimeText || "LIVE"}</span>
+                <Maximize2 className="w-3 h-3 text-zinc-300 opacity-0 group-hover/snap:opacity-100 transition-opacity" />
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Center-Right: Soft Rounded Square Reference Images (max 3) */}
+        <div
+          className="flex items-center gap-2.5 shrink-0"
+          aria-label="Hình ảnh gợi nhớ kênh"
+        >
+          {images.map((imgName, idx) => (
+            <div
+              key={imgName}
+              className="group/img relative w-[76px] h-[76px] rounded-2xl overflow-hidden bg-[#0A0D13] border border-white/[0.12] shadow-[0_2px_10px_rgba(0,0,0,0.35)] shrink-0"
+            >
+              <button
+                type="button"
+                onClick={() => onPreviewImage(channel, idx)}
+                title={`Xem lớn ảnh #${idx + 1} của ${channel.displayName}`}
+                className="w-full h-full block cursor-pointer focus-visible:outline-none"
+              >
+                <img
+                  src={api.channelImageUrl(previewPort, channel.id, imgName)}
+                  alt={`${channel.displayName} #${idx + 1}`}
+                  loading="lazy"
+                  className="w-full h-full object-cover transition-transform duration-200 group-hover/img:scale-105"
+                />
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRemoveImage(channel.id, imgName);
+                }}
+                title="Xóa hình ảnh này"
+                aria-label="Xóa hình ảnh"
+                className="absolute top-1.5 right-1.5 w-5 h-5 rounded-full bg-black/75 hover:bg-rose-600 text-zinc-200 hover:text-white flex items-center justify-center opacity-0 group-hover/img:opacity-100 focus-visible:opacity-100 transition-opacity cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          ))}
+
+          {images.length < 3 && (
+            <button
+              type="button"
+              onClick={() => onAddImages(channel)}
+              title={`Thêm hình ảnh gợi nhớ (${images.length}/3)`}
+              aria-label={`Thêm hình ảnh gợi nhớ (${images.length}/3)`}
+              className="w-[76px] h-[76px] rounded-2xl border border-dashed border-white/[0.14] hover:border-teal-400/55 bg-white/[0.02] hover:bg-teal-500/[0.08] text-zinc-500 hover:text-teal-300 flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer shrink-0"
+            >
+              <ImagePlus className="w-5 h-5" />
+              <span className="text-[10px] font-mono tabular-nums leading-none">
+                {images.length}/3
+              </span>
+            </button>
+          )}
+        </div>
+
+        {/* Far Right: Action Buttons */}
         <div className="flex items-center gap-2 shrink-0 flex-wrap">
           {isPendingApproval && (
             <>
@@ -420,6 +707,126 @@ export function ChannelCard({
             <option value="480p">≤ 480p</option>
             <option value="360p">≤ 360p</option>
           </select>
+
+          <div className="inline-flex items-center gap-1.5 pl-1.5 border-l border-white/[0.07]">
+            <Camera
+              className={`w-3 h-3 shrink-0 ${
+                effectiveScreenshotEnabled ? "text-teal-400" : "text-zinc-500"
+              }`}
+              aria-hidden="true"
+            />
+            <select
+              title="Chế độ chụp ảnh xem nhanh khi đang quay"
+              aria-label="Chế độ chụp ảnh xem nhanh"
+              value={
+                channel.screenshotEnabledOverride === null
+                  ? ""
+                  : channel.screenshotEnabledOverride
+                  ? "on"
+                  : "off"
+              }
+              onChange={(e) => {
+                const v = e.target.value;
+                const nextEnabled =
+                  v === "" ? null : v === "on" ? true : false;
+                onChangeScreenshotConfig(
+                  channel,
+                  nextEnabled,
+                  channel.screenshotIntervalOverride
+                );
+              }}
+              className="px-2 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.07] border border-white/[0.07] text-[11px] text-zinc-300 cursor-pointer focus:border-teal-500/60"
+            >
+              <option value="">
+                Ảnh chụp: Mặc định ({defaultScreenshotEnabled ? "Bật" : "Tắt"})
+              </option>
+              <option value="on">Ảnh chụp: Bật</option>
+              <option value="off">Ảnh chụp: Tắt</option>
+            </select>
+
+            {effectiveScreenshotEnabled &&
+              (customIntervalMode ? (
+                <div className="inline-flex items-center gap-1">
+                  <input
+                    type="number"
+                    min={4}
+                    max={3600}
+                    autoFocus
+                    value={customIntervalDraft}
+                    onChange={(e) => setCustomIntervalDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        commitCustomInterval();
+                      } else if (e.key === "Escape") {
+                        setCustomIntervalMode(false);
+                      }
+                    }}
+                    className="w-16 px-2 py-0.5 rounded-md sv-input text-[11px] font-mono tabular-nums text-zinc-100"
+                  />
+                  <span className="text-[11px] text-zinc-400 font-mono">s</span>
+                  <button
+                    type="button"
+                    onClick={commitCustomInterval}
+                    title="Áp dụng chu kỳ chụp"
+                    className="p-1 rounded-md bg-teal-500/20 text-teal-300 hover:bg-teal-500/35 cursor-pointer"
+                  >
+                    <Check className="w-3 h-3" />
+                  </button>
+                </div>
+              ) : (
+                <select
+                  title="Chu kỳ chụp ảnh khi đang ghi hình"
+                  aria-label="Chu kỳ chụp ảnh"
+                  value={
+                    channel.screenshotIntervalOverride === null
+                      ? ""
+                      : isCustomPreset
+                      ? "custom_value"
+                      : String(channel.screenshotIntervalOverride)
+                  }
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    if (v === "") {
+                      onChangeScreenshotConfig(
+                        channel,
+                        channel.screenshotEnabledOverride,
+                        null
+                      );
+                    } else if (v === "custom" || v === "custom_value") {
+                      setCustomIntervalDraft(String(effectiveScreenshotInterval));
+                      setCustomIntervalMode(true);
+                    } else {
+                      const secs = Number(v);
+                      if (Number.isFinite(secs)) {
+                        onChangeScreenshotConfig(
+                          channel,
+                          channel.screenshotEnabledOverride,
+                          secs
+                        );
+                      }
+                    }
+                  }}
+                  className="px-2 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.07] border border-white/[0.07] text-[11px] font-mono text-zinc-300 cursor-pointer focus:border-teal-500/60"
+                >
+                  <option value="">
+                    Mỗi {defaultScreenshotIntervalSecs}s (Mặc định)
+                  </option>
+                  {isCustomPreset && (
+                    <option value="custom_value">
+                      Mỗi {channel.screenshotIntervalOverride}s (Tùy chỉnh)
+                    </option>
+                  )}
+                  <option value="5">Mỗi 5s</option>
+                  <option value="10">Mỗi 10s</option>
+                  <option value="15">Mỗi 15s</option>
+                  <option value="30">Mỗi 30s</option>
+                  <option value="60">Mỗi 60s</option>
+                  <option value="120">Mỗi 120s</option>
+                  <option value="custom">Nhập số giây...</option>
+                </select>
+              ))}
+          </div>
         </div>
 
         <span className="text-[11px] text-zinc-500 font-medium">

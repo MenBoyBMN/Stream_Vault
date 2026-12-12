@@ -5,6 +5,7 @@ import {
   FolderOpen,
   HardDrive,
   Play,
+  RefreshCw,
   Scissors,
   Search,
   Trash2,
@@ -16,12 +17,17 @@ import {
   formatDuration,
   platformMeta,
 } from "../lib/format";
+import { VideoThumbnail } from "./VideoThumbnail";
 import type { Platform, RecordingEntry } from "../types";
+
+type SourceFilter = "all" | "recorded" | "edited" | "external";
 
 interface LibraryViewProps {
   recordings: RecordingEntry[];
   previewPort: number;
+  saveDir: string;
   discreetMode: boolean;
+  onRefresh: () => Promise<void> | void;
   onOpenFolder: (id: string) => void;
   onEdit: (entry: RecordingEntry) => void;
   onDelete: (entry: RecordingEntry, deleteFile: boolean) => void;
@@ -30,16 +36,22 @@ interface LibraryViewProps {
 export function LibraryView({
   recordings,
   previewPort,
+  saveDir,
   discreetMode,
+  onRefresh,
   onOpenFolder,
   onEdit,
   onDelete,
 }: LibraryViewProps) {
   const [query, setQuery] = useState("");
   const [platformFilter, setPlatformFilter] = useState<Platform | "all">("all");
+  const [sourceFilter, setSourceFilter] = useState<SourceFilter>("all");
+  const [refreshing, setRefreshing] = useState(false);
   const [playingEntry, setPlayingEntry] = useState<RecordingEntry | null>(null);
+  const [playbackError, setPlaybackError] = useState(false);
 
   useEffect(() => {
+    setPlaybackError(false);
     if (!playingEntry) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setPlayingEntry(null);
@@ -48,18 +60,35 @@ export function LibraryView({
     return () => window.removeEventListener("keydown", onKey);
   }, [playingEntry]);
 
+  const sourceCounts = useMemo(() => {
+    let recorded = 0;
+    let edited = 0;
+    let external = 0;
+    for (const r of recordings) {
+      if (r.isExternal) external++;
+      else if (r.isEdited) edited++;
+      else recorded++;
+    }
+    return { all: recordings.length, recorded, edited, external };
+  }, [recordings]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return recordings.filter((r) => {
+      if (sourceFilter === "external" && !r.isExternal) return false;
+      if (sourceFilter === "edited" && (!r.isEdited || r.isExternal)) return false;
+      if (sourceFilter === "recorded" && (r.isEdited || r.isExternal)) return false;
       if (platformFilter !== "all" && r.platform !== platformFilter) return false;
       if (!q) return true;
       return (
         r.channelName.toLowerCase().includes(q) ||
         r.fileName.toLowerCase().includes(q) ||
-        r.streamerSlug.toLowerCase().includes(q)
+        r.filePath.toLowerCase().includes(q) ||
+        r.streamerSlug.toLowerCase().includes(q) ||
+        (r.isExternal && "bên ngoài ben ngoai".includes(q))
       );
     });
-  }, [recordings, query, platformFilter]);
+  }, [recordings, query, platformFilter, sourceFilter]);
 
   const totals = useMemo(() => {
     let duration = 0;
@@ -71,77 +100,146 @@ export function LibraryView({
     return { duration, bytes };
   }, [filtered]);
 
+  const handleRefresh = async () => {
+    setRefreshing(true);
+    try {
+      await onRefresh();
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
       {/* Header */}
       <div className="flex items-start justify-between gap-4 flex-wrap">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-zinc-50">
-            Thư viện bản ghi
+            Thư viện video
           </h1>
           <p className="text-xs text-zinc-400 mt-1">
-            Quản lý toàn bộ video livestream đã đóng gói sang MP4/MKV và bản chỉnh sửa.
+            Đồng bộ trực tiếp với thư mục lưu video{" "}
+            {saveDir && (
+              <span className="font-mono text-zinc-300">{saveDir}</span>
+            )}
+            {" "}— gồm video đã quay, đã chỉnh sửa và video bên ngoài.
           </p>
         </div>
 
-        {/* Summary pills */}
-        {recordings.length > 0 && (
-          <div className="flex items-center gap-2 flex-wrap">
-            <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg sv-card text-xs font-mono tabular-nums text-zinc-200">
-              <Film className="w-3.5 h-3.5 text-teal-400" />
-              <span>{filtered.length} video</span>
-            </div>
-            <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg sv-card text-xs font-mono tabular-nums text-zinc-200">
-              <Clock className="w-3.5 h-3.5 text-zinc-400" />
-              <span>{formatDuration(totals.duration)}</span>
-            </div>
-            <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg sv-card text-xs font-mono tabular-nums text-zinc-200">
-              <HardDrive className="w-3.5 h-3.5 text-zinc-400" />
-              <span>{formatBytes(totals.bytes)}</span>
-            </div>
-          </div>
-        )}
+        {/* Summary pills + Refresh */}
+        <div className="flex items-center gap-2 flex-wrap">
+          {recordings.length > 0 && (
+            <>
+              <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg sv-card text-xs font-mono tabular-nums text-zinc-200">
+                <Film className="w-3.5 h-3.5 text-teal-400" />
+                <span>{filtered.length} video</span>
+              </div>
+              <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg sv-card text-xs font-mono tabular-nums text-zinc-200">
+                <Clock className="w-3.5 h-3.5 text-zinc-400" />
+                <span>{formatDuration(totals.duration)}</span>
+              </div>
+              <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg sv-card text-xs font-mono tabular-nums text-zinc-200">
+                <HardDrive className="w-3.5 h-3.5 text-zinc-400" />
+                <span>{formatBytes(totals.bytes)}</span>
+              </div>
+            </>
+          )}
+          <button
+            type="button"
+            disabled={refreshing}
+            onClick={handleRefresh}
+            title="Quét lại thư mục lưu video"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] disabled:opacity-50 text-xs font-medium text-zinc-200 transition-colors cursor-pointer"
+          >
+            <RefreshCw
+              className={`w-3.5 h-3.5 text-teal-400 ${
+                refreshing ? "animate-spin" : ""
+              }`}
+            />
+            <span>Làm mới</span>
+          </button>
+        </div>
       </div>
 
       {/* Filter Toolbar */}
       {recordings.length > 0 && (
-        <div className="flex items-center gap-2.5 flex-wrap">
-          <div className="relative flex-1 min-w-[220px] max-w-sm">
-            <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Tìm tên kênh hoặc tên file..."
-              className="w-full pl-8 pr-7 py-1.5 rounded-lg sv-input text-xs placeholder:text-zinc-500"
-            />
-            {query && (
-              <button
-                type="button"
-                onClick={() => setQuery("")}
-                aria-label="Xóa từ khóa tìm kiếm"
-                className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-zinc-500 hover:text-zinc-200 cursor-pointer"
-              >
-                <X className="w-3 h-3" />
-              </button>
-            )}
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#0D1017] border border-white/[0.07] flex-wrap">
+            {(
+              [
+                { id: "all", label: "Tất cả", count: sourceCounts.all },
+                { id: "recorded", label: "App quay", count: sourceCounts.recorded },
+                { id: "edited", label: "Đã chỉnh sửa", count: sourceCounts.edited },
+                { id: "external", label: "Bên Ngoài", count: sourceCounts.external },
+              ] as const
+            ).map((tab) => {
+              const active = sourceFilter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setSourceFilter(tab.id)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                    active
+                      ? "bg-white/[0.1] text-zinc-50 shadow-sm"
+                      : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]"
+                  }`}
+                >
+                  <span>{tab.label}</span>
+                  <span
+                    className={`text-[10px] font-mono tabular-nums px-1.5 rounded ${
+                      active
+                        ? "bg-teal-500/20 text-teal-300"
+                        : tab.id === "external" && tab.count > 0
+                        ? "bg-amber-500/15 text-amber-300"
+                        : "bg-white/[0.05] text-zinc-500"
+                    }`}
+                  >
+                    {tab.count}
+                  </span>
+                </button>
+              );
+            })}
           </div>
 
-          <select
-            aria-label="Lọc theo nền tảng"
-            value={platformFilter}
-            onChange={(e) =>
-              setPlatformFilter(e.target.value as Platform | "all")
-            }
-            className="px-3 py-1.5 rounded-lg sv-input text-xs text-zinc-200 cursor-pointer"
-          >
-            <option value="all">Tất cả nền tảng</option>
-            {Array.from(new Set(recordings.map((r) => r.platform))).map((p) => (
-              <option key={p} value={p}>
-                {platformMeta(p).label}
-              </option>
-            ))}
-          </select>
+          <div className="flex items-center gap-2.5 flex-wrap flex-1 justify-end min-w-[240px]">
+            <div className="relative flex-1 min-w-[200px] max-w-sm">
+              <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Tìm tên kênh, tên file..."
+                className="w-full pl-8 pr-7 py-1.5 rounded-lg sv-input text-xs placeholder:text-zinc-500"
+              />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => setQuery("")}
+                  aria-label="Xóa từ khóa tìm kiếm"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+
+            <select
+              aria-label="Lọc theo nền tảng"
+              value={platformFilter}
+              onChange={(e) =>
+                setPlatformFilter(e.target.value as Platform | "all")
+              }
+              className="px-3 py-1.5 rounded-lg sv-input text-xs text-zinc-200 cursor-pointer"
+            >
+              <option value="all">Tất cả nền tảng</option>
+              {Array.from(new Set(recordings.map((r) => r.platform))).map((p) => (
+                <option key={p} value={p}>
+                  {platformMeta(p).label}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
       )}
 
@@ -153,19 +251,23 @@ export function LibraryView({
           </div>
           <div className="text-base font-semibold text-zinc-200">
             {recordings.length === 0
-              ? "Chưa có bản ghi nào"
+              ? "Chưa có video nào trong thư mục lưu"
               : "Không tìm thấy video khớp bộ lọc"}
           </div>
           <div className="text-xs text-zinc-500 mt-1.5 max-w-md mx-auto">
             {recordings.length === 0
-              ? "Khi một buổi livestream kết thúc hoặc bạn bấm Ngừng quay, video MP4/MKV sẽ tự động xuất hiện tại đây."
-              : "Thử thay đổi từ khóa tìm kiếm hoặc chọn nền tảng khác."}
+              ? "Video quay bởi app, video đã chỉnh sửa hoặc video bạn chép vào thư mục lưu video sẽ tự động xuất hiện tại đây."
+              : "Thử thay đổi từ khóa tìm kiếm hoặc chọn bộ lọc khác."}
           </div>
         </div>
       ) : (
         <div className="space-y-2.5">
           {filtered.map((entry) => {
             const pMeta = platformMeta(entry.platform);
+            const cornerTag = entry.isExternal ? "NGOÀI" : pMeta.tag;
+            const cornerClass = entry.isExternal
+              ? "bg-amber-500/20 text-amber-300 border-amber-500/35"
+              : pMeta.badgeClass;
             return (
               <article
                 key={entry.id}
@@ -177,19 +279,38 @@ export function LibraryView({
                     type="button"
                     onClick={() => setPlayingEntry(entry)}
                     title={`Phát lại ${entry.fileName}`}
-                    className="relative w-32 aspect-video rounded-lg bg-gradient-to-br from-[#141926] via-[#0E121B] to-[#080A0F] border border-white/[0.08] overflow-hidden shrink-0 flex items-center justify-center cursor-pointer group/thumb"
+                    className="relative w-36 aspect-video rounded-lg border border-white/[0.08] overflow-hidden shrink-0 cursor-pointer group/thumb"
                   >
-                    <span
-                      className={`absolute top-1.5 left-1.5 text-[9px] font-mono font-bold px-1.5 py-0.5 rounded border ${pMeta.badgeClass}`}
+                    <VideoThumbnail
+                      recordingId={entry.id}
+                      previewPort={previewPort}
+                      alt={`${entry.channelName} — ${entry.fileName}`}
+                      className="w-full h-full flex items-center justify-center"
                     >
-                      {pMeta.tag}
-                    </span>
-                    <div className="w-8 h-8 rounded-full bg-white/[0.08] group-hover/thumb:bg-teal-500 text-zinc-200 group-hover/thumb:text-white flex items-center justify-center transition-all duration-150 shadow-sm">
-                      <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
-                    </div>
-                    <span className="absolute bottom-1 right-1.5 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-mono tabular-nums text-zinc-200">
-                      {formatDuration(entry.durationSecs)}
-                    </span>
+                      {(hasImage) => (
+                        <>
+                          <span
+                            className={`relative z-10 inline-flex items-center justify-center w-8 h-8 rounded-full transition-all duration-150 shadow-sm ${
+                              hasImage
+                                ? "bg-black/50 backdrop-blur-[2px] text-white/90 opacity-80 group-hover/thumb:opacity-100 group-hover/thumb:bg-teal-500"
+                                : "bg-white/[0.08] group-hover/thumb:bg-teal-500 text-zinc-200 group-hover/thumb:text-white"
+                            }`}
+                          >
+                            <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                          </span>
+                          <span
+                            className={`absolute top-1.5 left-1.5 z-10 text-[9px] font-mono font-bold px-1.5 py-0.5 rounded border ${
+                              hasImage ? "backdrop-blur-sm bg-black/55 " : ""
+                            }${cornerClass}`}
+                          >
+                            {cornerTag}
+                          </span>
+                          <span className="absolute bottom-1 right-1.5 z-10 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-mono tabular-nums text-zinc-200">
+                            {formatDuration(entry.durationSecs)}
+                          </span>
+                        </>
+                      )}
+                    </VideoThumbnail>
                   </button>
 
                   {/* Metadata */}
@@ -198,7 +319,11 @@ export function LibraryView({
                       <span className="text-[15px] font-semibold text-zinc-100 truncate tracking-tight">
                         {entry.channelName}
                       </span>
-                      {entry.isEdited ? (
+                      {entry.isExternal ? (
+                        <span className="text-[11px] px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/30 font-medium">
+                          Bên Ngoài
+                        </span>
+                      ) : entry.isEdited ? (
                         <span className="text-[11px] px-2 py-0.5 rounded-md bg-violet-500/15 text-violet-300 border border-violet-500/25 font-medium">
                           Đã chỉnh sửa
                         </span>
@@ -220,7 +345,7 @@ export function LibraryView({
                       <span>{formatDateTime(entry.startedAt)}</span>
                       <span className="text-zinc-600">•</span>
                       <span className="font-sans text-zinc-500">
-                        {pMeta.label}
+                        {entry.isExternal ? "Video bên ngoài" : pMeta.label}
                       </span>
                     </div>
 
@@ -261,8 +386,8 @@ export function LibraryView({
                   <button
                     type="button"
                     onClick={() => onDelete(entry, true)}
-                    title="Xóa bản ghi và file trên đĩa"
-                    aria-label="Xóa bản ghi và file trên đĩa"
+                    title="Xóa thẻ và xóa file video trên đĩa"
+                    aria-label="Xóa thẻ và xóa file video trên đĩa"
                     className="p-1.5 rounded-lg bg-white/[0.04] border border-white/[0.07] hover:bg-rose-500/15 hover:border-rose-500/30 hover:text-rose-300 text-zinc-500 transition-colors cursor-pointer"
                   >
                     <Trash2 className="w-4 h-4" />
@@ -288,10 +413,14 @@ export function LibraryView({
               <div className="flex items-center gap-2.5 min-w-0">
                 <span
                   className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border shrink-0 ${
-                    platformMeta(playingEntry.platform).badgeClass
+                    playingEntry.isExternal
+                      ? "bg-amber-500/20 text-amber-300 border-amber-500/35"
+                      : platformMeta(playingEntry.platform).badgeClass
                   }`}
                 >
-                  {platformMeta(playingEntry.platform).tag}
+                  {playingEntry.isExternal
+                    ? "NGOÀI"
+                    : platformMeta(playingEntry.platform).tag}
                 </span>
                 <div className="text-sm font-semibold text-zinc-100 truncate">
                   {playingEntry.channelName} — {playingEntry.fileName}
@@ -306,14 +435,48 @@ export function LibraryView({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="bg-black aspect-video w-full">
-              <video
-                src={`http://127.0.0.1:${previewPort}/recordings/${playingEntry.id}`}
-                controls
-                autoPlay
-                muted={discreetMode}
-                className="w-full h-full object-contain"
-              />
+            <div className="relative bg-black aspect-video w-full flex items-center justify-center">
+              {playbackError ? (
+                <div className="p-6 text-center space-y-3 max-w-md">
+                  <div className="text-sm font-medium text-zinc-200">
+                    Trình phát mặc định không hỗ trợ định dạng hoặc codec của file này
+                  </div>
+                  <div className="text-xs text-zinc-400">
+                    Bạn có thể mở video trong trang Chỉnh sửa (có chế độ Proxy mượt) hoặc mở trực tiếp bằng trình phát của Windows.
+                  </div>
+                  <div className="flex items-center justify-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = playingEntry;
+                        setPlayingEntry(null);
+                        onEdit(target);
+                      }}
+                      className="px-3.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-xs font-semibold text-white cursor-pointer"
+                    >
+                      Mở trong Chỉnh sửa
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOpenFolder(playingEntry.id)}
+                      className="px-3.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-xs text-zinc-200 cursor-pointer"
+                    >
+                      Mở thư mục
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <video
+                  src={`http://127.0.0.1:${previewPort}/recordings/${playingEntry.id}`}
+                  controls
+                  autoPlay
+                  preload="auto"
+                  playsInline
+                  muted={discreetMode}
+                  onError={() => setPlaybackError(true)}
+                  className="w-full h-full object-contain"
+                />
+              )}
             </div>
           </div>
         </div>

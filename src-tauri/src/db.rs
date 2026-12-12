@@ -54,7 +54,10 @@ impl Database {
                 status_detail TEXT,
                 current_part INTEGER NOT NULL DEFAULT 0,
                 last_checked_at TEXT,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                avatar_images TEXT NOT NULL DEFAULT '[]',
+                screenshot_enabled_override INTEGER,
+                screenshot_interval_override INTEGER
             );
 
             CREATE TABLE IF NOT EXISTS recordings (
@@ -71,7 +74,8 @@ impl Database {
                 resolution TEXT,
                 started_at TEXT NOT NULL,
                 ended_at TEXT NOT NULL,
-                is_edited INTEGER NOT NULL DEFAULT 0
+                is_edited INTEGER NOT NULL DEFAULT 0,
+                is_external INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS kv_settings (
@@ -102,6 +106,37 @@ impl Database {
             conn.execute("ALTER TABLE channels ADD COLUMN record_mode_override TEXT", [])
                 .map_err(|e| format!("Lỗi nâng cấp schema channels (record_mode_override): {}", e))?;
         }
+        if !cols.iter().any(|c| c == "avatar_images") {
+            conn.execute(
+                "ALTER TABLE channels ADD COLUMN avatar_images TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )
+            .map_err(|e| format!("Lỗi nâng cấp schema channels (avatar_images): {}", e))?;
+        }
+        if !cols.iter().any(|c| c == "screenshot_enabled_override") {
+            conn.execute(
+                "ALTER TABLE channels ADD COLUMN screenshot_enabled_override INTEGER",
+                [],
+            )
+            .map_err(|e| {
+                format!(
+                    "Lỗi nâng cấp schema channels (screenshot_enabled_override): {}",
+                    e
+                )
+            })?;
+        }
+        if !cols.iter().any(|c| c == "screenshot_interval_override") {
+            conn.execute(
+                "ALTER TABLE channels ADD COLUMN screenshot_interval_override INTEGER",
+                [],
+            )
+            .map_err(|e| {
+                format!(
+                    "Lỗi nâng cấp schema channels (screenshot_interval_override): {}",
+                    e
+                )
+            })?;
+        }
 
         // Safe migration for `recordings.is_edited`
         let rec_cols = {
@@ -121,6 +156,13 @@ impl Database {
                 [],
             )
             .map_err(|e| format!("Lỗi nâng cấp schema recordings (is_edited): {}", e))?;
+        }
+        if !rec_cols.iter().any(|c| c == "is_external") {
+            conn.execute(
+                "ALTER TABLE recordings ADD COLUMN is_external INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| format!("Lỗi nâng cấp schema recordings (is_external): {}", e))?;
         }
 
         Ok(())
@@ -171,7 +213,8 @@ impl Database {
         let mut stmt = conn
             .prepare(
                 "SELECT id, url, platform, streamer_slug, display_name, enabled, resolution_override,
-                        engine_override, record_mode_override, status, status_detail, current_part, last_checked_at, created_at
+                        engine_override, record_mode_override, status, status_detail, current_part, last_checked_at, created_at, avatar_images,
+                        screenshot_enabled_override, screenshot_interval_override
                  FROM channels
                  ORDER BY created_at ASC",
             )
@@ -185,6 +228,17 @@ impl Database {
                 let rec_mode_opt: Option<String> = row.get(8)?;
                 let status_str: String = row.get(9)?;
                 let enabled_i: i64 = row.get(5)?;
+                let avatar_json: String = row.get(14).unwrap_or_else(|_| "[]".to_string());
+                let avatar_images: Vec<String> =
+                    serde_json::from_str(&avatar_json).unwrap_or_default();
+                let screenshot_enabled_override: Option<bool> = row
+                    .get::<_, Option<i64>>(15)
+                    .unwrap_or(None)
+                    .map(|v| v != 0);
+                let screenshot_interval_override: Option<u64> = row
+                    .get::<_, Option<i64>>(16)
+                    .unwrap_or(None)
+                    .and_then(|v| if v >= 4 { Some(v as u64) } else { None });
                 let stored_status = ChannelStatus::from_str_lossy(&status_str);
                 let startup_status = if enabled_i == 0 {
                     ChannelStatus::Idle
@@ -222,6 +276,10 @@ impl Database {
                     grace_until: None,
                     last_checked_at: row.get(12)?,
                     created_at: row.get(13)?,
+                    avatar_images,
+                    screenshot_enabled_override,
+                    screenshot_interval_override,
+                    last_screenshot_at: None,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -235,10 +293,17 @@ impl Database {
 
     pub fn upsert_channel(&self, ch: &Channel) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let avatar_json =
+            serde_json::to_string(&ch.avatar_images).unwrap_or_else(|_| "[]".to_string());
+        let screenshot_enabled_int: Option<i64> =
+            ch.screenshot_enabled_override.map(|b| if b { 1 } else { 0 });
+        let screenshot_interval_int: Option<i64> =
+            ch.screenshot_interval_override.map(|v| v as i64);
         conn.execute(
             "INSERT INTO channels (id, url, platform, streamer_slug, display_name, enabled, resolution_override,
-                                   engine_override, record_mode_override, status, status_detail, current_part, last_checked_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                                   engine_override, record_mode_override, status, status_detail, current_part, last_checked_at, created_at, avatar_images,
+                                   screenshot_enabled_override, screenshot_interval_override)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(id) DO UPDATE SET
                 url = excluded.url,
                 platform = excluded.platform,
@@ -251,7 +316,10 @@ impl Database {
                 status = excluded.status,
                 status_detail = excluded.status_detail,
                 current_part = excluded.current_part,
-                last_checked_at = excluded.last_checked_at",
+                last_checked_at = excluded.last_checked_at,
+                avatar_images = excluded.avatar_images,
+                screenshot_enabled_override = excluded.screenshot_enabled_override,
+                screenshot_interval_override = excluded.screenshot_interval_override",
             params![
                 ch.id,
                 ch.url,
@@ -267,6 +335,9 @@ impl Database {
                 ch.current_part,
                 ch.last_checked_at,
                 ch.created_at,
+                avatar_json,
+                screenshot_enabled_int,
+                screenshot_interval_int,
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -285,8 +356,23 @@ impl Database {
         conn.execute(
             "INSERT INTO recordings (id, channel_id, channel_name, platform, streamer_slug,
                                      file_path, file_name, part_number, duration_secs,
-                                     file_size_bytes, resolution, started_at, ended_at, is_edited)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                                     file_size_bytes, resolution, started_at, ended_at, is_edited, is_external)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(id) DO UPDATE SET
+                channel_id = excluded.channel_id,
+                channel_name = excluded.channel_name,
+                platform = excluded.platform,
+                streamer_slug = excluded.streamer_slug,
+                file_path = excluded.file_path,
+                file_name = excluded.file_name,
+                part_number = excluded.part_number,
+                duration_secs = excluded.duration_secs,
+                file_size_bytes = excluded.file_size_bytes,
+                resolution = excluded.resolution,
+                started_at = excluded.started_at,
+                ended_at = excluded.ended_at,
+                is_edited = excluded.is_edited,
+                is_external = excluded.is_external",
             params![
                 rec.id,
                 rec.channel_id,
@@ -302,9 +388,44 @@ impl Database {
                 rec.started_at,
                 rec.ended_at,
                 if rec.is_edited { 1 } else { 0 },
+                if rec.is_external { 1 } else { 0 },
             ],
         )
         .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn update_recording_file_metadata(
+        &self,
+        id: &str,
+        file_size_bytes: u64,
+        duration_secs: Option<u64>,
+        resolution: Option<Option<String>>,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        match (duration_secs, resolution) {
+            (Some(dur), Some(res)) => {
+                conn.execute(
+                    "UPDATE recordings SET file_size_bytes = ?1, duration_secs = ?2, resolution = ?3 WHERE id = ?4",
+                    params![file_size_bytes as i64, dur as i64, res, id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            (Some(dur), None) => {
+                conn.execute(
+                    "UPDATE recordings SET file_size_bytes = ?1, duration_secs = ?2 WHERE id = ?3",
+                    params![file_size_bytes as i64, dur as i64, id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            _ => {
+                conn.execute(
+                    "UPDATE recordings SET file_size_bytes = ?1 WHERE id = ?2",
+                    params![file_size_bytes as i64, id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
         Ok(())
     }
 
@@ -314,7 +435,7 @@ impl Database {
             .prepare(
                 "SELECT id, channel_id, channel_name, platform, streamer_slug,
                         file_path, file_name, part_number, duration_secs,
-                        file_size_bytes, resolution, started_at, ended_at, is_edited
+                        file_size_bytes, resolution, started_at, ended_at, is_edited, is_external
                  FROM recordings
                  ORDER BY started_at DESC",
             )
@@ -324,6 +445,7 @@ impl Database {
             .query_map([], |row| {
                 let platform_str: String = row.get(3)?;
                 let is_edited_i: i64 = row.get(13).unwrap_or(0);
+                let is_external_i: i64 = row.get(14).unwrap_or(0);
                 Ok(RecordingEntry {
                     id: row.get(0)?,
                     channel_id: row.get(1)?,
@@ -339,6 +461,7 @@ impl Database {
                     started_at: row.get(11)?,
                     ended_at: row.get(12)?,
                     is_edited: is_edited_i != 0,
+                    is_external: is_external_i != 0,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -355,12 +478,13 @@ impl Database {
         conn.query_row(
             "SELECT id, channel_id, channel_name, platform, streamer_slug,
                     file_path, file_name, part_number, duration_secs,
-                    file_size_bytes, resolution, started_at, ended_at, is_edited
+                    file_size_bytes, resolution, started_at, ended_at, is_edited, is_external
              FROM recordings WHERE id = ?1",
             params![id],
             |row| {
                 let platform_str: String = row.get(3)?;
                 let is_edited_i: i64 = row.get(13).unwrap_or(0);
+                let is_external_i: i64 = row.get(14).unwrap_or(0);
                 Ok(RecordingEntry {
                     id: row.get(0)?,
                     channel_id: row.get(1)?,
@@ -376,6 +500,7 @@ impl Database {
                     started_at: row.get(11)?,
                     ended_at: row.get(12)?,
                     is_edited: is_edited_i != 0,
+                    is_external: is_external_i != 0,
                 })
             },
         )
@@ -428,12 +553,19 @@ mod tests {
             grace_until: None,
             last_checked_at: None,
             created_at: "2026-12-09T00:00:00Z".into(),
+            avatar_images: vec!["a.jpg".into()],
+            screenshot_enabled_override: Some(false),
+            screenshot_interval_override: Some(30),
+            last_screenshot_at: None,
         };
         db.upsert_channel(&ch).unwrap();
         let list = db.list_channels().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].engine_override, Some(EnginePreference::Streamlink));
         assert_eq!(list[0].record_mode_override, Some(RecordMode::Auto));
+        assert_eq!(list[0].avatar_images, vec!["a.jpg".to_string()]);
+        assert_eq!(list[0].screenshot_enabled_override, Some(false));
+        assert_eq!(list[0].screenshot_interval_override, Some(30));
     }
 
     #[test]
@@ -469,6 +601,8 @@ mod tests {
         assert_eq!(channels.len(), 1);
         assert_eq!(channels[0].engine_override, None);
         assert_eq!(channels[0].record_mode_override, None);
+        assert_eq!(channels[0].screenshot_enabled_override, None);
+        assert_eq!(channels[0].screenshot_interval_override, None);
     }
 
     #[test]
@@ -504,6 +638,9 @@ mod tests {
         assert_eq!(loaded.default_record_mode, RecordMode::AskApproval);
         assert!(!loaded.alert_mask_details);
         assert!(!loaded.alert_sound_enabled);
+        assert!(loaded.live_screenshot_enabled);
+        assert_eq!(loaded.live_screenshot_interval_secs, 15);
+        assert!(!loaded.ghost_mode);
     }
 
     #[test]
@@ -558,9 +695,11 @@ mod tests {
             started_at: "2026-01-02T00:00:00Z".into(),
             ended_at: "2026-01-02T00:01:00Z".into(),
             is_edited: true,
+            is_external: false,
         };
         db.insert_recording(&edited).unwrap();
         let fetched = db.get_recording("rec2").unwrap().unwrap();
         assert!(fetched.is_edited);
+        assert!(!fetched.is_external);
     }
 }

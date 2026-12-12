@@ -81,6 +81,10 @@ export interface Channel {
   graceUntil: string | null;
   lastCheckedAt: string | null;
   createdAt: string;
+  avatarImages: string[];
+  screenshotEnabledOverride: boolean | null;
+  screenshotIntervalOverride: number | null;
+  lastScreenshotAt: string | null;
 }
 
 export interface RecordingEntry {
@@ -98,6 +102,7 @@ export interface RecordingEntry {
   startedAt: string;
   endedAt: string;
   isEdited: boolean;
+  isExternal: boolean;
 }
 
 export interface EditorMediaInfo {
@@ -116,6 +121,11 @@ export interface EditorImageInfo {
   token: string;
   filePath: string;
   fileName: string;
+}
+
+export interface EditorProxyInfo {
+  token: string;
+  filePath: string;
 }
 
 export interface TrimSegment {
@@ -216,11 +226,15 @@ export interface AppSettings {
   maxFolderSizeGb: number;
   minimizeToTray: boolean;
   discreetMode: boolean;
+  ghostMode: boolean;
   autoStart: boolean;
   globalMonitoringPaused: boolean;
   defaultRecordMode: RecordMode;
   alertMaskDetails: boolean;
   alertSoundEnabled: boolean;
+  liveScreenshotEnabled: boolean;
+  liveScreenshotIntervalSecs: number;
+  autoCleanupJunk: boolean;
   ffmpegPathOverride: string | null;
   ytdlpPathOverride: string | null;
   streamlinkPathOverride: string | null;
@@ -247,9 +261,53 @@ export interface BulkAddResult {
   skipped: string[];
 }
 
+export interface RefreshAllResult {
+  queued: number;
+  skipped: number;
+}
+
 export interface AppStateSnapshot {
   channels: Channel[];
   settings: AppSettings;
   previewPort: number;
   engineStatus: EngineStatus;
+}
+
+export type JunkCategoryId =
+  | "proxies"
+  | "editorJobs"
+  | "brokenSessions"
+  | "orphanedAssets";
+
+export interface JunkCategoryReport {
+  id: JunkCategoryId;
+  label: string;
+  description: string;
+  fileCount: number;
+  totalBytes: number;
+}
+
+export interface JunkScanReport {
+  scannedAt: string;
+  categories: JunkCategoryReport[];
+  totalBytes: number;
+  totalFiles: number;
+  activeRecordingsSkipped: number;
+  activeExportSkipped: boolean;
+}
+
+export interface CleanJunkRequest {
+  proxies: boolean;
+  editorJobs: boolean;
+  brokenSessions: boolean;
+  orphanedAssets: boolean;
+}
+
+export interface CleanJunkResult {
+  cleanedAt: string;
+  removedFiles: number;
+  removedDirs: number;
+  freedBytes: number;
+  removedProxyPaths: string[];
+  remaining: JunkScanReport;
 }
