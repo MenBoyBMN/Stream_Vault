@@ -1178,6 +1178,9 @@ export function SettingsView({
                 <option value="firefox">Mozilla Firefox</option>
                 <option value="brave">Brave Browser</option>
               </select>
+              <p className="text-[11px] text-zinc-500 mt-1">
+                Trên Windows, Chrome/Edge/Brave hay khóa Cookie khi đang mở. Nền tảng công khai (Chaturbate...) nên để &quot;Không dùng&quot; hoặc xuất file cookies.txt.
+              </p>
             </div>
 
             <div>

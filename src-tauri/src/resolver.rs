@@ -26,6 +26,17 @@ pub enum ProbeResult {
     Error(String),
 }
 
+pub fn is_browser_cookie_db_error(stderr: &str) -> bool {
+    let lower = stderr.to_lowercase();
+    (lower.contains("could not copy") && lower.contains("cookie database"))
+        || (lower.contains("could not find") && lower.contains("cookies database"))
+        || (lower.contains("failed to decrypt")
+            && (lower.contains("cookie")
+                || lower.contains("dpapi")
+                || lower.contains("app-bound")))
+        || (lower.contains("cookies from browser") && lower.contains("permission"))
+}
+
 pub fn classify_probe_error(stderr: &str) -> ProbeResult {
     let lower = stderr.to_lowercase();
 
@@ -41,7 +52,15 @@ pub fn classify_probe_error(stderr: &str) -> ProbeResult {
         );
     }
 
-    // 2. Login / Cookie required
+    // 2. Browser cookie database locked/encrypted on Windows
+    if is_browser_cookie_db_error(stderr) {
+        return ProbeResult::LoginRequired(
+            "Không đọc được Cookie trình duyệt (Chrome/Edge đang mở và khóa file). Hãy tắt chọn Cookie trình duyệt hoặc dùng file cookies.txt"
+                .to_string(),
+        );
+    }
+
+    // 3. Login / Cookie required
     if lower.contains("login required")
         || lower.contains("sign in to confirm")
         || lower.contains("members-only")
@@ -56,18 +75,26 @@ pub fn classify_probe_error(stderr: &str) -> ProbeResult {
         );
     }
 
-    // 3. Rate-limit / Cloudflare / bot challenge -> never attempt bypass, report cleanly
+    // 4. Rate-limit / Cloudflare / bot challenge -> never attempt bypass, report cleanly
     if lower.contains("429")
         || lower.contains("too many requests")
         || lower.contains("cloudflare")
         || lower.contains("captcha")
         || lower.contains("challenge")
-        || lower.contains("http error 403")
+    {
+        return ProbeResult::RateLimited(
+            "Bị giới hạn tốc độ (429) hoặc yêu cầu xác minh từ nền tảng".to_string(),
+        );
+    }
+
+    // 5. HTTP 403 / CDN access denied -> back off (300s) with accurate explanation
+    if lower.contains("http error 403")
+        || lower.contains("403 forbidden")
         || lower.contains("access denied")
         || lower.contains("blocked")
     {
         return ProbeResult::RateLimited(
-            "Bị giới hạn tốc độ hoặc yêu cầu xác minh từ nền tảng".to_string(),
+            "Nền tảng hoặc CDN từ chối truy cập (403 Forbidden — kiểm tra VPN/WARP, Proxy hoặc cập nhật yt-dlp)".to_string(),
         );
     }
 
@@ -143,6 +170,34 @@ fn merge_headers(top: &HashMap<String, String>, fmt: &Value) -> HashMap<String, 
     headers
 }
 
+fn ensure_header_if_absent(headers: &mut HashMap<String, String>, name: &str, value: &str) {
+    if !headers.keys().any(|k| k.eq_ignore_ascii_case(name)) {
+        headers.insert(name.to_string(), value.to_string());
+    }
+}
+
+fn ensure_platform_stream_headers(platform: Platform, headers: &mut HashMap<String, String>) {
+    if platform == Platform::Chaturbate {
+        ensure_header_if_absent(headers, "Origin", "https://chaturbate.com");
+        ensure_header_if_absent(headers, "Referer", "https://chaturbate.com/");
+    }
+}
+
+fn platform_origin_referer(channel: &Channel) -> Option<(String, String)> {
+    if channel.platform != Platform::Chaturbate {
+        return None;
+    }
+    let origin = reqwest::Url::parse(&channel.url)
+        .ok()
+        .and_then(|parsed| {
+            let host = parsed.host_str()?;
+            Some(format!("{}://{}", parsed.scheme(), host))
+        })
+        .unwrap_or_else(|| "https://chaturbate.com".to_string());
+    let referer = format!("{}/", origin);
+    Some((origin, referer))
+}
+
 fn is_h264_codec(vcodec: &str) -> bool {
     let lower = vcodec.to_lowercase();
     lower.starts_with("avc") || lower.contains("h264") || lower.contains("h.264")
@@ -207,11 +262,15 @@ pub fn select_best_stream_from_json(
                 ) {
                     if !v_url.trim().is_empty() && !a_url.trim().is_empty() {
                         let h = v.get("height").and_then(Value::as_u64).map(|x| x as u32);
+                        let mut v_headers = merge_headers(&top_headers, v);
+                        let mut a_headers = merge_headers(&top_headers, a);
+                        ensure_platform_stream_headers(platform, &mut v_headers);
+                        ensure_platform_stream_headers(platform, &mut a_headers);
                         return Ok(ResolvedStream {
                             stream_url: v_url.to_string(),
-                            http_headers: merge_headers(&top_headers, v),
+                            http_headers: v_headers,
                             audio_url: Some(a_url.to_string()),
-                            audio_headers: merge_headers(&top_headers, a),
+                            audio_headers: a_headers,
                             resolution_label: h.map(|x| format!("{}p", x)),
                             height: h,
                         });
@@ -223,9 +282,11 @@ pub fn select_best_stream_from_json(
             if let Some(url) = item.get("url").and_then(Value::as_str) {
                 if !url.trim().is_empty() {
                     let h = item.get("height").and_then(Value::as_u64).map(|x| x as u32);
+                    let mut headers = merge_headers(&top_headers, item);
+                    ensure_platform_stream_headers(platform, &mut headers);
                     return Ok(ResolvedStream {
                         stream_url: url.to_string(),
-                        http_headers: merge_headers(&top_headers, item),
+                        http_headers: headers,
                         audio_url: None,
                         audio_headers: HashMap::new(),
                         resolution_label: h.map(|x| format!("{}p", x)),
@@ -369,7 +430,7 @@ pub fn select_best_stream_from_json(
             within_cap[0]
         };
 
-        let (audio_url, audio_headers) = if !chosen.has_muxed_audio {
+        let (audio_url, mut audio_headers) = if !chosen.has_muxed_audio {
             if let Some(best_a) = audio_candidates.first() {
                 (Some(best_a.url.to_string()), best_a.headers.clone())
             } else {
@@ -379,6 +440,12 @@ pub fn select_best_stream_from_json(
             (None, HashMap::new())
         };
 
+        let mut video_headers = chosen.headers.clone();
+        ensure_platform_stream_headers(platform, &mut video_headers);
+        if audio_url.is_some() {
+            ensure_platform_stream_headers(platform, &mut audio_headers);
+        }
+
         let label = if chosen.height > 0 {
             Some(format!("{}p", chosen.height))
         } else {
@@ -387,7 +454,7 @@ pub fn select_best_stream_from_json(
 
         return Ok(ResolvedStream {
             stream_url: chosen.url.to_string(),
-            http_headers: chosen.headers.clone(),
+            http_headers: video_headers,
             audio_url,
             audio_headers,
             resolution_label: label,
@@ -406,9 +473,11 @@ pub fn select_best_stream_from_json(
                 .get("height")
                 .and_then(Value::as_u64)
                 .map(|v| v as u32);
+            let mut headers = top_headers;
+            ensure_platform_stream_headers(platform, &mut headers);
             return Ok(ResolvedStream {
                 stream_url: url.to_string(),
-                http_headers: top_headers,
+                http_headers: headers,
                 audio_url: None,
                 audio_headers: HashMap::new(),
                 resolution_label: h.map(|v| format!("{}p", v)),
@@ -429,84 +498,152 @@ pub fn streamlink_quality_chain(max_height: u32) -> &'static str {
     }
 }
 
-async fn probe_via_ytdlp(
-    ytdlp_path: &Path,
+enum YtdlpAttemptError {
+    Stderr(String),
+    Message(String),
+}
+
+fn build_ytdlp_probe_args(
     channel: &Channel,
     max_height: u32,
     platform_cfg: Option<&PlatformConfig>,
-) -> ProbeResult {
+    allow_browser_cookies: bool,
+) -> (Vec<String>, bool) {
     // Prefer H.264 (avc) within cap for maximum hls.js & MP4 compatibility, falling back gracefully
     let format_spec = format!(
         "bv*[height<={0}][vcodec^=avc]+ba/bv*[height<={0}]+ba/b[height<={0}][vcodec^=avc]/b[height<={0}]/best[height<={0}]/best",
         max_height
     );
 
-    let mut cmd = tokio::process::Command::new(ytdlp_path);
-    cmd.arg("--dump-single-json")
-        .arg("--no-playlist")
-        .arg("--no-warnings")
-        .arg("--socket-timeout")
-        .arg("15")
-        .arg("-f")
-        .arg(&format_spec);
+    let mut args = vec![
+        "--dump-single-json".to_string(),
+        "--no-playlist".to_string(),
+        "--no-warnings".to_string(),
+        "--socket-timeout".to_string(),
+        "15".to_string(),
+        "-f".to_string(),
+        format_spec,
+    ];
 
     let use_impersonate = platform_cfg
         .map(|c| c.impersonate_browser)
         .unwrap_or_else(|| channel.platform.default_impersonate());
     if use_impersonate {
-        cmd.arg("--impersonate").arg("chrome");
+        args.push("--impersonate".to_string());
+        args.push("chrome".to_string());
     }
 
+    if let Some((origin, referer)) = platform_origin_referer(channel) {
+        args.push("--add-headers".to_string());
+        args.push(format!("Origin:{}", origin));
+        args.push("--add-headers".to_string());
+        args.push(format!("Referer:{}", referer));
+    }
+
+    let mut used_browser_cookies = false;
     if let Some(cfg) = platform_cfg {
         let mut applied_cookie_file = false;
         if let Some(ref cookies) = cfg.cookies_path {
             let trimmed = cookies.trim();
             if !trimmed.is_empty() && Path::new(trimmed).is_file() {
-                cmd.arg("--cookies").arg(trimmed);
+                args.push("--cookies".to_string());
+                args.push(trimmed.to_string());
                 applied_cookie_file = true;
             }
         }
-        if !applied_cookie_file {
+        if !applied_cookie_file && allow_browser_cookies {
             if let Some(ref browser) = cfg.cookies_from_browser {
                 let b = browser.trim().to_lowercase();
                 if matches!(b.as_str(), "chrome" | "edge" | "firefox" | "brave") {
-                    cmd.arg("--cookies-from-browser").arg(&b);
+                    args.push("--cookies-from-browser".to_string());
+                    args.push(b);
+                    used_browser_cookies = true;
                 }
             }
         }
         if let Some(ref proxy) = cfg.proxy_url {
             let trimmed = proxy.trim();
             if !trimmed.is_empty() {
-                cmd.arg("--proxy").arg(trimmed);
+                args.push("--proxy".to_string());
+                args.push(trimmed.to_string());
             }
         }
     }
 
-    cmd.arg(&channel.url);
+    args.push(channel.url.clone());
+    (args, used_browser_cookies)
+}
+
+async fn execute_ytdlp_probe(ytdlp_path: &Path, args: &[String]) -> Result<Value, YtdlpAttemptError> {
+    let mut cmd = tokio::process::Command::new(ytdlp_path);
+    cmd.args(args);
     apply_no_window_tokio(&mut cmd);
 
     let output = match tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await
     {
         Ok(Ok(out)) => out,
-        Ok(Err(e)) => return ProbeResult::Error(format!("Không chạy được yt-dlp: {}", e)),
-        Err(_) => return ProbeResult::Error("Quá thời gian kiểm tra kênh (30s)".to_string()),
+        Ok(Err(e)) => {
+            return Err(YtdlpAttemptError::Message(format!(
+                "Không chạy được yt-dlp: {}",
+                e
+            )));
+        }
+        Err(_) => {
+            return Err(YtdlpAttemptError::Message(
+                "Quá thời gian kiểm tra kênh (30s)".to_string(),
+            ));
+        }
     };
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return classify_probe_error(&stderr);
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        return Err(YtdlpAttemptError::Stderr(stderr));
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let json: Value = match serde_json::from_str(&stdout) {
-        Ok(v) => v,
-        Err(e) => return ProbeResult::Error(format!("Lỗi phân tích JSON luồng: {}", e)),
-    };
+    serde_json::from_str(&stdout)
+        .map_err(|e| YtdlpAttemptError::Message(format!("Lỗi phân tích JSON luồng: {}", e)))
+}
 
-    match select_best_stream_from_json(&json, channel.platform, max_height) {
+fn json_to_probe_result(json: &Value, platform: Platform, max_height: u32) -> ProbeResult {
+    match select_best_stream_from_json(json, platform, max_height) {
         Ok(stream) => ProbeResult::Live(stream),
         Err(msg) if msg == "__OFFLINE__" => ProbeResult::Offline,
         Err(msg) => ProbeResult::Error(msg),
+    }
+}
+
+async fn probe_via_ytdlp(
+    ytdlp_path: &Path,
+    channel: &Channel,
+    max_height: u32,
+    platform_cfg: Option<&PlatformConfig>,
+) -> ProbeResult {
+    let (args, used_browser_cookies) =
+        build_ytdlp_probe_args(channel, max_height, platform_cfg, true);
+
+    match execute_ytdlp_probe(ytdlp_path, &args).await {
+        Ok(json) => json_to_probe_result(&json, channel.platform, max_height),
+        Err(YtdlpAttemptError::Message(msg)) => ProbeResult::Error(msg),
+        Err(YtdlpAttemptError::Stderr(stderr)) => {
+            if used_browser_cookies && is_browser_cookie_db_error(&stderr) {
+                let (retry_args, _) =
+                    build_ytdlp_probe_args(channel, max_height, platform_cfg, false);
+                return match execute_ytdlp_probe(ytdlp_path, &retry_args).await {
+                    Ok(json) => json_to_probe_result(&json, channel.platform, max_height),
+                    Err(YtdlpAttemptError::Message(msg)) => ProbeResult::Error(msg),
+                    Err(YtdlpAttemptError::Stderr(retry_stderr)) => {
+                        match classify_probe_error(&retry_stderr) {
+                            ProbeResult::LoginRequired(_) => ProbeResult::LoginRequired(
+                                "Trình duyệt đang khóa file Cookie — hãy đóng trình duyệt hoặc dùng file cookies.txt trong Cài đặt".to_string(),
+                            ),
+                            other => other,
+                        }
+                    }
+                };
+            }
+            classify_probe_error(&stderr)
+        }
     }
 }
 
@@ -662,16 +799,83 @@ mod tests {
         ));
         assert!(matches!(
             classify_probe_error("ERROR: HTTP Error 429: Too Many Requests / Cloudflare challenge"),
-            ProbeResult::RateLimited(_)
+            ProbeResult::RateLimited(ref m) if m.contains("429")
+        ));
+        assert!(matches!(
+            classify_probe_error("ERROR: [Chaturbate] uwuxo: Failed to download m3u8 information: HTTP Error 403: Forbidden"),
+            ProbeResult::RateLimited(ref m) if m.contains("403")
         ));
         assert!(matches!(
             classify_probe_error("ERROR: [TikTok] Login required. Use --cookies-from-browser"),
             ProbeResult::LoginRequired(_)
         ));
         assert!(matches!(
+            classify_probe_error("ERROR: Could not copy Chrome cookie database. See https://github.com/yt-dlp/yt-dlp/issues/7271 for more info"),
+            ProbeResult::LoginRequired(ref m) if m.contains("Cookie")
+        ));
+        assert!(matches!(
             classify_probe_error("ERROR: This stream is not available in your country"),
             ProbeResult::GeoBlocked(_)
         ));
+    }
+
+    #[test]
+    fn chaturbate_probe_args_include_origin_and_referer_and_cookie_fallback() {
+        let ch = Channel {
+            id: "1".into(),
+            url: "https://chaturbate.com/uwuxo/".into(),
+            platform: Platform::Chaturbate,
+            streamer_slug: "uwuxo".into(),
+            display_name: "uwuxo".into(),
+            enabled: true,
+            resolution_override: None,
+            engine_override: None,
+            record_mode_override: None,
+            status: crate::models::ChannelStatus::Monitoring,
+            status_detail: None,
+            active_session_id: None,
+            current_part: 0,
+            recording_started_at: None,
+            live_detected_at: None,
+            recorded_bytes: 0,
+            recorded_duration_secs: 0,
+            resolved_resolution: None,
+            grace_until: None,
+            last_checked_at: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            avatar_images: Vec::new(),
+            screenshot_enabled_override: None,
+            screenshot_interval_override: None,
+            last_screenshot_at: None,
+        };
+        let mut cfg = PlatformConfig::default_for(Platform::Chaturbate);
+        cfg.cookies_from_browser = Some("chrome".into());
+
+        let (args_with_cookies, used) = build_ytdlp_probe_args(&ch, 1080, Some(&cfg), true);
+        assert!(used);
+        assert!(args_with_cookies.contains(&"Origin:https://chaturbate.com".to_string()));
+        assert!(args_with_cookies.contains(&"Referer:https://chaturbate.com/".to_string()));
+        assert!(args_with_cookies.contains(&"--cookies-from-browser".to_string()));
+
+        let (args_without_cookies, used_no) = build_ytdlp_probe_args(&ch, 1080, Some(&cfg), false);
+        assert!(!used_no);
+        assert!(!args_without_cookies.contains(&"--cookies-from-browser".to_string()));
+    }
+
+    #[test]
+    fn injects_chaturbate_origin_referer_into_resolved_stream_if_missing() {
+        let sample = json!({
+            "is_live": true,
+            "requested_formats": [
+                { "format_id": "5", "url": "https://edge1.live.mmcdn.com/v.m3u8", "height": 1080, "vcodec": "avc1", "acodec": "none" },
+                { "format_id": "a", "url": "https://edge1.live.mmcdn.com/a.m3u8", "vcodec": "none", "acodec": "mp4a" }
+            ]
+        });
+        let res = select_best_stream_from_json(&sample, Platform::Chaturbate, 1080).unwrap();
+        assert_eq!(res.http_headers.get("Origin").map(String::as_str), Some("https://chaturbate.com"));
+        assert_eq!(res.http_headers.get("Referer").map(String::as_str), Some("https://chaturbate.com/"));
+        assert_eq!(res.audio_headers.get("Origin").map(String::as_str), Some("https://chaturbate.com"));
+        assert_eq!(res.audio_headers.get("Referer").map(String::as_str), Some("https://chaturbate.com/"));
     }
 
     #[test]
