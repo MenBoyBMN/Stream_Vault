@@ -8,6 +8,7 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
+import { useEscapeKey } from "../hooks/useEscapeKey";
 import { formatBytes, formatDuration, statusMeta } from "../lib/format";
 import type { Channel } from "../types";
 
@@ -31,19 +32,17 @@ export function PreviewModal({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const [muted, setMuted] = useState(discreetMode);
+  const mutedRef = useRef(muted);
   const [behindLiveSecs, setBehindLiveSecs] = useState(0);
   const [loadingMsg, setLoadingMsg] = useState<string | null>(
     "Đang khởi tạo bộ đệm phát (4–8 giây đầu)..."
   );
 
   useEffect(() => {
-    if (!channel) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [channel, onClose]);
+    mutedRef.current = muted;
+  }, [muted]);
+
+  useEscapeKey(channel !== null, onClose);
 
   useEffect(() => {
     setMuted(discreetMode);
@@ -55,11 +54,15 @@ export function PreviewModal({
     const video = videoRef.current;
     if (!video) return;
 
-    const src = `http://127.0.0.1:${previewPort}/live/${channel.activeSessionId}/index.m3u8`;
+    const src = `http://127.0.0.1:${previewPort}/live/${encodeURIComponent(channel.activeSessionId)}/index.m3u8`;
     setLoadingMsg("Đang nạp phân đoạn video vừa quay...");
 
     let cancelled = false;
     let retryTimer: number | null = null;
+    let networkRetries = 0;
+    let mediaRecoveries = 0;
+    const MAX_NETWORK_RETRIES = 15;
+    const MAX_MEDIA_RECOVERIES = 5;
 
     const attachHls = () => {
       if (cancelled || !videoRef.current) return;
@@ -83,28 +86,55 @@ export function PreviewModal({
         hlsRef.current = hls;
 
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          networkRetries = 0;
+          mediaRecoveries = 0;
           setLoadingMsg(null);
           if (videoRef.current) {
-            videoRef.current.muted = muted;
+            videoRef.current.muted = mutedRef.current;
             videoRef.current.play().catch(() => {});
           }
         });
 
         hls.on(Hls.Events.FRAG_BUFFERED, () => {
+          networkRetries = 0;
           setLoadingMsg(null);
         });
 
         hls.on(Hls.Events.ERROR, (_evt, data) => {
           if (data.fatal) {
             if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-              setLoadingMsg("Đang chờ phân đoạn đầu tiên được ghi xuống đĩa...");
+              if (networkRetries >= MAX_NETWORK_RETRIES) {
+                setLoadingMsg(
+                  "Không thể tải luồng xem trước sau nhiều lần thử."
+                );
+                hls.destroy();
+                if (hlsRef.current === hls) hlsRef.current = null;
+                return;
+              }
+              networkRetries += 1;
+              setLoadingMsg(
+                `Đang chờ phân đoạn video (${networkRetries}/${MAX_NETWORK_RETRIES})...`
+              );
+              if (retryTimer !== null) {
+                window.clearTimeout(retryTimer);
+              }
               retryTimer = window.setTimeout(() => {
+                retryTimer = null;
                 if (!cancelled) {
                   hls.loadSource(src);
                 }
               }, 1500);
             } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+              if (mediaRecoveries >= MAX_MEDIA_RECOVERIES) {
+                setLoadingMsg("Luồng video gặp lỗi giải mã không thể phục hồi.");
+                hls.destroy();
+                if (hlsRef.current === hls) hlsRef.current = null;
+                return;
+              }
+              mediaRecoveries += 1;
               hls.recoverMediaError();
+            } else {
+              setLoadingMsg("Không thể phát luồng xem trước.");
             }
           }
         });
@@ -113,7 +143,7 @@ export function PreviewModal({
         hls.attachMedia(video);
       } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
         video.src = src;
-        video.muted = muted;
+        video.muted = mutedRef.current;
         video.play().catch(() => {});
         setLoadingMsg(null);
       }
@@ -128,6 +158,9 @@ export function PreviewModal({
         hlsRef.current.destroy();
         hlsRef.current = null;
       }
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
     };
   }, [channel?.activeSessionId, previewPort]);
 

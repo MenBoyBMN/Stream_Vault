@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   AlertCircle,
@@ -13,7 +13,8 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../lib/api";
-import { engineLabel, platformMeta } from "../lib/format";
+import { useEscapeKey } from "../hooks/useEscapeKey";
+import { engineLabel, formatError, platformMeta } from "../lib/format";
 import type {
   Channel,
   ChannelImportPreview,
@@ -42,25 +43,49 @@ export function ExportChannelsModal({
     type: "ok" | "err";
     text: string;
   } | null>(null);
+  const wasOpenRef = useRef(false);
+  const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    if (!open) return;
-    setSelectedIds(new Set(channels.map((c) => c.id)));
-    setSearch("");
-    setPlatformFilter("all");
-    setIncludeAvatars(false);
-    setCopied(false);
-    setFeedback(null);
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true;
+      setSelectedIds(new Set(channels.map((c) => c.id)));
+      setSearch("");
+      setPlatformFilter("all");
+      setIncludeAvatars(false);
+      setCopied(false);
+      setFeedback(null);
+      return;
+    }
+    const validIds = new Set(channels.map((c) => c.id));
+    setSelectedIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
   }, [open, channels]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  const exportTitleId = useId();
+  useEscapeKey(open, onClose);
 
   const presentPlatforms = useMemo(
     () => Array.from(new Set(channels.map((c) => c.platform))),
@@ -116,11 +141,17 @@ export function ExportChannelsModal({
       return;
     }
     const today = new Date().toISOString().slice(0, 10);
-    const chosenPath = await saveDialog({
-      defaultPath: `streamvault-channels-${today}.json`,
-      filters: [{ name: "StreamVault Channels JSON", extensions: ["json"] }],
-      title: "Lưu file chia sẻ danh sách kênh",
-    });
+    let chosenPath: string | string[] | null;
+    try {
+      chosenPath = await saveDialog({
+        defaultPath: `streamvault-channels-${today}.json`,
+        filters: [{ name: "StreamVault Channels JSON", extensions: ["json"] }],
+        title: "Lưu file chia sẻ danh sách kênh",
+      });
+    } catch (err) {
+      setFeedback({ type: "err", text: formatError(err) });
+      return;
+    }
     if (typeof chosenPath !== "string" || !chosenPath.trim()) return;
 
     setBusy(true);
@@ -161,7 +192,13 @@ export function ExportChannelsModal({
         type: "ok",
         text: `Đã copy mã chia sẻ gồm ${ids.length} kênh vào clipboard.`,
       });
-      setTimeout(() => setCopied(false), 2500);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 2500);
     } catch (err) {
       setFeedback({
         type: "err",
@@ -178,6 +215,9 @@ export function ExportChannelsModal({
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={exportTitleId}
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-2xl max-h-[88vh] rounded-2xl bg-[#10141D] border border-white/[0.1] shadow-2xl flex flex-col overflow-hidden"
       >
@@ -187,7 +227,7 @@ export function ExportChannelsModal({
               <Download className="w-4 h-4" />
             </div>
             <div>
-              <h2 className="text-sm font-semibold text-zinc-100">
+              <h2 id={exportTitleId} className="text-sm font-semibold text-zinc-100">
                 Xuất danh sách kênh để chia sẻ
               </h2>
               <p className="text-[11px] text-zinc-400">
@@ -198,6 +238,7 @@ export function ExportChannelsModal({
           <button
             type="button"
             onClick={onClose}
+            aria-label="Đóng cửa sổ xuất danh sách kênh"
             className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.07] cursor-pointer"
           >
             <X className="w-4 h-4" />
@@ -406,14 +447,8 @@ export function ImportChannelsModal({
     setResult(null);
   }, [open]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  const importTitleId = useId();
+  useEscapeKey(open, onClose);
 
   if (!open) return null;
 
@@ -425,14 +460,20 @@ export function ImportChannelsModal({
   };
 
   const handlePickFile = async () => {
-    const selected = await openDialog({
-      directory: false,
-      multiple: false,
-      filters: [
-        { name: "StreamVault Channels / Text", extensions: ["json", "txt"] },
-      ],
-      title: "Chọn file chia sẻ danh sách kênh",
-    });
+    let selected: string | string[] | null;
+    try {
+      selected = await openDialog({
+        directory: false,
+        multiple: false,
+        filters: [
+          { name: "StreamVault Channels / Text", extensions: ["json", "txt"] },
+        ],
+        title: "Chọn file chia sẻ danh sách kênh",
+      });
+    } catch (err) {
+      setError(formatError(err));
+      return;
+    }
     if (typeof selected !== "string" || !selected.trim()) return;
 
     setLoadingPreview(true);
@@ -516,6 +557,9 @@ export function ImportChannelsModal({
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={importTitleId}
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-2xl max-h-[88vh] rounded-2xl bg-[#10141D] border border-white/[0.1] shadow-2xl flex flex-col overflow-hidden"
       >
@@ -525,7 +569,7 @@ export function ImportChannelsModal({
               <Upload className="w-4 h-4" />
             </div>
             <div>
-              <h2 className="text-sm font-semibold text-zinc-100">
+              <h2 id={importTitleId} className="text-sm font-semibold text-zinc-100">
                 Nạp danh sách kênh được chia sẻ
               </h2>
               <p className="text-[11px] text-zinc-400">
@@ -536,6 +580,7 @@ export function ImportChannelsModal({
           <button
             type="button"
             onClick={onClose}
+            aria-label="Đóng cửa sổ nạp danh sách kênh"
             className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.07] cursor-pointer"
           >
             <X className="w-4 h-4" />

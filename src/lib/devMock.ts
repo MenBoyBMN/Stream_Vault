@@ -10,6 +10,7 @@ import type {
   EditorMediaInfo,
   ImportPreviewItem,
   JunkScanReport,
+  NetworkDiagnosticReport,
   Platform,
   PlatformSpec,
   RecordingEntry,
@@ -35,6 +36,7 @@ const MOCK_STATE: AppStateSnapshot = {
     ffmpegAvailable: true,
     ffmpegPath: "C:\\ffmpeg\\bin\\ffmpeg.exe",
     ffmpegVersion: "7.1",
+    ffprobeAvailable: true,
     ytdlpAvailable: true,
     ytdlpPath: "C:\\Users\\Admin\\AppData\\Roaming\\com.streamvault.desktop\\tools\\yt-dlp.exe",
     ytdlpVersion: "2026.11.18",
@@ -67,6 +69,10 @@ const MOCK_STATE: AppStateSnapshot = {
     ffmpegPathOverride: null,
     ytdlpPathOverride: null,
     streamlinkPathOverride: null,
+    globalProxyUrl: null,
+    adultProxyUrl: null,
+    forceIpv4: true,
+    useSystemProxy: true,
     platforms: emptyPlatMap,
   },
   channels: [
@@ -403,7 +409,7 @@ export function mockExportChannelsBundle(channelIds: string[]): string {
 
 export function mockPreviewChannelsImport(source: string): ChannelImportPreview {
   const trimmed = source.trim();
-  let urls: { url: string; displayName?: string }[] = [];
+  let urls: { url: string; displayName?: string }[];
   try {
     const parsed = JSON.parse(trimmed);
     const list = Array.isArray(parsed) ? parsed : parsed?.channels ?? [];
@@ -463,4 +469,34 @@ export function mockImportChannelsBundle(
     : 0;
   const skippedCount = items.length - addedCount - updatedCount;
   return { addedCount, updatedCount, skippedCount, errors: [] };
+}
+
+export function getMockNetworkDiagnostics(): Promise<NetworkDiagnosticReport> {
+  return Promise.resolve({
+    checkedAt: nowIso(),
+    effectiveProxy: null,
+    systemProxy: null,
+    forceIpv4: true,
+    summary: "Tất cả 5/5 nền tảng 18+ đều thông suốt.",
+    results: [
+      {
+        platform: "chaturbate",
+        label: "Chaturbate",
+        url: "https://chaturbate.com/",
+        status: "ok",
+        httpStatus: 200,
+        latencyMs: 145,
+        detail: "Kết nối thông suốt (HTTP 200)",
+      },
+      {
+        platform: "stripchat",
+        label: "Stripchat",
+        url: "https://stripchat.com/",
+        status: "ok",
+        httpStatus: 200,
+        latencyMs: 170,
+        detail: "Kết nối thông suốt (HTTP 200)",
+      },
+    ],
+  });
 }

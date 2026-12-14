@@ -104,6 +104,21 @@ fn host_matches(host: &str, domain: &str) -> bool {
     host == domain || host.ends_with(&format!(".{}", domain))
 }
 
+fn is_bongacams_mirror(host: &str) -> bool {
+    if host_matches(host, "bongacams.com")
+        || host_matches(host, "bongacams.net")
+        || host_matches(host, "bongacams.org")
+        || host_matches(host, "bongacams.live")
+    {
+        return true;
+    }
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^(?:[a-z0-9-]+\.)?bongacams\d+\.(?:com|net|org)$").expect("valid regex")
+    })
+    .is_match(host)
+}
+
 pub fn parse_channel_url(raw_url: &str) -> Result<ParsedChannel, String> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
@@ -122,8 +137,7 @@ pub fn parse_channel_url(raw_url: &str) -> Result<ParsedChannel, String> {
             .next()
             .unwrap_or("")
             .split('/')
-            .filter(|s| !s.is_empty())
-            .last()
+            .rfind(|s| !s.is_empty())
             .unwrap_or("direct_stream");
         let slug = sanitize_filename_segment(seg);
         return Ok(ParsedChannel {
@@ -179,7 +193,10 @@ pub fn parse_channel_url(raw_url: &str) -> Result<ParsedChannel, String> {
     }
 
     // 1. Chaturbate
-    if host_matches(&host, "chaturbate.com") || host_matches(&host, "chaturbate.eu") {
+    if host_matches(&host, "chaturbate.com")
+        || host_matches(&host, "chaturbate.eu")
+        || host_matches(&host, "chaturbate.org")
+    {
         let username = match segments.as_slice() {
             ["p", user, ..] | ["b", user, ..] => *user,
             [user, ..] => *user,
@@ -207,8 +224,13 @@ pub fn parse_channel_url(raw_url: &str) -> Result<ParsedChannel, String> {
         });
     }
 
-    // 2. Stripchat
-    if host_matches(&host, "stripchat.com") {
+    // 2. Stripchat (including official mirrors)
+    if host_matches(&host, "stripchat.com")
+        || host_matches(&host, "stripchat.global")
+        || host_matches(&host, "stripchatgirls.com")
+        || host_matches(&host, "stripchat.live")
+        || host_matches(&host, "xhamsterlive.com")
+    {
         let user = segments
             .first()
             .copied()
@@ -222,8 +244,8 @@ pub fn parse_channel_url(raw_url: &str) -> Result<ParsedChannel, String> {
         });
     }
 
-    // 3. BongaCams
-    if host_matches(&host, "bongacams.com") || host_matches(&host, "bongacams.net") {
+    // 3. BongaCams (including regional & numbered mirrors)
+    if is_bongacams_mirror(&host) {
         let user = segments
             .first()
             .copied()
@@ -238,7 +260,10 @@ pub fn parse_channel_url(raw_url: &str) -> Result<ParsedChannel, String> {
     }
 
     // 4. CAM4
-    if host_matches(&host, "cam4.com") {
+    if host_matches(&host, "cam4.com")
+        || host_matches(&host, "cam4.eu")
+        || host_matches(&host, "cam4.org")
+    {
         let user = segments
             .first()
             .copied()
@@ -685,6 +710,22 @@ mod tests {
         let bc = parse_channel_url("https://bongacams.com/Mia_Cam").unwrap();
         assert_eq!(bc.platform, Platform::BongaCams);
         assert_eq!(bc.streamer_slug, "mia_cam");
+
+        let sc_mirror = parse_channel_url("https://vi.stripchat.global/LunaStar").unwrap();
+        assert_eq!(sc_mirror.platform, Platform::Stripchat);
+        assert_eq!(sc_mirror.normalized_url, "https://stripchat.com/lunastar");
+
+        let xhl = parse_channel_url("https://xhamsterlive.com/VeraLive").unwrap();
+        assert_eq!(xhl.platform, Platform::Stripchat);
+        assert_eq!(xhl.normalized_url, "https://stripchat.com/veralive");
+
+        let bc_num = parse_channel_url("https://vi.bongacams12.com/NinaHot").unwrap();
+        assert_eq!(bc_num.platform, Platform::BongaCams);
+        assert_eq!(bc_num.normalized_url, "https://bongacams.com/ninahot");
+
+        let c4_eu = parse_channel_url("https://cam4.eu/AlexCam").unwrap();
+        assert_eq!(c4_eu.platform, Platform::Cam4);
+        assert_eq!(c4_eu.normalized_url, "https://www.cam4.com/alexcam");
     }
 
     #[test]

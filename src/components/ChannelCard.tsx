@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import {
   Camera,
   CameraOff,
@@ -82,7 +82,7 @@ function formatSnapTime(iso: string | null): string {
   });
 }
 
-export function ChannelCard({
+export const ChannelCard = memo(function ChannelCard({
   channel,
   previewPort,
   defaultResolution,
@@ -192,7 +192,11 @@ export function ChannelCard({
   const saveRename = async () => {
     const trimmed = draftName.trim();
     if (trimmed && trimmed !== channel.displayName) {
-      await onRename(channel, trimmed);
+      try {
+        await onRename(channel, trimmed);
+      } catch {
+        return;
+      }
     }
     setEditingName(false);
   };
@@ -655,6 +659,7 @@ export function ChannelCard({
             <SlidersHorizontal className="w-3 h-3 shrink-0" aria-hidden="true" />
             <select
               title="Chế độ khi phát hiện livestream"
+              aria-label="Chế độ khi phát hiện livestream"
               value={channel.recordModeOverride ?? ""}
               onChange={(e) =>
                 onChangeRecordMode(
@@ -674,6 +679,7 @@ export function ChannelCard({
             <Cpu className="w-3 h-3 shrink-0" aria-hidden="true" />
             <select
               title="Engine bắt luồng"
+              aria-label="Engine bắt luồng"
               value={channel.engineOverride ?? ""}
               onChange={(e) =>
                 onChangeEngine(
@@ -692,6 +698,7 @@ export function ChannelCard({
 
           <select
             title="Giới hạn độ phân giải"
+            aria-label="Giới hạn độ phân giải"
             value={channel.resolutionOverride ?? ""}
             onChange={(e) =>
               onChangeResolution(
@@ -752,6 +759,7 @@ export function ChannelCard({
                     min={4}
                     max={3600}
                     autoFocus
+                    aria-label="Số giây chu kỳ chụp ảnh"
                     value={customIntervalDraft}
                     onChange={(e) => setCustomIntervalDraft(e.target.value)}
                     onKeyDown={(e) => {
@@ -769,6 +777,7 @@ export function ChannelCard({
                     type="button"
                     onClick={commitCustomInterval}
                     title="Áp dụng chu kỳ chụp"
+                    aria-label="Áp dụng chu kỳ chụp"
                     className="p-1 rounded-md bg-teal-500/20 text-teal-300 hover:bg-teal-500/35 cursor-pointer"
                   >
                     <Check className="w-3 h-3" />
@@ -835,4 +844,4 @@ export function ChannelCard({
       </div>
     </article>
   );
-}
+});

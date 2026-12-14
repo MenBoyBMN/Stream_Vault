@@ -1,20 +1,24 @@
 use crate::db::Database;
 use crate::models::AppSettings;
+use crate::security::{is_public_http_url, is_safe_relay_rel_path, RwLockExt};
 use crate::tools::{apply_no_window_tokio, resolve_ffmpeg_path};
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Request, State};
-use axum::http::{header, HeaderValue, StatusCode, Uri};
+use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use futures_util::TryStreamExt;
 use regex::Regex;
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use tokio::sync::{Mutex, Semaphore};
 use tower::ServiceExt;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::ServeFile;
 
 #[derive(Debug, Clone)]
@@ -24,6 +28,20 @@ pub struct HlsRelayEntry {
     pub playlist_url: String,
     pub headers: HashMap<String, String>,
     pub proxy_url: Option<String>,
+    pub force_ipv4: bool,
+    pub client: Option<reqwest::Client>,
+}
+
+fn safe_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects");
+        }
+        if let Err(err) = is_public_http_url(attempt.url().as_str()) {
+            return attempt.error(err);
+        }
+        attempt.follow()
+    })
 }
 
 impl HlsRelayEntry {
@@ -31,12 +49,10 @@ impl HlsRelayEntry {
         playlist_url: &str,
         headers: HashMap<String, String>,
         proxy_url: Option<String>,
+        force_ipv4: bool,
     ) -> Option<Self> {
-        let parsed = reqwest::Url::parse(playlist_url).ok()?;
+        let parsed = is_public_http_url(playlist_url).ok()?;
         let scheme = parsed.scheme();
-        if scheme != "http" && scheme != "https" {
-            return None;
-        }
         let host = parsed.host_str()?;
         let origin = match parsed.port() {
             Some(p) => format!("{}://{}:{}", scheme, host, p),
@@ -48,23 +64,61 @@ impl HlsRelayEntry {
             None => "/",
         };
         let base_dir = format!("{}{}", origin, dir_path);
+        let trimmed_proxy = proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let client = if trimmed_proxy.is_some() || force_ipv4 {
+            let mut builder = reqwest::Client::builder()
+                .redirect(safe_redirect_policy())
+                .connect_timeout(std::time::Duration::from_secs(12))
+                .read_timeout(std::time::Duration::from_secs(20))
+                .pool_idle_timeout(std::time::Duration::from_secs(60));
+            if force_ipv4 {
+                builder = builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+            }
+            if let Some(proxy_str) = trimmed_proxy {
+                match reqwest::Proxy::all(proxy_str) {
+                    Ok(p) => {
+                        builder = builder.proxy(p);
+                    }
+                    Err(e) => {
+                        crate::logger::warn(&format!(
+                            "HLS relay invalid proxy '{}': {}",
+                            proxy_str, e
+                        ));
+                    }
+                }
+            }
+            builder.build().ok()
+        } else {
+            None
+        };
+
         Some(Self {
             origin,
             base_dir,
             playlist_url: playlist_url.to_string(),
             headers,
             proxy_url,
+            force_ipv4,
+            client,
         })
     }
 }
 
 pub fn build_default_relay_client() -> reqwest::Client {
     reqwest::Client::builder()
+        .redirect(safe_redirect_policy())
         .connect_timeout(std::time::Duration::from_secs(12))
+        .read_timeout(std::time::Duration::from_secs(20))
         .pool_idle_timeout(std::time::Duration::from_secs(60))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 }
+
+pub type ThumbLockMap = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
 
 #[derive(Clone)]
 pub struct PreviewServerState {
@@ -73,7 +127,7 @@ pub struct PreviewServerState {
     pub editor_media: Arc<RwLock<HashMap<String, PathBuf>>>,
     pub app_data_dir: PathBuf,
     pub thumb_semaphore: Arc<Semaphore>,
-    pub thumb_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    pub thumb_locks: ThumbLockMap,
     pub hls_relays: Arc<RwLock<HashMap<String, HlsRelayEntry>>>,
     pub relay_client: reqwest::Client,
 }
@@ -88,8 +142,9 @@ fn is_valid_hls_filename(name: &str) -> bool {
     if name == "index.m3u8" {
         return true;
     }
-    let re = Regex::new(r"^seg_\d{1,8}\.ts$").expect("valid regex");
-    re.is_match(name)
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^seg_\d{1,8}\.ts$").expect("valid regex"))
+        .is_match(name)
 }
 
 async fn serve_live_snapshot(
@@ -101,7 +156,7 @@ async fn serve_live_snapshot(
     }
 
     let save_dir = {
-        let s = state.settings.read().expect("settings lock");
+        let s = state.settings.read_unpoisoned();
         s.save_dir.clone()
     };
 
@@ -137,7 +192,7 @@ async fn serve_live_hls(
     }
 
     let save_dir = {
-        let s = state.settings.read().expect("settings lock");
+        let s = state.settings.read_unpoisoned();
         s.save_dir.clone()
     };
 
@@ -236,7 +291,7 @@ async fn serve_editor_media(
     }
 
     let path_opt = {
-        let map = state.editor_media.read().expect("editor_media lock");
+        let map = state.editor_media.read_unpoisoned();
         map.get(&token).cloned()
     };
 
@@ -254,8 +309,11 @@ fn is_valid_image_filename(name: &str) -> bool {
     if name.is_empty() || name.len() > 80 {
         return false;
     }
-    let re = Regex::new(r"^[a-zA-Z0-9-]+\.(png|jpg|jpeg|webp|gif|bmp)$").expect("valid regex");
-    re.is_match(name)
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^[a-zA-Z0-9-]+\.(png|jpg|jpeg|webp|gif|bmp)$").expect("valid regex")
+    })
+    .is_match(name)
 }
 
 async fn serve_channel_image(
@@ -317,7 +375,7 @@ async fn extract_thumbnail_frame(
         "-f",
         "image2",
     ]);
-    cmd.arg(&tmp_path);
+    cmd.arg(&tmp_path).kill_on_drop(true);
     apply_no_window_tokio(&mut cmd);
 
     let ok = match tokio::time::timeout(std::time::Duration::from_secs(12), cmd.output()).await {
@@ -339,7 +397,7 @@ pub async fn ensure_recording_thumbnail(
     app_data_dir: &Path,
     ffmpeg_path: &Path,
     thumb_semaphore: &Arc<Semaphore>,
-    thumb_locks: &Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    thumb_locks: &ThumbLockMap,
     recording_id: &str,
     video_path: &Path,
     duration_secs: u64,
@@ -360,34 +418,47 @@ pub async fn ensure_recording_thumbnail(
                 .or_insert_with(|| Arc::new(Mutex::new(()))),
         )
     };
-    let _guard = per_id_lock.lock().await;
+    let result = {
+        let _guard = per_id_lock.lock().await;
 
-    if thumb_path.is_file() {
-        return Some(thumb_path);
-    }
+        if thumb_path.is_file() {
+            Some(thumb_path)
+        } else {
+            if let Some(parent) = thumb_path.parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+            if let Ok(_permit) = thumb_semaphore.acquire().await {
+                let primary_seek = if duration_secs >= 15 {
+                    5
+                } else if duration_secs >= 4 {
+                    duration_secs / 2
+                } else {
+                    0
+                };
 
-    if let Some(parent) = thumb_path.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
-
-    let _permit = thumb_semaphore.acquire().await.ok()?;
-
-    let primary_seek = if duration_secs >= 15 {
-        5
-    } else if duration_secs >= 4 {
-        duration_secs / 2
-    } else {
-        0
+                let extracted =
+                    extract_thumbnail_frame(ffmpeg_path, video_path, &thumb_path, primary_seek)
+                        .await
+                        || (primary_seek > 0
+                            && extract_thumbnail_frame(ffmpeg_path, video_path, &thumb_path, 0)
+                                .await);
+                extracted.then_some(thumb_path)
+            } else {
+                None
+            }
+        }
     };
 
-    if extract_thumbnail_frame(ffmpeg_path, video_path, &thumb_path, primary_seek).await {
-        return Some(thumb_path);
-    }
-    if primary_seek > 0 && extract_thumbnail_frame(ffmpeg_path, video_path, &thumb_path, 0).await {
-        return Some(thumb_path);
+    {
+        let mut map = thumb_locks.lock().await;
+        if let Some(entry) = map.get(recording_id) {
+            if Arc::strong_count(entry) == 2 {
+                map.remove(recording_id);
+            }
+        }
     }
 
-    None
+    result
 }
 
 async fn serve_recording_thumbnail(
@@ -410,7 +481,7 @@ async fn serve_recording_thumbnail(
             return (StatusCode::NOT_FOUND, "Recording file missing on disk").into_response();
         }
         let ffmpeg_opt = {
-            let s = state.settings.read().expect("settings lock");
+            let s = state.settings.read_unpoisoned();
             resolve_ffmpeg_path(&s, &state.app_data_dir)
         };
         let Some(ffmpeg_path) = ffmpeg_opt else {
@@ -445,6 +516,52 @@ async fn serve_recording_thumbnail(
     }
 }
 
+fn resolve_and_encode_hls_uri(uri: &str, token: &str, base_url: &reqwest::Url) -> String {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    let Ok(resolved) = base_url.join(trimmed) else {
+        return trimmed.to_string();
+    };
+    if is_public_http_url(resolved.as_str()).is_err() {
+        return trimmed.to_string();
+    }
+    let encoded = URL_SAFE_NO_PAD.encode(resolved.as_str().as_bytes());
+    format!("/hls-relay/{}/u/{}", token, encoded)
+}
+
+pub fn rewrite_m3u8_uris_resolved(body: &str, token: &str, base_url: &reqwest::Url) -> String {
+    static URI_ATTR_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let uri_attr_re = URI_ATTR_RE
+        .get_or_init(|| Regex::new(r#"URI="([^"]+)""#).expect("valid regex"));
+    let mut out = String::with_capacity(body.len() + 512);
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            out.push('\n');
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if trimmed.contains("URI=\"") {
+                let replaced = uri_attr_re.replace_all(line, |caps: &regex::Captures<'_>| {
+                    let orig = &caps[1];
+                    let rewritten = resolve_and_encode_hls_uri(orig, token, base_url);
+                    format!("URI=\"{}\"", rewritten)
+                });
+                out.push_str(&replaced);
+            } else {
+                out.push_str(line);
+            }
+        } else {
+            out.push_str(&resolve_and_encode_hls_uri(trimmed, token, base_url));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[allow(dead_code)]
 fn rewrite_single_hls_uri(uri: &str, token: &str, origin: &str) -> String {
     let trimmed = uri.trim();
     if trimmed.is_empty() {
@@ -463,8 +580,11 @@ fn rewrite_single_hls_uri(uri: &str, token: &str, origin: &str) -> String {
     format!("/hls-relay/{}/rel/{}", token, trimmed)
 }
 
+#[allow(dead_code)]
 pub fn rewrite_m3u8_uris(body: &str, token: &str, origin: &str) -> String {
-    let uri_attr_re = Regex::new(r#"URI="([^"]+)""#).expect("valid regex");
+    static URI_ATTR_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let uri_attr_re = URI_ATTR_RE
+        .get_or_init(|| Regex::new(r#"URI="([^"]+)""#).expect("valid regex"));
     let mut out = String::with_capacity(body.len() + 256);
     for line in body.lines() {
         let trimmed = line.trim();
@@ -496,30 +616,55 @@ async fn fetch_upstream_for_relay(
     entry: &HlsRelayEntry,
     upstream_url: &str,
 ) -> Result<reqwest::Response, String> {
-    let client = if let Some(ref proxy) = entry.proxy_url {
-        let trimmed = proxy.trim();
-        if !trimmed.is_empty() {
-            let p = reqwest::Proxy::all(trimmed).map_err(|e| e.to_string())?;
-            reqwest::Client::builder()
-                .proxy(p)
-                .connect_timeout(std::time::Duration::from_secs(12))
-                .build()
-                .map_err(|e| e.to_string())?
-        } else {
-            state.relay_client.clone()
+    let parsed_target = is_public_http_url(upstream_url)?;
+    let same_origin = reqwest::Url::parse(&entry.origin)
+        .ok()
+        .map(|orig| {
+            orig.scheme() == parsed_target.scheme()
+                && orig.host_str() == parsed_target.host_str()
+                && orig.port_or_known_default() == parsed_target.port_or_known_default()
+        })
+        .unwrap_or(false);
+
+    let client = if let Some(ref c) = entry.client {
+        c.clone()
+    } else if entry.force_ipv4
+        || entry
+            .proxy_url
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    {
+        let mut builder = reqwest::Client::builder()
+            .redirect(safe_redirect_policy())
+            .connect_timeout(std::time::Duration::from_secs(12))
+            .read_timeout(std::time::Duration::from_secs(20));
+        if entry.force_ipv4 {
+            builder = builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         }
+        if let Some(ref proxy) = entry.proxy_url {
+            let trimmed = proxy.trim();
+            if !trimmed.is_empty() {
+                let p = reqwest::Proxy::all(trimmed).map_err(|e| e.to_string())?;
+                builder = builder.proxy(p);
+            }
+        }
+        builder.build().map_err(|e| e.to_string())?
     } else {
         state.relay_client.clone()
     };
 
-    let mut req = client.get(upstream_url);
+    let mut req = client.get(parsed_target);
     let mut has_ua = false;
     for (k, v) in &entry.headers {
         let lower = k.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "host" | "accept-encoding" | "connection" | "content-length" | "sec-fetch-mode"
+            "host" | "accept-encoding" | "connection" | "content-length" | "transfer-encoding"
         ) {
+            continue;
+        }
+        if !same_origin && matches!(lower.as_str(), "cookie" | "authorization") {
             continue;
         }
         if lower == "user-agent" {
@@ -545,7 +690,7 @@ async fn serve_hls_relay_playlist(
         return (StatusCode::BAD_REQUEST, "Invalid relay token").into_response();
     }
     let entry_opt = {
-        let map = state.hls_relays.read().expect("hls_relays lock");
+        let map = state.hls_relays.read_unpoisoned();
         map.get(&token).cloned()
     };
     let Some(entry) = entry_opt else {
@@ -565,20 +710,32 @@ async fn serve_hls_relay_playlist(
 
     let upstream = match fetch_upstream_for_relay(&state, &entry, &upstream_url).await {
         Ok(r) => r,
-        Err(e) => return (StatusCode::BAD_GATEWAY, format!("Upstream error: {}", e)).into_response(),
+        Err(e) => {
+            crate::logger::warn(&format!("HLS relay playlist upstream error: {}", e));
+            return (StatusCode::BAD_GATEWAY, format!("Upstream error: {}", e)).into_response();
+        }
     };
 
+    let final_url = upstream.url().clone();
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let body_text = match upstream.text().await {
         Ok(t) => t,
-        Err(e) => return (StatusCode::BAD_GATEWAY, format!("Read error: {}", e)).into_response(),
+        Err(e) => {
+            crate::logger::warn(&format!("HLS relay playlist read error: {}", e));
+            return (StatusCode::BAD_GATEWAY, format!("Read error: {}", e)).into_response();
+        }
     };
 
     if !status.is_success() {
+        crate::logger::warn(&format!(
+            "HLS relay playlist HTTP {} from {}",
+            status.as_u16(),
+            final_url.host_str().unwrap_or("cdn")
+        ));
         return (status, body_text).into_response();
     }
 
-    let rewritten = rewrite_m3u8_uris(&body_text, &token, &entry.origin);
+    let rewritten = rewrite_m3u8_uris_resolved(&body_text, &token, &final_url);
     let mut resp = Response::new(Body::from(rewritten));
     *resp.status_mut() = StatusCode::OK;
     resp.headers_mut().insert(
@@ -592,6 +749,118 @@ async fn serve_hls_relay_playlist(
     resp
 }
 
+async fn forward_relay_upstream_url(
+    state: PreviewServerState,
+    token: String,
+    upstream_url: String,
+    hint_name: &str,
+) -> Response {
+    let entry_opt = {
+        let map = state.hls_relays.read_unpoisoned();
+        map.get(&token).cloned()
+    };
+    let Some(entry) = entry_opt else {
+        return (StatusCode::NOT_FOUND, "Relay not found").into_response();
+    };
+
+    let upstream = match fetch_upstream_for_relay(&state, &entry, &upstream_url).await {
+        Ok(r) => r,
+        Err(e) => {
+            crate::logger::warn(&format!("HLS relay asset upstream error: {}", e));
+            return (StatusCode::BAD_GATEWAY, format!("Upstream error: {}", e)).into_response();
+        }
+    };
+
+    let final_url = upstream.url().clone();
+    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = upstream
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    if !status.is_success() {
+        crate::logger::warn(&format!(
+            "HLS relay asset HTTP {} from {}",
+            status.as_u16(),
+            final_url.host_str().unwrap_or("cdn")
+        ));
+    }
+
+    let is_m3u8 = hint_name.to_ascii_lowercase().contains(".m3u8")
+        || final_url.path().to_ascii_lowercase().contains(".m3u8")
+        || content_type
+            .as_deref()
+            .map(|ct| ct.to_ascii_lowercase().contains("mpegurl"))
+            .unwrap_or(false);
+
+    if is_m3u8 && status.is_success() {
+        let text = match upstream.text().await {
+            Ok(t) => t,
+            Err(e) => return (StatusCode::BAD_GATEWAY, format!("Read error: {}", e)).into_response(),
+        };
+        let rewritten = rewrite_m3u8_uris_resolved(&text, &token, &final_url);
+        let mut resp = Response::new(Body::from(rewritten));
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/vnd.apple.mpegurl"),
+        );
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+        );
+        return resp;
+    }
+
+    let stream = upstream
+        .bytes_stream()
+        .map_err(std::io::Error::other);
+    let mut resp = Response::new(Body::from_stream(stream));
+    *resp.status_mut() = status;
+    if let Some(ct) = content_type {
+        if let Ok(hv) = HeaderValue::from_str(&ct) {
+            resp.headers_mut().insert(header::CONTENT_TYPE, hv);
+        }
+    }
+    resp
+}
+
+async fn serve_hls_relay_encoded(
+    State(state): State<PreviewServerState>,
+    AxumPath((token, encoded_url)): AxumPath<(String, String)>,
+    uri: Uri,
+) -> Response {
+    if !is_valid_session_id(&token) {
+        return (StatusCode::BAD_REQUEST, "Invalid relay token").into_response();
+    }
+    if encoded_url.is_empty() || encoded_url.len() > 4096 {
+        return (StatusCode::BAD_REQUEST, "Invalid encoded relay URL").into_response();
+    }
+    let Ok(bytes) = URL_SAFE_NO_PAD.decode(encoded_url.as_bytes()) else {
+        return (StatusCode::BAD_REQUEST, "Malformed base64 relay URL").into_response();
+    };
+    let Ok(decoded_url) = String::from_utf8(bytes) else {
+        return (StatusCode::BAD_REQUEST, "Non-UTF8 relay URL").into_response();
+    };
+    if is_public_http_url(&decoded_url).is_err() {
+        return (StatusCode::BAD_REQUEST, "Disallowed relay URL").into_response();
+    }
+
+    let upstream_url = match uri.query() {
+        Some(q) if !q.is_empty() => {
+            if decoded_url.contains('?') {
+                format!("{}&{}", decoded_url, q)
+            } else {
+                format!("{}?{}", decoded_url, q)
+            }
+        }
+        _ => decoded_url,
+    };
+
+    forward_relay_upstream_url(state, token, upstream_url, "").await
+}
+
 async fn serve_hls_relay_asset(
     state: PreviewServerState,
     token: String,
@@ -602,8 +871,11 @@ async fn serve_hls_relay_asset(
     if !is_valid_session_id(&token) {
         return (StatusCode::BAD_REQUEST, "Invalid relay token").into_response();
     }
+    if !is_safe_relay_rel_path(&rel_path) {
+        return (StatusCode::BAD_REQUEST, "Invalid relay asset path").into_response();
+    }
     let entry_opt = {
-        let map = state.hls_relays.read().expect("hls_relays lock");
+        let map = state.hls_relays.read_unpoisoned();
         map.get(&token).cloned()
     };
     let Some(entry) = entry_opt else {
@@ -620,50 +892,7 @@ async fn serve_hls_relay_asset(
         _ => base,
     };
 
-    let upstream = match fetch_upstream_for_relay(&state, &entry, &upstream_url).await {
-        Ok(r) => r,
-        Err(e) => return (StatusCode::BAD_GATEWAY, format!("Upstream error: {}", e)).into_response(),
-    };
-
-    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let content_type = upstream
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-
-    let is_m3u8 = rel_path.to_ascii_lowercase().contains(".m3u8")
-        || content_type
-            .as_deref()
-            .map(|ct| ct.contains("mpegurl"))
-            .unwrap_or(false);
-
-    if is_m3u8 && status.is_success() {
-        let text = match upstream.text().await {
-            Ok(t) => t,
-            Err(e) => return (StatusCode::BAD_GATEWAY, format!("Read error: {}", e)).into_response(),
-        };
-        let rewritten = rewrite_m3u8_uris(&text, &token, &entry.origin);
-        let mut resp = Response::new(Body::from(rewritten));
-        *resp.status_mut() = StatusCode::OK;
-        resp.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/vnd.apple.mpegurl"),
-        );
-        return resp;
-    }
-
-    let stream = upstream
-        .bytes_stream()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e));
-    let mut resp = Response::new(Body::from_stream(stream));
-    *resp.status_mut() = status;
-    if let Some(ct) = content_type {
-        if let Ok(hv) = HeaderValue::from_str(&ct) {
-            resp.headers_mut().insert(header::CONTENT_TYPE, hv);
-        }
-    }
-    resp
+    forward_relay_upstream_url(state, token, upstream_url, &rel_path).await
 }
 
 async fn serve_hls_relay_root(
@@ -683,8 +912,20 @@ async fn serve_hls_relay_rel(
 }
 
 pub fn build_router(state: PreviewServerState) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::list([
+            HeaderValue::from_static("http://tauri.localhost"),
+            HeaderValue::from_static("https://tauri.localhost"),
+            HeaderValue::from_static("tauri://localhost"),
+            HeaderValue::from_static("http://localhost:1420"),
+            HeaderValue::from_static("http://127.0.0.1:1420"),
+        ]))
+        .allow_methods([Method::GET, Method::HEAD, Method::OPTIONS])
+        .allow_headers([header::RANGE, header::CONTENT_TYPE, header::ACCEPT]);
+
     Router::new()
         .route("/hls-relay/{token}/playlist.m3u8", get(serve_hls_relay_playlist))
+        .route("/hls-relay/{token}/u/{encoded_url}", get(serve_hls_relay_encoded))
         .route("/hls-relay/{token}/root/{*rel_path}", get(serve_hls_relay_root))
         .route("/hls-relay/{token}/rel/{*rel_path}", get(serve_hls_relay_rel))
         .route("/live/{session_id}/snapshot.jpg", get(serve_live_snapshot))
@@ -699,7 +940,7 @@ pub fn build_router(state: PreviewServerState) -> Router {
             "/channel-images/{channel_id}/{image_name}",
             get(serve_channel_image),
         )
-        .layer(CorsLayer::permissive())
+        .layer(cors)
         .with_state(state)
 }
 
@@ -715,7 +956,7 @@ pub async fn start_preview_server(state: PreviewServerState) -> Result<u16, Stri
     let app = build_router(state);
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
-            eprintln!("Preview HTTP server error: {}", e);
+            crate::logger::error(&format!("Preview HTTP server error: {}", e));
         }
     });
 
@@ -754,6 +995,27 @@ mod tests {
         assert!(rewritten.contains("\n/hls-relay/tok-1/rel/seg_2.ts\n"));
     }
 
+    #[test]
+    fn rewrites_cross_origin_and_redirected_subplaylist_uris_into_encoded_relay() {
+        let base = reqwest::Url::parse("https://edge-cdn-99.mmcdn.com/live/stream_a/chunklist.m3u8?token=xyz").unwrap();
+        let playlist = "#EXTM3U\n#EXT-X-MAP:URI=\"https://static-cdn.mmcdn.com/init.mp4\"\n#EXTINF:2.0,\nseg_001.ts?part=1\n/root/seg_002.ts\n";
+        let rewritten = rewrite_m3u8_uris_resolved(playlist, "tok-9", &base);
+
+        let lines: Vec<&str> = rewritten.lines().collect();
+        let map_line = lines.iter().find(|l| l.starts_with("#EXT-X-MAP")).unwrap();
+        assert!(map_line.contains("/hls-relay/tok-9/u/"));
+
+        let seg1_line = lines.iter().find(|l| l.starts_with("/hls-relay/tok-9/u/") && !l.contains("EXT")).unwrap();
+        let enc1 = seg1_line.trim_start_matches("/hls-relay/tok-9/u/");
+        let dec1 = String::from_utf8(URL_SAFE_NO_PAD.decode(enc1).unwrap()).unwrap();
+        assert_eq!(dec1, "https://edge-cdn-99.mmcdn.com/live/stream_a/seg_001.ts?part=1");
+
+        let seg2_line = lines.last().unwrap();
+        let enc2 = seg2_line.trim_start_matches("/hls-relay/tok-9/u/");
+        let dec2 = String::from_utf8(URL_SAFE_NO_PAD.decode(enc2).unwrap()).unwrap();
+        assert_eq!(dec2, "https://edge-cdn-99.mmcdn.com/root/seg_002.ts");
+    }
+
     #[tokio::test]
     async fn e2e_ffmpeg_local_hls_append_preview_and_remux_mp4() {
         // Locate ffmpeg on system PATH
@@ -788,6 +1050,7 @@ mod tests {
             audio_headers: HashMap::new(),
             resolution_label: Some("240p".into()),
             height: Some(240),
+            skip_browser_cookies: false,
         };
         let (mut child1, stdin1) = start_or_resume_ffmpeg(&ffmpeg, &session_dir, &stream1, None)
             .await
@@ -906,6 +1169,8 @@ mod tests {
         let finalized = finalize_session_to_mp4(&ffmpeg, &session_dir, &out_mp4)
             .await
             .unwrap()
+            .into_iter()
+            .next()
             .expect("Expected finalized MP4 path");
         assert!(finalized.is_file());
         let meta = std::fs::metadata(&finalized).unwrap();

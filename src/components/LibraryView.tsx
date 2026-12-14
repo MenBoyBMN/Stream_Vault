@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import {
   Clock,
   Film,
@@ -11,6 +11,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { useEscapeKey } from "../hooks/useEscapeKey";
 import {
   formatBytes,
   formatDateTime,
@@ -49,16 +50,14 @@ export function LibraryView({
   const [refreshing, setRefreshing] = useState(false);
   const [playingEntry, setPlayingEntry] = useState<RecordingEntry | null>(null);
   const [playbackError, setPlaybackError] = useState(false);
+  const playerTitleId = useId();
 
   useEffect(() => {
     setPlaybackError(false);
-    if (!playingEntry) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setPlayingEntry(null);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
   }, [playingEntry]);
+
+  const closePlayer = useCallback(() => setPlayingEntry(null), []);
+  useEscapeKey(playingEntry !== null, closePlayer);
 
   const sourceCounts = useMemo(() => {
     let recorded = 0;
@@ -104,6 +103,8 @@ export function LibraryView({
     setRefreshing(true);
     try {
       await onRefresh();
+    } catch {
+      // Handled by parent or ignored on transient sync error
     } finally {
       setRefreshing(false);
     }
@@ -406,6 +407,9 @@ export function LibraryView({
           className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={playerTitleId}
             onClick={(e) => e.stopPropagation()}
             className="w-full max-w-4xl rounded-2xl bg-[#111520] border border-white/[0.1] shadow-2xl overflow-hidden"
           >
@@ -422,9 +426,9 @@ export function LibraryView({
                     ? "NGOÀI"
                     : platformMeta(playingEntry.platform).tag}
                 </span>
-                <div className="text-sm font-semibold text-zinc-100 truncate">
+                <h2 id={playerTitleId} className="text-sm font-semibold text-zinc-100 truncate">
                   {playingEntry.channelName} — {playingEntry.fileName}
-                </div>
+                </h2>
               </div>
               <button
                 type="button"
@@ -467,7 +471,7 @@ export function LibraryView({
                 </div>
               ) : (
                 <video
-                  src={`http://127.0.0.1:${previewPort}/recordings/${playingEntry.id}`}
+                  src={`http://127.0.0.1:${previewPort}/recordings/${encodeURIComponent(playingEntry.id)}`}
                   controls
                   autoPlay
                   preload="auto"

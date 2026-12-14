@@ -34,13 +34,25 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { api } from "../lib/api";
+import { formatBytes, formatDuration } from "../lib/format";
+import { LibraryPickerModal } from "./editor/LibraryPickerModal";
 import {
-  formatBytes,
-  formatDateTime,
-  formatDuration,
-  platformMeta,
-} from "../lib/format";
-import { VideoThumbnail } from "./VideoThumbnail";
+  WAVEFORM_BARS,
+  type ContextMenuState,
+  type CropPreset,
+  type EditorClipState,
+  type ToolTab,
+} from "./editor/types";
+import {
+  clamp,
+  computeAspectCrop,
+  defaultEditedDir,
+  defaultOutputStem,
+  formatRulerTick,
+  formatTimeSec,
+  overlayBoxPositionStyle,
+  sortSegments,
+} from "./editor/utils";
 import type {
   CropConfig,
   EditorExportProgress,
@@ -52,35 +64,8 @@ import type {
   TrimSegment,
 } from "../types";
 
-interface EditorClipState {
-  uid: string;
-  recordingId: string | null;
-  filePath: string;
-  fileName: string;
-  token: string;
-  proxyToken: string | null;
-  durationSecs: number;
-  width: number;
-  height: number;
-  hasAudio: boolean;
-  vcodec: string | null;
-  fileSizeBytes: number;
-  segments: TrimSegment[];
-  historyPast: TrimSegment[][];
-  historyFuture: TrimSegment[][];
-}
-
-type ToolTab = "trim" | "frame" | "audio" | "overlay" | "export";
-type CropPreset = "original" | "16:9" | "9:16" | "1:1" | "4:3" | "free";
-
-interface ContextMenuState {
-  x: number;
-  y: number;
-  timeSecs: number;
-  segIdx: number | null;
-}
-
 interface VideoEditorViewProps {
+  isActive: boolean;
   recordings: RecordingEntry[];
   previewPort: number;
   saveDir: string;
@@ -91,113 +76,8 @@ interface VideoEditorViewProps {
   onGoToLibrary: () => void;
 }
 
-const WAVEFORM_BARS = [
-  32, 58, 44, 76, 62, 48, 86, 70, 42, 65, 92, 54, 38, 74, 84, 52, 46, 68, 88,
-  60, 40, 78, 64, 48, 82, 56, 36, 72, 90, 50, 44, 66, 80, 58, 34, 70, 85, 49,
-  62, 74, 45, 68, 82, 55, 38, 76, 60, 46,
-];
-
-function formatTimeSec(secs: number): string {
-  const s = Math.max(0, secs);
-  const hrs = Math.floor(s / 3600);
-  const mins = Math.floor((s % 3600) / 60);
-  const rem = s % 60;
-  const whole = Math.floor(rem);
-  const tenths = Math.floor((rem - whole) * 10);
-  if (hrs > 0) {
-    return `${String(hrs).padStart(2, "0")}:${String(mins).padStart(
-      2,
-      "0"
-    )}:${String(whole).padStart(2, "0")}.${tenths}`;
-  }
-  return `${String(mins).padStart(2, "0")}:${String(whole).padStart(
-    2,
-    "0"
-  )}.${tenths}`;
-}
-
-function formatRulerTick(secs: number): string {
-  const s = Math.max(0, Math.round(secs));
-  const hrs = Math.floor(s / 3600);
-  const mins = Math.floor((s % 3600) / 60);
-  const rem = s % 60;
-  if (hrs > 0) {
-    return `${hrs}:${String(mins).padStart(2, "0")}:${String(rem).padStart(
-      2,
-      "0"
-    )}`;
-  }
-  return `${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
-}
-
-function clamp(val: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, val));
-}
-
-function defaultOutputStem(clips: EditorClipState[]): string {
-  if (clips.length === 0) return "video_chinh_sua";
-  const base = clips[0].fileName.replace(/\.[^.]+$/, "");
-  return `${base}_edited`;
-}
-
-function defaultEditedDir(saveDir: string): string {
-  if (!saveDir) return "";
-  const sep = saveDir.includes("\\") ? "\\" : "/";
-  const trimmed = saveDir.replace(/[\\/]+$/, "");
-  return `${trimmed}${sep}Edited`;
-}
-
-function computeAspectCrop(
-  ratio: number,
-  frameW: number,
-  frameH: number
-): CropConfig {
-  const safeW = Math.max(1, frameW);
-  const safeH = Math.max(1, frameH);
-  const frameRatio = safeW / safeH;
-
-  if (frameRatio > ratio) {
-    const wNorm = clamp(ratio / frameRatio, 0.1, 1);
-    return {
-      x: (1 - wNorm) / 2,
-      y: 0,
-      width: wNorm,
-      height: 1,
-    };
-  }
-  const hNorm = clamp(frameRatio / ratio, 0.1, 1);
-  return {
-    x: 0,
-    y: (1 - hNorm) / 2,
-    width: 1,
-    height: hNorm,
-  };
-}
-
-function overlayBoxPositionStyle(pos: OverlayPosition): React.CSSProperties {
-  switch (pos) {
-    case "topLeft":
-      return { top: "4%", left: "4%" };
-    case "topRight":
-      return { top: "4%", right: "4%" };
-    case "bottomLeft":
-      return { bottom: "4%", left: "4%" };
-    case "center":
-      return {
-        top: "50%",
-        left: "50%",
-        transform: "translate(-50%, -50%)",
-      };
-    default:
-      return { bottom: "4%", right: "4%" };
-  }
-}
-
-function sortSegments(segs: TrimSegment[]): TrimSegment[] {
-  return [...segs].sort((a, b) => a.startSecs - b.startSecs);
-}
-
 export const VideoEditorView = memo(function VideoEditorView({
+  isActive,
   recordings,
   previewPort,
   saveDir,
@@ -236,6 +116,34 @@ export const VideoEditorView = memo(function VideoEditorView({
   const scrubbingRef = useRef(false);
   const lastTimecodeRef = useRef("");
   const autoProxyTriedRef = useRef(new Set<string>());
+  const activeDragCleanupRef = useRef<(() => void) | null>(null);
+  const timersRef = useRef<Set<number>>(new Set());
+
+  const scheduleTimeout = useCallback((fn: () => void, ms: number) => {
+    const id = window.setTimeout(() => {
+      timersRef.current.delete(id);
+      fn();
+    }, ms);
+    timersRef.current.add(id);
+    return id;
+  }, []);
+
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      activeDragCleanupRef.current?.();
+      for (const id of timers) {
+        window.clearTimeout(id);
+      }
+      timers.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isActive && videoRef.current && !videoRef.current.paused) {
+      videoRef.current.pause();
+    }
+  }, [isActive]);
   const [inspectorTime, setInspectorTime] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [previewMuted, setPreviewMuted] = useState(discreetMode);
@@ -308,7 +216,7 @@ export const VideoEditorView = memo(function VideoEditorView({
         return prev.map((c) => (c.proxyToken ? { ...c, proxyToken: null } : c));
       });
       setVideoPlaybackError(false);
-      setTimeout(() => {
+      scheduleTimeout(() => {
         if (videoRef.current) {
           videoRef.current.currentTime = savedTime;
         }
@@ -316,17 +224,20 @@ export const VideoEditorView = memo(function VideoEditorView({
     });
     return () => {
       mounted = false;
-      unlisten.then((u) => u());
-      unlistenProxies.then((u) => u());
+      unlisten.then((u) => u()).catch(() => {});
+      unlistenProxies.then((u) => u()).catch(() => {});
     };
-  }, []);
+  }, [scheduleTimeout]);
 
   const activeClip = useMemo(
     () => clips.find((c) => c.uid === activeClipUid) ?? clips[0] ?? null,
     [clips, activeClipUid]
   );
 
-  const activeSegments = activeClip?.segments ?? [];
+  const activeSegments = useMemo(
+    () => activeClip?.segments ?? [],
+    [activeClip]
+  );
   const safeSegIdx = clamp(
     activeSegmentIdx,
     0,
@@ -383,18 +294,20 @@ export const VideoEditorView = memo(function VideoEditorView({
   }, [speed, volume, muted, previewMuted, activeMediaToken]);
 
   // Reset playhead visual when switching clips
+  const activeClipId = activeClip?.uid ?? null;
+  const activeClipDuration = activeClip?.durationSecs ?? 0;
   useEffect(() => {
-    if (!activeClip) {
+    if (!activeClipId) {
       paintPlayheadDom(0, 1);
       setInspectorTime(0);
       return;
     }
-    paintPlayheadDom(currentTimeRef.current, activeClip.durationSecs);
-  }, [activeClip?.uid, activeClip?.durationSecs, paintPlayheadDom]);
+    paintPlayheadDom(currentTimeRef.current, activeClipDuration);
+  }, [activeClipId, activeClipDuration, paintPlayheadDom]);
 
   // High-FPS playhead animation loop & smooth gap-skipping during playback
   useEffect(() => {
-    if (!playing || !activeClip?.uid) return;
+    if (!playing || !isActive || !activeClip?.uid) return;
     let rafId = 0;
     let lastGapJumpAt = 0;
 
@@ -436,7 +349,7 @@ export const VideoEditorView = memo(function VideoEditorView({
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [playing, activeClip?.uid, activeClip?.durationSecs, paintPlayheadDom]);
+  }, [playing, isActive, activeClip?.uid, activeClip?.durationSecs, paintPlayheadDom]);
 
   // Close context menu on outside click / Escape / scroll
   useEffect(() => {
@@ -674,13 +587,13 @@ export const VideoEditorView = memo(function VideoEditorView({
   // Keyboard shortcuts (Space, S/C split, Delete, Left/Right, Ctrl+Z/Y)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!activeClip) return;
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (libraryPickerOpen) {
         if (e.key === "Escape") setLibraryPickerOpen(false);
         return;
       }
+      if (!activeClip) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (
         !timelineTrackRef.current ||
         timelineTrackRef.current.offsetParent === null
@@ -820,7 +733,7 @@ export const VideoEditorView = memo(function VideoEditorView({
           )
         );
         setVideoPlaybackError(false);
-        setTimeout(() => {
+        scheduleTimeout(() => {
           seekTo(savedTime);
           if (wasPlaying) {
             videoRef.current?.play().catch(() => {});
@@ -836,7 +749,7 @@ export const VideoEditorView = memo(function VideoEditorView({
         setGeneratingProxyUid((curr) => (curr === clip.uid ? null : curr));
       }
     },
-    [seekTo]
+    [seekTo, scheduleTimeout]
   );
 
   useEffect(() => {
@@ -870,7 +783,7 @@ export const VideoEditorView = memo(function VideoEditorView({
           c.uid === activeClip.uid ? { ...c, proxyToken: null } : c
         )
       );
-      setTimeout(() => {
+      scheduleTimeout(() => {
         seekTo(savedTime);
         if (wasPlaying) {
           videoRef.current?.play().catch(() => {});
@@ -883,55 +796,63 @@ export const VideoEditorView = memo(function VideoEditorView({
   };
 
   const handlePickLocalFiles = async () => {
-    const selected = await openDialog({
-      directory: false,
-      multiple: true,
-      filters: [
-        {
-          name: "Video",
-          extensions: ["mp4", "mkv", "mov", "webm", "flv", "ts", "avi"],
-        },
-      ],
-      title: "Chọn video từ máy tính",
-    });
-    if (!selected) return;
-    const paths = Array.isArray(selected) ? selected : [selected];
-    for (const p of paths) {
-      if (typeof p === "string") {
-        await addMediaPath(p, null, false);
+    try {
+      const selected = await openDialog({
+        directory: false,
+        multiple: true,
+        filters: [
+          {
+            name: "Video",
+            extensions: ["mp4", "mkv", "mov", "webm", "flv", "ts", "avi"],
+          },
+        ],
+        title: "Chọn video từ máy tính",
+      });
+      if (!selected) return;
+      const paths = Array.isArray(selected) ? selected : [selected];
+      for (const p of paths) {
+        if (typeof p === "string") {
+          await addMediaPath(p, null, false);
+        }
       }
+    } catch (err) {
+      setEditorError(typeof err === "string" ? err : String(err));
     }
   };
 
   const handlePickLogoImage = async () => {
-    const selected = await openDialog({
-      directory: false,
-      multiple: false,
-      filters: [
-        { name: "Hình ảnh", extensions: ["png", "jpg", "jpeg", "webp"] },
-      ],
-      title: "Chọn ảnh Logo / Watermark",
-    });
-    if (typeof selected === "string") {
-      try {
+    try {
+      const selected = await openDialog({
+        directory: false,
+        multiple: false,
+        filters: [
+          { name: "Hình ảnh", extensions: ["png", "jpg", "jpeg", "webp"] },
+        ],
+        title: "Chọn ảnh Logo / Watermark",
+      });
+      if (typeof selected === "string") {
         const img = await api.registerEditorImage(selected);
         setLogoInfo(img);
         setLogoEnabled(true);
-      } catch (err) {
-        setEditorError(typeof err === "string" ? err : String(err));
       }
+    } catch (err) {
+      setEditorError(typeof err === "string" ? err : String(err));
     }
   };
 
   const handlePickOutputDir = async () => {
-    const selected = await openDialog({
-      directory: true,
-      multiple: false,
-      defaultPath: outputDir || saveDir,
-      title: "Chọn thư mục lưu video sau chỉnh sửa",
-    });
-    if (typeof selected === "string") {
-      setOutputDir(selected);
+    try {
+      const selected = await openDialog({
+        directory: true,
+        multiple: false,
+        defaultPath: outputDir || saveDir,
+        title: "Chọn thư mục lưu video sau chỉnh sửa",
+      });
+      if (typeof selected === "string") {
+        setOutputDir(selected);
+      }
+    } catch (err) {
+      setEditorError(typeof err === "string" ? err : String(err));
     }
   };
 
@@ -988,12 +909,30 @@ export const VideoEditorView = memo(function VideoEditorView({
     segIdx: number
   ) => {
     if (!activeClip || !timelineTrackRef.current) return;
+    activeDragCleanupRef.current?.();
+
     const dur = activeClip.durationSecs;
     scrubbingRef.current = true;
     const el = videoRef.current;
     const wasPlaying = !!el && !el.paused;
     if (wasPlaying) {
       el.pause();
+    }
+
+    if (kind === "start" || kind === "end") {
+      const initialSnapshot = activeClip.segments.map((s) => ({ ...s }));
+      const targetUid = activeClip.uid;
+      setClips((prev) =>
+        prev.map((c) =>
+          c.uid === targetUid
+            ? {
+                ...c,
+                historyPast: [...c.historyPast.slice(-24), initialSnapshot],
+                historyFuture: [],
+              }
+            : c
+        )
+      );
     }
 
     let latestT: number | null = null;
@@ -1055,12 +994,25 @@ export const VideoEditorView = memo(function VideoEditorView({
       }
     };
 
-    const onUp = (ev: MouseEvent) => {
+    const cleanup = () => {
       cancelAnimationFrame(raf);
       window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("mouseup", onFinish);
+      window.removeEventListener("blur", onAbort);
+      activeDragCleanupRef.current = null;
       scrubbingRef.current = false;
       pendingSeekRef.current = null;
+    };
+
+    const onAbort = () => {
+      cleanup();
+      if (kind !== "playhead") {
+        setInspectorTime(currentTimeRef.current);
+      }
+    };
+
+    const onFinish = (ev: MouseEvent) => {
+      cleanup();
       if (kind === "playhead") {
         const finalT = getTimeFromClientX(ev.clientX);
         seekTo(finalT, true);
@@ -1074,8 +1026,11 @@ export const VideoEditorView = memo(function VideoEditorView({
         videoRef.current?.play().catch(() => {});
       }
     };
+
+    activeDragCleanupRef.current = cleanup;
     window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    window.addEventListener("mouseup", onFinish);
+    window.addEventListener("blur", onAbort);
   };
 
   const handleTimelineContextMenu = (
@@ -1134,6 +1089,7 @@ export const VideoEditorView = memo(function VideoEditorView({
     e.preventDefault();
     e.stopPropagation();
     if (!stageRef.current) return;
+    activeDragCleanupRef.current?.();
     const rect = stageRef.current.getBoundingClientRect();
     const startX = e.clientX;
     const startY = e.clientY;
@@ -1172,13 +1128,34 @@ export const VideoEditorView = memo(function VideoEditorView({
       }
     };
 
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("mouseup", cleanup);
+      window.removeEventListener("blur", cleanup);
+      activeDragCleanupRef.current = null;
     };
+    activeDragCleanupRef.current = cleanup;
     window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    window.addEventListener("mouseup", cleanup);
+    window.addEventListener("blur", cleanup);
   };
+
+  useEffect(() => {
+    const el = timelineScrollRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!activeClip?.uid) return;
+      if (e.ctrlKey) {
+        e.preventDefault();
+        setTimelineZoom((z) => {
+          const next = e.deltaY < 0 ? z * 1.25 : z / 1.25;
+          return clamp(Number(next.toFixed(1)), 1, 20);
+        });
+      }
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [activeClip?.uid]);
 
   const applyCropPreset = (preset: CropPreset) => {
     setCropPreset(preset);
@@ -1315,7 +1292,11 @@ export const VideoEditorView = memo(function VideoEditorView({
   };
 
   const handleCancelExport = async () => {
-    await api.cancelEditorExport();
+    try {
+      await api.cancelEditorExport();
+    } catch (err) {
+      setEditorError(typeof err === "string" ? err : String(err));
+    }
   };
 
   const filteredLibraryRecordings = useMemo(() => {
@@ -1470,7 +1451,11 @@ export const VideoEditorView = memo(function VideoEditorView({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => api.openPathInFolder(exportResult.outputPath)}
+              onClick={() =>
+                api.openPathInFolder(exportResult.outputPath).catch((err) => {
+                  setEditorError(typeof err === "string" ? err : String(err));
+                })
+              }
               className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-xs text-zinc-100 cursor-pointer"
             >
               <FolderOpen className="w-3.5 h-3.5" />
@@ -1748,7 +1733,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                   <video
                     ref={videoRef}
                     key={activeMediaToken ?? activeClip.token}
-                    src={`http://127.0.0.1:${previewPort}/editor-media/${activeMediaToken}`}
+                    src={`http://127.0.0.1:${previewPort}/editor-media/${encodeURIComponent(activeMediaToken ?? "")}`}
                     preload="auto"
                     playsInline
                     onTimeUpdate={(e) => {
@@ -1826,7 +1811,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                 >
                   {logoActive && logoInfo && (
                     <img
-                      src={`http://127.0.0.1:${previewPort}/editor-media/${logoInfo.token}`}
+                      src={`http://127.0.0.1:${previewPort}/editor-media/${encodeURIComponent(logoInfo.token)}`}
                       alt="Logo preview"
                       style={{
                         ...overlayBoxPositionStyle(logoPos),
@@ -2789,16 +2774,6 @@ export const VideoEditorView = memo(function VideoEditorView({
           {/* Scrollable Zoomed Track Viewport */}
           <div
             ref={timelineScrollRef}
-            onWheel={(e) => {
-              if (!activeClip) return;
-              if (e.ctrlKey) {
-                e.preventDefault();
-                setTimelineZoom((z) => {
-                  const next = e.deltaY < 0 ? z * 1.25 : z / 1.25;
-                  return clamp(Number(next.toFixed(1)), 1, 20);
-                });
-              }
-            }}
             className="flex-1 min-w-0 overflow-x-auto overflow-y-hidden relative"
           >
             <div
@@ -3142,110 +3117,18 @@ export const VideoEditorView = memo(function VideoEditorView({
         </div>
       )}
 
-      {/* Library Picker Modal */}
-      {libraryPickerOpen && (
-        <div
-          onClick={() => setLibraryPickerOpen(false)}
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-2xl rounded-2xl bg-[#111520] border border-white/[0.1] shadow-2xl overflow-hidden max-h-[85vh] flex flex-col"
-          >
-            <div className="flex items-center justify-between px-4 py-3.5 border-b border-white/[0.07] bg-[#0D1017]">
-              <span className="text-sm font-semibold text-zinc-100">
-                Chọn video từ Thư viện
-              </span>
-              <button
-                type="button"
-                onClick={() => setLibraryPickerOpen(false)}
-                className="p-1 rounded-lg hover:bg-white/[0.07] text-zinc-400 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="p-3 border-b border-white/[0.07]">
-              <input
-                type="text"
-                autoFocus
-                value={librarySearch}
-                onChange={(e) => setLibrarySearch(e.target.value)}
-                placeholder="Tìm theo tên kênh hoặc tên file..."
-                className="w-full px-3 py-1.5 rounded-lg sv-input text-xs"
-              />
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-3 space-y-2">
-              {filteredLibraryRecordings.length === 0 ? (
-                <div className="text-center text-xs text-zinc-400 py-8">
-                  Không có video nào trong Thư viện.
-                </div>
-              ) : (
-                filteredLibraryRecordings.map((rec) => {
-                  const pMeta = platformMeta(rec.platform);
-                  return (
-                    <div
-                      key={rec.id}
-                      onClick={async () => {
-                        setLibraryPickerOpen(false);
-                        await addMediaPath(rec.filePath, rec.id, false);
-                      }}
-                      className="group/thumb rounded-lg bg-[#0A0D13] border border-white/[0.08] hover:border-teal-500/50 p-3 flex items-center justify-between gap-3 cursor-pointer"
-                    >
-                      <VideoThumbnail
-                        recordingId={rec.id}
-                        previewPort={previewPort}
-                        alt={rec.fileName}
-                        className="w-20 aspect-video rounded-md border border-white/[0.08] shrink-0 flex items-center justify-center"
-                      >
-                        {(hasImage) =>
-                          !hasImage ? (
-                            <Film className="w-4 h-4 text-zinc-500" />
-                          ) : null
-                        }
-                      </VideoThumbnail>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span
-                            className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border ${
-                              rec.isExternal
-                                ? "bg-amber-500/20 text-amber-300 border-amber-500/35"
-                                : pMeta.badgeClass
-                            }`}
-                          >
-                            {rec.isExternal ? "NGOÀI" : pMeta.tag}
-                          </span>
-                          <span className="text-xs font-semibold text-zinc-100 truncate">
-                            {rec.channelName}
-                          </span>
-                          {rec.isExternal ? (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                              Bên Ngoài
-                            </span>
-                          ) : rec.isEdited ? (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300 border border-violet-500/30">
-                              Đã chỉnh sửa
-                            </span>
-                          ) : null}
-                        </div>
-                        <div className="text-[11px] text-zinc-400 mt-1 font-mono truncate">
-                          {rec.fileName} • {formatDuration(rec.durationSecs)} •{" "}
-                          {formatBytes(rec.fileSizeBytes)} •{" "}
-                          {formatDateTime(rec.startedAt)}
-                        </div>
-                      </div>
-                      <span className="px-2.5 py-1 rounded-md bg-teal-500/15 text-teal-300 text-xs font-medium shrink-0">
-                        + Thêm
-                      </span>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+      <LibraryPickerModal
+        open={libraryPickerOpen}
+        recordings={filteredLibraryRecordings}
+        previewPort={previewPort}
+        search={librarySearch}
+        onSearchChange={setLibrarySearch}
+        onSelect={async (rec) => {
+          setLibraryPickerOpen(false);
+          await addMediaPath(rec.filePath, rec.id, false);
+        }}
+        onClose={() => setLibraryPickerOpen(false)}
+      />
     </div>
   );
 });

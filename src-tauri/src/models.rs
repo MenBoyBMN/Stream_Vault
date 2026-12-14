@@ -127,11 +127,25 @@ impl Platform {
         }
     }
 
+    pub fn is_adult(&self) -> bool {
+        matches!(
+            self,
+            Platform::Chaturbate
+                | Platform::Stripchat
+                | Platform::BongaCams
+                | Platform::Cam4
+                | Platform::CamSoda
+        )
+    }
+
     pub fn default_impersonate(&self) -> bool {
         matches!(
             self,
             Platform::Chaturbate
                 | Platform::Stripchat
+                | Platform::BongaCams
+                | Platform::Cam4
+                | Platform::CamSoda
                 | Platform::Kick
                 | Platform::TikTok
                 | Platform::Facebook
@@ -208,17 +222,12 @@ impl EnginePreference {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RecordMode {
     Auto,
+    #[default]
     AskApproval,
-}
-
-impl Default for RecordMode {
-    fn default() -> Self {
-        RecordMode::AskApproval
-    }
 }
 
 impl RecordMode {
@@ -251,6 +260,14 @@ fn default_live_screenshot_interval_secs() -> u64 {
 }
 
 fn default_auto_cleanup_junk() -> bool {
+    true
+}
+
+fn default_force_ipv4() -> bool {
+    true
+}
+
+fn default_use_system_proxy() -> bool {
     true
 }
 
@@ -487,6 +504,16 @@ pub struct AppSettings {
     pub ytdlp_path_override: Option<String>,
     #[serde(default)]
     pub streamlink_path_override: Option<String>,
+    #[serde(default)]
+    pub global_proxy_url: Option<String>,
+    #[serde(default)]
+    pub adult_proxy_url: Option<String>,
+    #[serde(default = "default_force_ipv4")]
+    pub force_ipv4: bool,
+    #[serde(default = "default_use_system_proxy")]
+    pub use_system_proxy: bool,
+    #[serde(default)]
+    pub adult_impersonate_migrated: bool,
     pub platforms: HashMap<Platform, PlatformConfig>,
 }
 
@@ -519,6 +546,11 @@ impl AppSettings {
             ffmpeg_path_override: None,
             ytdlp_path_override: None,
             streamlink_path_override: None,
+            global_proxy_url: None,
+            adult_proxy_url: None,
+            force_ipv4: true,
+            use_system_proxy: true,
+            adult_impersonate_migrated: true,
             platforms,
         }
     }
@@ -538,6 +570,8 @@ pub struct EngineStatus {
     pub ffmpeg_available: bool,
     pub ffmpeg_path: Option<String>,
     pub ffmpeg_version: Option<String>,
+    #[serde(default)]
+    pub ffprobe_available: bool,
     pub ytdlp_available: bool,
     pub ytdlp_path: Option<String>,
     pub ytdlp_version: Option<String>,
@@ -548,6 +582,39 @@ pub struct EngineStatus {
     pub disk_total_bytes: u64,
     #[serde(default)]
     pub save_dir_used_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SiteDiagnosticStatus {
+    Ok,
+    DnsBlocked,
+    SniOrTimeout,
+    ProxyError,
+    HttpError,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteDiagnosticResult {
+    pub platform: Platform,
+    pub label: String,
+    pub url: String,
+    pub status: SiteDiagnosticStatus,
+    pub http_status: Option<u16>,
+    pub latency_ms: u64,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkDiagnosticReport {
+    pub checked_at: String,
+    pub effective_proxy: Option<String>,
+    pub system_proxy: Option<String>,
+    pub force_ipv4: bool,
+    pub summary: String,
+    pub results: Vec<SiteDiagnosticResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -172,6 +172,7 @@ export function Sidebar({
               <button
                 key={item.id}
                 type="button"
+                aria-current={active ? "page" : undefined}
                 onClick={() => onSelectTab(item.id)}
                 className={`group relative w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-[13px] font-medium transition-all duration-150 cursor-pointer ${
                   active

@@ -9,14 +9,19 @@ use crate::editor::{
 };
 use crate::models::{
     AppSettings, AppStateSnapshot, BulkAddResult, Channel, ChannelStatus, EnginePreference,
-    EngineStatus, Platform, PlatformSpec, RecordMode, RecordingEntry, RefreshAllResult,
-    ResolutionCap,
+    EngineStatus, NetworkDiagnosticReport, Platform, PlatformSpec, RecordMode, RecordingEntry,
+    RefreshAllResult, ResolutionCap,
 };
 use crate::monitor::AppCore;
 use crate::platform::{parse_channel_url, supported_platform_specs};
 use crate::resolver::{probe_channel, ProbeResult};
+use crate::security::{
+    is_allowed_image_extension, is_allowed_video_extension, is_path_within_dir, is_safe_filename,
+    is_valid_id, safe_join_under, validate_binary_override, validate_proxy_url, RwLockExt,
+};
 use crate::tools::{
-    download_or_update_ytdlp, is_windows_autostart_enabled, open_in_file_explorer,
+    diagnose_adult_network, download_or_update_ffmpeg, download_or_update_ytdlp,
+    is_windows_autostart_enabled, open_in_file_explorer, resolve_effective_proxy,
     resolve_ffmpeg_path, resolve_streamlink_path, resolve_ytdlp_path, set_windows_autostart,
 };
 use chrono::{Duration, Utc};
@@ -54,7 +59,7 @@ pub async fn add_channel(
         .unwrap_or(parsed.default_display_name);
 
     {
-        let map = core.channels.read().expect("channels lock");
+        let map = core.channels.read_unpoisoned();
         if map.values().any(|c| c.url.eq_ignore_ascii_case(&parsed.normalized_url)) {
             return Err("Kênh này đã có trong danh sách theo dõi.".to_string());
         }
@@ -90,7 +95,7 @@ pub async fn add_channel(
 
     core.db.upsert_channel(&channel)?;
     {
-        let mut map = core.channels.write().expect("channels lock");
+        let mut map = core.channels.write_unpoisoned();
         map.insert(channel.id.clone(), channel.clone());
     }
     core.emit_state(&app);
@@ -124,7 +129,7 @@ pub async fn add_channels_bulk(
         };
 
         let is_dup = {
-            let map = core.channels.read().expect("channels lock");
+            let map = core.channels.read_unpoisoned();
             map.values()
                 .any(|c| c.url.eq_ignore_ascii_case(&parsed.normalized_url))
         };
@@ -166,7 +171,7 @@ pub async fn add_channels_bulk(
             continue;
         }
         {
-            let mut map = core.channels.write().expect("channels lock");
+            let mut map = core.channels.write_unpoisoned();
             map.insert(channel.id.clone(), channel.clone());
         }
         added.push(channel);
@@ -182,6 +187,7 @@ pub async fn add_channels_bulk(
     Ok(BulkAddResult { added, skipped })
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn update_channel(
     app: AppHandle,
@@ -194,7 +200,7 @@ pub async fn update_channel(
     enabled: bool,
 ) -> Result<Channel, String> {
     let prev_enabled = {
-        let map = core.channels.read().expect("channels lock");
+        let map = core.channels.read_unpoisoned();
         map.get(&id)
             .map(|c| c.enabled)
             .ok_or_else(|| "Không tìm thấy kênh.".to_string())?
@@ -252,7 +258,7 @@ pub async fn update_channel(
 
     core.emit_state(&app);
     core.sync_alert_window(&app);
-    let map = core.channels.read().expect("channels lock");
+    let map = core.channels.read_unpoisoned();
     map.get(&id)
         .cloned()
         .ok_or_else(|| "Không tìm thấy kênh.".to_string())
@@ -264,6 +270,7 @@ pub async fn delete_channel(
     core: State<'_, Arc<AppCore>>,
     id: String,
 ) -> Result<(), String> {
+    let img_dir = safe_join_under(&core.app_data_dir.join("channel_images"), &id)?;
     {
         let mut lock = core.sessions.lock().await;
         if let Some(sess) = lock.get_mut(&id) {
@@ -278,16 +285,21 @@ pub async fn delete_channel(
         let mut ds = core.declined_offline_streak.lock().await;
         ds.remove(&id);
     }
+    {
+        let mut cf = core.consecutive_record_failures.lock().await;
+        cf.remove(&id);
+    }
     core.finalize_and_clear_session(Some(&app), &id, ChannelStatus::Idle, None)
         .await;
 
     core.db.delete_channel(&id)?;
     {
-        let mut map = core.channels.write().expect("channels lock");
+        let mut map = core.channels.write_unpoisoned();
         map.remove(&id);
     }
-    let img_dir = core.app_data_dir.join("channel_images").join(&id);
-    let _ = tokio::fs::remove_dir_all(&img_dir).await;
+    if img_dir.is_dir() {
+        let _ = tokio::fs::remove_dir_all(&img_dir).await;
+    }
     {
         let mut np = core.next_poll_at.lock().await;
         np.remove(&id);
@@ -319,7 +331,7 @@ pub async fn add_channel_images(
     const MAX_AVATAR_IMAGES: usize = 3;
 
     let current_count = {
-        let map = core.channels.read().expect("channels lock");
+        let map = core.channels.read_unpoisoned();
         let ch = map
             .get(&channel_id)
             .ok_or_else(|| "Không tìm thấy kênh.".to_string())?;
@@ -331,7 +343,7 @@ pub async fn add_channel_images(
     }
 
     let remaining = MAX_AVATAR_IMAGES - current_count;
-    let target_dir = core.app_data_dir.join("channel_images").join(&channel_id);
+    let target_dir = safe_join_under(&core.app_data_dir.join("channel_images"), &channel_id)?;
     tokio::fs::create_dir_all(&target_dir)
         .await
         .map_err(|e| format!("Không tạo được thư mục lưu ảnh kênh: {}", e))?;
@@ -364,7 +376,7 @@ pub async fn add_channel_images(
     });
 
     core.emit_state(&app);
-    let map = core.channels.read().expect("channels lock");
+    let map = core.channels.read_unpoisoned();
     map.get(&channel_id)
         .cloned()
         .ok_or_else(|| "Không tìm thấy kênh.".to_string())
@@ -377,12 +389,15 @@ pub async fn remove_channel_image(
     channel_id: String,
     image_name: String,
 ) -> Result<Channel, String> {
-    if image_name.contains('/') || image_name.contains('\\') || image_name.contains("..") {
+    if !is_valid_id(&channel_id) {
+        return Err("Định danh kênh không hợp lệ.".to_string());
+    }
+    if !is_safe_filename(&image_name) {
         return Err("Tên tệp ảnh không hợp lệ.".to_string());
     }
 
     let existed = {
-        let map = core.channels.read().expect("channels lock");
+        let map = core.channels.read_unpoisoned();
         let ch = map
             .get(&channel_id)
             .ok_or_else(|| "Không tìm thấy kênh.".to_string())?;
@@ -393,16 +408,15 @@ pub async fn remove_channel_image(
         core.update_channel_state(&channel_id, |ch| {
             ch.avatar_images.retain(|n| n != &image_name);
         });
-        let img_path = core
-            .app_data_dir
-            .join("channel_images")
-            .join(&channel_id)
-            .join(&image_name);
-        let _ = tokio::fs::remove_file(&img_path).await;
+        let ch_dir = safe_join_under(&core.app_data_dir.join("channel_images"), &channel_id)?;
+        let img_path = ch_dir.join(&image_name);
+        if img_path.is_file() {
+            let _ = tokio::fs::remove_file(&img_path).await;
+        }
         core.emit_state(&app);
     }
 
-    let map = core.channels.read().expect("channels lock");
+    let map = core.channels.read_unpoisoned();
     map.get(&channel_id)
         .cloned()
         .ok_or_else(|| "Không tìm thấy kênh.".to_string())
@@ -423,16 +437,14 @@ pub async fn set_channel_screenshot_config(
         ch.screenshot_interval_override = clamped_interval;
     });
 
+    let default_live_ss = core.settings.read_unpoisoned().live_screenshot_enabled;
     let (is_recording, effective_enabled) = {
-        let settings = core.settings.read().expect("settings lock").clone();
-        let map = core.channels.read().expect("channels lock");
+        let map = core.channels.read_unpoisoned();
         let ch = map
             .get(&id)
             .ok_or_else(|| "Không tìm thấy kênh.".to_string())?;
         let rec = ch.status == ChannelStatus::Recording;
-        let en = ch
-            .screenshot_enabled_override
-            .unwrap_or(settings.live_screenshot_enabled);
+        let en = ch.screenshot_enabled_override.unwrap_or(default_live_ss);
         (rec, en)
     };
 
@@ -454,7 +466,7 @@ pub async fn set_channel_screenshot_config(
     }
 
     core.emit_state(&app);
-    let map = core.channels.read().expect("channels lock");
+    let map = core.channels.read_unpoisoned();
     map.get(&id)
         .cloned()
         .ok_or_else(|| "Không tìm thấy kênh.".to_string())
@@ -475,6 +487,10 @@ pub async fn check_channel_now(
     core: State<'_, Arc<AppCore>>,
     id: String,
 ) -> Result<(), String> {
+    {
+        let mut cf = core.consecutive_record_failures.lock().await;
+        cf.remove(&id);
+    }
     core.update_channel_state(&id, |ch| {
         ch.enabled = true;
         if !matches!(ch.status, ChannelStatus::Recording | ChannelStatus::Finalizing) {
@@ -494,14 +510,12 @@ pub async fn check_all_channels_now(
     app: AppHandle,
     core: State<'_, Arc<AppCore>>,
 ) -> Result<RefreshAllResult, String> {
-    let paused = {
-        core.settings
-            .read()
-            .expect("settings lock")
-            .global_monitoring_paused
-    };
+    let paused = core
+        .settings
+        .read_unpoisoned()
+        .global_monitoring_paused;
     if paused {
-        let total = core.channels.read().expect("channels lock").len();
+        let total = core.channels.read_unpoisoned().len();
         return Ok(RefreshAllResult {
             queued: 0,
             skipped: total,
@@ -509,7 +523,7 @@ pub async fn check_all_channels_now(
     }
 
     let (updated_channels, queued_ids, skipped) = {
-        let mut map = core.channels.write().expect("channels lock");
+        let mut map = core.channels.write_unpoisoned();
         let mut updated = Vec::new();
         let mut queued = Vec::new();
         let mut skipped_count = 0usize;
@@ -533,6 +547,12 @@ pub async fn check_all_channels_now(
     }
 
     if !queued_ids.is_empty() {
+        {
+            let mut cf = core.consecutive_record_failures.lock().await;
+            for qid in &queued_ids {
+                cf.remove(qid);
+            }
+        }
         core.emit_state(&app);
         core.schedule_immediate_polls(&queued_ids).await;
     }
@@ -563,6 +583,10 @@ pub async fn stop_channel_recording(
         let mut ds = core.declined_offline_streak.lock().await;
         ds.remove(&id);
     }
+    {
+        let mut cf = core.consecutive_record_failures.lock().await;
+        cf.remove(&id);
+    }
     core.finalize_and_clear_session(
         Some(&app),
         &id,
@@ -580,6 +604,10 @@ pub async fn resume_channel_recording(
     core: State<'_, Arc<AppCore>>,
     id: String,
 ) -> Result<(), String> {
+    {
+        let mut cf = core.consecutive_record_failures.lock().await;
+        cf.remove(&id);
+    }
     core.update_channel_state(&id, |ch| {
         ch.enabled = true;
         ch.status = ChannelStatus::Monitoring;
@@ -596,14 +624,12 @@ pub async fn approve_channel_recording(
     core: State<'_, Arc<AppCore>>,
     id: String,
 ) -> Result<(), String> {
-    let (ch, settings) = {
-        let map = core.channels.read().expect("channels lock");
-        let ch = map
-            .get(&id)
+    let settings = core.settings.read_unpoisoned().clone();
+    let ch = {
+        let map = core.channels.read_unpoisoned();
+        map.get(&id)
             .cloned()
-            .ok_or_else(|| "Không tìm thấy kênh.".to_string())?;
-        let s = core.settings.read().expect("settings lock").clone();
-        (ch, s)
+            .ok_or_else(|| "Không tìm thấy kênh.".to_string())?
     };
 
     if matches!(
@@ -616,6 +642,10 @@ pub async fn approve_channel_recording(
     {
         let mut ds = core.declined_offline_streak.lock().await;
         ds.remove(&id);
+    }
+    {
+        let mut cf = core.consecutive_record_failures.lock().await;
+        cf.remove(&id);
     }
 
     let cached_opt = {
@@ -657,6 +687,7 @@ pub async fn approve_channel_recording(
         .unwrap_or(settings.default_resolution)
         .max_height();
     let platform_cfg = settings.platforms.get(&ch.platform).cloned();
+    let effective_proxy = resolve_effective_proxy(&settings, ch.platform);
 
     let probe = probe_channel(
         ytdlp_path.as_deref(),
@@ -664,6 +695,8 @@ pub async fn approve_channel_recording(
         &ch,
         cap,
         platform_cfg.as_ref(),
+        effective_proxy.as_deref(),
+        settings.force_ipv4,
     )
     .await;
     let now_str = Utc::now().to_rfc3339();
@@ -802,7 +835,7 @@ pub async fn delete_recording(
     if delete_file {
         if let Some(p) = path_opt {
             let path = Path::new(&p);
-            let save_dir = core.settings.read().expect("settings lock").save_dir.clone();
+            let save_dir = core.settings.read_unpoisoned().save_dir.clone();
             remove_proxy_for_source(&save_dir, path).await;
             if path.is_file() {
                 let _ = tokio::fs::remove_file(path).await;
@@ -840,9 +873,27 @@ pub async fn update_settings(
     settings.min_free_disk_gb = settings.min_free_disk_gb.clamp(1, 500);
     settings.max_folder_size_gb = settings.max_folder_size_gb.clamp(0, 100_000);
     settings.live_screenshot_interval_secs = settings.live_screenshot_interval_secs.clamp(4, 3600);
+    settings.ffmpeg_path_override =
+        validate_binary_override(settings.ffmpeg_path_override.as_deref(), &["ffmpeg"], "FFmpeg")?;
+    settings.ytdlp_path_override = validate_binary_override(
+        settings.ytdlp_path_override.as_deref(),
+        &["yt-dlp", "yt_dlp"],
+        "yt-dlp",
+    )?;
+    settings.streamlink_path_override = validate_binary_override(
+        settings.streamlink_path_override.as_deref(),
+        &["streamlink"],
+        "Streamlink",
+    )?;
+    settings.global_proxy_url = validate_proxy_url(settings.global_proxy_url.as_deref())?;
+    settings.adult_proxy_url = validate_proxy_url(settings.adult_proxy_url.as_deref())?;
+    for cfg in settings.platforms.values_mut() {
+        cfg.proxy_url = validate_proxy_url(cfg.proxy_url.as_deref())?;
+    }
+    settings.ensure_all_platforms();
 
     let (prev_autostart, prev_ghost_mode) = {
-        let lock = core.settings.read().expect("settings lock");
+        let lock = core.settings.read_unpoisoned();
         (lock.auto_start, lock.ghost_mode)
     };
     if settings.ghost_mode {
@@ -857,12 +908,17 @@ pub async fn update_settings(
     }
 
     if !settings.save_dir.trim().is_empty() {
-        let _ = std::fs::create_dir_all(&settings.save_dir);
+        if let Err(e) = std::fs::create_dir_all(&settings.save_dir) {
+            crate::logger::warn(&format!(
+                "Could not create save_dir '{}': {}",
+                settings.save_dir, e
+            ));
+        }
     }
 
     core.db.save_settings(&settings)?;
     {
-        let mut lock = core.settings.write().expect("settings lock");
+        let mut lock = core.settings.write_unpoisoned();
         *lock = settings.clone();
     }
     if let Some(menu_state) = app.try_state::<crate::TrayAutostartMenuItem>() {
@@ -905,11 +961,11 @@ pub async fn set_auto_start(
     core: State<'_, Arc<AppCore>>,
     enabled: bool,
 ) -> Result<bool, String> {
-    let ghost = core.settings.read().expect("settings lock").ghost_mode;
+    let ghost = core.settings.read_unpoisoned().ghost_mode;
     let effective = if ghost { true } else { enabled };
     set_windows_autostart(effective)?;
     let updated = {
-        let mut lock = core.settings.write().expect("settings lock");
+        let mut lock = core.settings.write_unpoisoned();
         lock.auto_start = effective;
         lock.clone()
     };
@@ -928,7 +984,7 @@ pub async fn toggle_global_monitoring(
     paused: bool,
 ) -> Result<(), String> {
     let updated = {
-        let mut lock = core.settings.write().expect("settings lock");
+        let mut lock = core.settings.write_unpoisoned();
         lock.global_monitoring_paused = paused;
         lock.clone()
     };
@@ -955,16 +1011,51 @@ pub async fn download_or_update_ytdlp_cmd(
     app: AppHandle,
     core: State<'_, Arc<AppCore>>,
 ) -> Result<String, String> {
-    let ver = download_or_update_ytdlp(&core.app_data_dir).await?;
+    let proxy = {
+        let s = core.settings.read_unpoisoned();
+        resolve_effective_proxy(&s, Platform::Generic)
+    };
+    let ver = download_or_update_ytdlp(&core.app_data_dir, proxy.as_deref()).await?;
     core.refresh_engine_status().await;
     core.recover_storage_full_channels(&app).await;
     core.emit_state(&app);
     Ok(ver)
 }
 
+#[tauri::command]
+pub async fn download_or_update_ffmpeg_cmd(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+) -> Result<String, String> {
+    let proxy = {
+        let s = core.settings.read_unpoisoned();
+        resolve_effective_proxy(&s, Platform::Generic)
+    };
+    let ver = download_or_update_ffmpeg(&core.app_data_dir, proxy.as_deref()).await?;
+    core.refresh_engine_status().await;
+    core.recover_storage_full_channels(&app).await;
+    core.emit_state(&app);
+    Ok(ver)
+}
+
+#[tauri::command]
+pub async fn diagnose_adult_network_cmd(
+    core: State<'_, Arc<AppCore>>,
+) -> Result<NetworkDiagnosticReport, String> {
+    let settings = core.settings.read_unpoisoned().clone();
+    Ok(diagnose_adult_network(&settings).await)
+}
+
+#[tauri::command]
+pub fn open_logs_folder(core: State<'_, Arc<AppCore>>) -> Result<(), String> {
+    let logs_dir = crate::logger::log_dir_path().unwrap_or_else(|| core.app_data_dir.join("logs"));
+    let _ = std::fs::create_dir_all(&logs_dir);
+    open_in_file_explorer(&logs_dir.to_string_lossy())
+}
+
 fn register_media_token(core: &AppCore, path: &Path) -> String {
     let target_str = path.to_string_lossy().to_string();
-    let mut map = core.editor_media.write().expect("editor_media lock");
+    let mut map = core.editor_media.write_unpoisoned();
     for (tok, existing) in map.iter() {
         if existing.to_string_lossy().eq_ignore_ascii_case(&target_str) {
             return tok.clone();
@@ -989,7 +1080,7 @@ pub async fn probe_and_register_editor_media(
         return Err(format!("Không tìm thấy file video: {}", trimmed));
     }
 
-    let settings = core.settings.read().expect("settings lock").clone();
+    let settings = core.settings.read_unpoisoned().clone();
     let ffmpeg_path = resolve_ffmpeg_path(&settings, &core.app_data_dir)
         .ok_or_else(|| "Chưa tìm thấy FFmpeg trên hệ thống.".to_string())?;
 
@@ -1026,6 +1117,9 @@ pub async fn register_editor_image(
     if !path.is_file() {
         return Err(format!("Không tìm thấy file ảnh: {}", trimmed));
     }
+    if !is_allowed_image_extension(&path) {
+        return Err("Chỉ hỗ trợ định dạng ảnh PNG, JPG, WEBP, GIF hoặc BMP.".to_string());
+    }
 
     let token = register_media_token(&core, &path);
     let file_name = path
@@ -1061,7 +1155,7 @@ pub async fn create_editor_preview_proxy(
         return Err(format!("Không tìm thấy file video: {}", trimmed));
     }
 
-    let settings = core.settings.read().expect("settings lock").clone();
+    let settings = core.settings.read_unpoisoned().clone();
     let ffmpeg_path = resolve_ffmpeg_path(&settings, &core.app_data_dir)
         .ok_or_else(|| "Chưa tìm thấy FFmpeg trên hệ thống.".to_string())?;
 
@@ -1080,7 +1174,7 @@ pub async fn export_edited_video(
     core: State<'_, Arc<AppCore>>,
     request: EditorExportRequest,
 ) -> Result<EditorExportResult, String> {
-    let settings = core.settings.read().expect("settings lock").clone();
+    let settings = core.settings.read_unpoisoned().clone();
     let ffmpeg_path = resolve_ffmpeg_path(&settings, &core.app_data_dir)
         .ok_or_else(|| "Chưa tìm thấy FFmpeg trên hệ thống.".to_string())?;
 
@@ -1150,27 +1244,35 @@ pub async fn export_edited_video(
             is_edited: true,
             is_external: false,
         };
-        if core.db.insert_recording(&entry).is_ok() {
-            let app_data_dir = core.app_data_dir.clone();
-            let ffmpeg_clone = ffmpeg_path.clone();
-            let thumb_sem = Arc::clone(&core.thumb_semaphore);
-            let thumb_locks = Arc::clone(&core.thumb_locks);
-            let rec_id = entry.id.clone();
-            let video_path = PathBuf::from(&entry.file_path);
-            let dur = entry.duration_secs;
-            tokio::spawn(async move {
-                let _ = crate::preview_server::ensure_recording_thumbnail(
-                    &app_data_dir,
-                    &ffmpeg_clone,
-                    &thumb_sem,
-                    &thumb_locks,
-                    &rec_id,
-                    &video_path,
-                    dur,
-                )
-                .await;
-            });
-            result.recording = Some(entry);
+        match core.db.insert_recording(&entry) {
+            Ok(()) => {
+                let app_data_dir = core.app_data_dir.clone();
+                let ffmpeg_clone = ffmpeg_path.clone();
+                let thumb_sem = Arc::clone(&core.thumb_semaphore);
+                let thumb_locks = Arc::clone(&core.thumb_locks);
+                let rec_id = entry.id.clone();
+                let video_path = PathBuf::from(&entry.file_path);
+                let dur = entry.duration_secs;
+                tokio::spawn(async move {
+                    let _ = crate::preview_server::ensure_recording_thumbnail(
+                        &app_data_dir,
+                        &ffmpeg_clone,
+                        &thumb_sem,
+                        &thumb_locks,
+                        &rec_id,
+                        &video_path,
+                        dur,
+                    )
+                    .await;
+                });
+                result.recording = Some(entry);
+            }
+            Err(e) => {
+                crate::logger::error(&format!(
+                    "Failed to insert exported recording '{}': {}",
+                    entry.file_path, e
+                ));
+            }
         }
     }
 
@@ -1180,9 +1282,14 @@ pub async fn export_edited_video(
             let mut seen_rec_ids = HashSet::new();
             let mut seen_paths = HashSet::new();
             let mut deleted_count = 0usize;
+            let save_dir_path = Path::new(&settings.save_dir);
 
             for clip in &request.clips {
+                let mut matched_tracked_path: Option<String> = None;
                 if let Some(ref rid) = clip.recording_id {
+                    if let Ok(Some(rec)) = core.db.get_recording(rid) {
+                        matched_tracked_path = Some(rec.file_path);
+                    }
                     if seen_rec_ids.insert(rid.clone()) {
                         let _ = core.db.delete_recording(rid);
                         remove_recording_thumbnail(&core, rid).await;
@@ -1194,6 +1301,15 @@ pub async fn export_edited_video(
                     && seen_paths.insert(p_norm)
                 {
                     let p = Path::new(&clip.file_path);
+                    let is_tracked_match = matched_tracked_path
+                        .as_deref()
+                        .map(|tp| tp.trim().eq_ignore_ascii_case(clip.file_path.trim()))
+                        .unwrap_or(false);
+                    let is_safe_save_dir_video =
+                        is_path_within_dir(p, save_dir_path) && is_allowed_video_extension(p);
+                    if !is_tracked_match && !is_safe_save_dir_video {
+                        continue;
+                    }
                     remove_proxy_for_source(&settings.save_dir, p).await;
                     if p.is_file() && tokio::fs::remove_file(p).await.is_ok() {
                         deleted_count += 1;
@@ -1247,7 +1363,7 @@ pub async fn export_channels_bundle(
     include_avatars: bool,
 ) -> Result<String, String> {
     let channels: Vec<Channel> = {
-        let map = core.channels.read().expect("channels lock");
+        let map = core.channels.read_unpoisoned();
         map.values().cloned().collect()
     };
     let app_data_dir = core.app_data_dir.clone();
@@ -1272,7 +1388,7 @@ pub async fn export_channels_to_file(
         return Err("Đường dẫn file xuất không hợp lệ.".to_string());
     }
     let channels: Vec<Channel> = {
-        let map = core.channels.read().expect("channels lock");
+        let map = core.channels.read_unpoisoned();
         map.values().cloned().collect()
     };
     let app_data_dir = core.app_data_dir.clone();
@@ -1303,6 +1419,7 @@ pub async fn preview_channels_import(
     source: String,
     is_file: bool,
 ) -> Result<ChannelImportPreview, String> {
+    const MAX_IMPORT_FILE_BYTES: u64 = 20 * 1024 * 1024;
     let raw_text = if is_file {
         let trimmed = source.trim();
         if trimmed.is_empty() {
@@ -1312,6 +1429,20 @@ pub async fn preview_channels_import(
         if !path.is_file() {
             return Err(format!("Không tìm thấy file: {}", trimmed));
         }
+        let ext_ok = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| matches!(s.to_ascii_lowercase().as_str(), "json" | "txt" | "svchannels"))
+            .unwrap_or(false);
+        if !ext_ok {
+            return Err("Chỉ hỗ trợ đọc file .json, .txt hoặc .svchannels.".to_string());
+        }
+        let meta = tokio::fs::metadata(&path)
+            .await
+            .map_err(|e| format!("Không kiểm tra được file chia sẻ: {}", e))?;
+        if meta.len() > MAX_IMPORT_FILE_BYTES {
+            return Err("File chia sẻ vượt quá giới hạn tối đa 20 MB.".to_string());
+        }
         tokio::fs::read_to_string(&path)
             .await
             .map_err(|e| format!("Không đọc được file chia sẻ: {}", e))?
@@ -1320,7 +1451,7 @@ pub async fn preview_channels_import(
     };
 
     let existing: Vec<Channel> = {
-        let map = core.channels.read().expect("channels lock");
+        let map = core.channels.read_unpoisoned();
         map.values().cloned().collect()
     };
     parse_import_source(&raw_text, &existing)
@@ -1333,7 +1464,8 @@ pub async fn import_channels_bundle(
     items: Vec<ImportPreviewItem>,
     overwrite_duplicates: bool,
 ) -> Result<ChannelImportResult, String> {
-    let mut added_ids: Vec<String> = Vec::new();
+    let mut enabled_added_ids: Vec<String> = Vec::new();
+    let mut added_count = 0usize;
     let mut updated_count = 0usize;
     let mut skipped_count = 0usize;
     let mut errors: Vec<String> = Vec::new();
@@ -1344,21 +1476,26 @@ pub async fn import_channels_bundle(
             skipped_count += 1;
             continue;
         }
-        let Some(norm_url) = item.normalized_url.clone() else {
-            skipped_count += 1;
-            continue;
+        let candidate_url = item
+            .normalized_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| item.raw_url.trim());
+        let parsed = match parse_channel_url(candidate_url) {
+            Ok(p) => p,
+            Err(err) => {
+                errors.push(format!("{} — {}", candidate_url, err));
+                skipped_count += 1;
+                continue;
+            }
         };
-        let Some(platform) = item.platform else {
-            skipped_count += 1;
-            continue;
-        };
-        let Some(streamer_slug) = item.streamer_slug.clone() else {
-            skipped_count += 1;
-            continue;
-        };
+        let norm_url = parsed.normalized_url;
+        let platform = parsed.platform;
+        let streamer_slug = parsed.streamer_slug;
 
         let existing_match: Option<(String, bool)> = {
-            let map = core.channels.read().expect("channels lock");
+            let map = core.channels.read_unpoisoned();
             map.values()
                 .find(|c| c.url.eq_ignore_ascii_case(&norm_url))
                 .map(|c| (c.id.clone(), c.avatar_images.is_empty()))
@@ -1409,7 +1546,7 @@ pub async fn import_channels_bundle(
         };
 
         let display_name = if item.display_name.trim().is_empty() {
-            streamer_slug.clone()
+            parsed.default_display_name
         } else {
             item.display_name.trim().to_string()
         };
@@ -1456,24 +1593,20 @@ pub async fn import_channels_bundle(
             continue;
         }
         {
-            let mut map = core.channels.write().expect("channels lock");
+            let mut map = core.channels.write_unpoisoned();
             map.insert(channel.id.clone(), channel.clone());
         }
+        added_count += 1;
         if channel.enabled {
-            added_ids.push(channel.id);
-        } else {
-            added_ids.push(String::new());
+            enabled_added_ids.push(channel.id);
         }
         changed = true;
     }
 
-    let added_count = added_ids.len();
     if changed {
         core.emit_state(&app);
-        for ch_id in added_ids {
-            if !ch_id.is_empty() {
-                core.schedule_immediate_poll(&ch_id).await;
-            }
+        for ch_id in enabled_added_ids {
+            core.schedule_immediate_poll(&ch_id).await;
         }
     }
 

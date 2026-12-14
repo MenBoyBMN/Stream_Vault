@@ -1,12 +1,25 @@
+let sharedAudioCtx: AudioContext | null = null;
+
+function getAudioContext(): AudioContext | null {
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext })
+      .webkitAudioContext;
+  if (!AudioCtx) return null;
+  if (!sharedAudioCtx || sharedAudioCtx.state === "closed") {
+    sharedAudioCtx = new AudioCtx();
+  }
+  return sharedAudioCtx;
+}
+
 export function playAlertChime(): void {
   try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext })
-        .webkitAudioContext;
-    if (!AudioCtx) return;
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === "suspended") {
+      ctx.resume().catch(() => {});
+    }
 
-    const ctx = new AudioCtx();
     const now = ctx.currentTime;
 
     const playTone = (freq: number, startOffset: number, duration: number) => {
@@ -30,10 +43,6 @@ export function playAlertChime(): void {
 
     playTone(587.33, 0, 0.16);
     playTone(880.0, 0.14, 0.24);
-
-    window.setTimeout(() => {
-      ctx.close().catch(() => {});
-    }, 600);
   } catch {
     // Ignore audio context errors when autoplay/audio device is unavailable
   }

@@ -4,6 +4,7 @@ import {
   createMockChannel,
   getMockEditorMedia,
   getMockJunkReport,
+  getMockNetworkDiagnostics,
   getMockPlatforms,
   getMockRecordings,
   getMockState,
@@ -32,6 +33,7 @@ import type {
   EngineStatus,
   ImportPreviewItem,
   JunkScanReport,
+  NetworkDiagnosticReport,
   PlatformSpec,
   RecordMode,
   RecordingEntry,
@@ -106,16 +108,16 @@ export const api = {
     invoke<Channel>("remove_channel_image", { channelId, imageName }),
 
   channelImageUrl: (previewPort: number, channelId: string, imageName: string) =>
-    imageName.startsWith("data:")
+    imageName.startsWith("data:image/")
       ? imageName
-      : `http://127.0.0.1:${previewPort}/channel-images/${channelId}/${encodeURIComponent(imageName)}`,
+      : `http://127.0.0.1:${previewPort}/channel-images/${encodeURIComponent(channelId)}/${encodeURIComponent(imageName)}`,
 
   liveScreenshotUrl: (
     previewPort: number,
     sessionId: string,
     version: string
   ) =>
-    version.startsWith("data:")
+    version.startsWith("data:image/")
       ? version
       : previewPort > 0
       ? `http://127.0.0.1:${previewPort}/live/${encodeURIComponent(sessionId)}/snapshot.jpg?t=${encodeURIComponent(version)}`
@@ -189,6 +191,19 @@ export const api = {
 
   downloadOrUpdateYtdlp: () =>
     invoke<string>("download_or_update_ytdlp_cmd"),
+
+  downloadOrUpdateFfmpeg: () =>
+    invoke<string>("download_or_update_ffmpeg_cmd"),
+
+  diagnoseAdultNetwork: () =>
+    isBrowserDevPreview()
+      ? getMockNetworkDiagnostics()
+      : invoke<NetworkDiagnosticReport>("diagnose_adult_network_cmd"),
+
+  openLogsFolder: () =>
+    isBrowserDevPreview()
+      ? Promise.resolve()
+      : invoke<void>("open_logs_folder"),
 
   probeAndRegisterEditorMedia: async (filePath: string) =>
     isBrowserDevPreview()

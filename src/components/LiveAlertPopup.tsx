@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ExternalLink, Radio, Video, X } from "lucide-react";
 import { api } from "../lib/api";
-import { formatDateTime, platformMeta } from "../lib/format";
+import { formatDateTime, formatError, platformMeta } from "../lib/format";
 import { playAlertChime } from "../lib/sound";
 import type { AppStateSnapshot } from "../types";
 
@@ -19,16 +19,21 @@ export function LiveAlertPopup() {
 
   useEffect(() => {
     let mounted = true;
-    api.getAppState().then((snap) => {
-      if (!mounted) return;
-      setState(snap);
-      const count = snap.channels.filter((c) => c.status === "pendingApproval").length;
-      prevPendingCountRef.current = count;
-      if (count > 0) {
-        setRemainingMs(AUTO_DISMISS_MS);
-        setAlertActive(true);
-      }
-    });
+    api
+      .getAppState()
+      .then((snap) => {
+        if (!mounted) return;
+        setState(snap);
+        const count = snap.channels.filter(
+          (c) => c.status === "pendingApproval"
+        ).length;
+        prevPendingCountRef.current = count;
+        if (count > 0) {
+          setRemainingMs(AUTO_DISMISS_MS);
+          setAlertActive(true);
+        }
+      })
+      .catch(() => {});
 
     const unlistenState = api.onStateUpdated((snap) => {
       if (!mounted) return;
@@ -53,8 +58,8 @@ export function LiveAlertPopup() {
 
     return () => {
       mounted = false;
-      unlistenState.then((u) => u());
-      unlistenTrigger.then((u) => u());
+      unlistenState.then((u) => u()).catch(() => {});
+      unlistenTrigger.then((u) => u()).catch(() => {});
     };
   }, []);
 
@@ -79,7 +84,7 @@ export function LiveAlertPopup() {
   useEffect(() => {
     if (alertActive && remainingMs <= 0 && !isHovered && !hasBusyAction) {
       setAlertActive(false);
-      api.dismissAlertPopup();
+      api.dismissAlertPopup().catch(() => {});
     }
   }, [alertActive, remainingMs, isHovered, hasBusyAction]);
 
@@ -111,6 +116,11 @@ export function LiveAlertPopup() {
     });
     try {
       await api.declineChannelRecording(id);
+    } catch (err) {
+      setErrors((prev) => ({
+        ...prev,
+        [id]: formatError(err),
+      }));
     } finally {
       setBusyIds((prev) => ({ ...prev, [id]: false }));
     }
@@ -170,7 +180,7 @@ export function LiveAlertPopup() {
             type="button"
             onClick={() => {
               setAlertActive(false);
-              api.showMainWindow();
+              api.showMainWindow().catch(() => {});
             }}
             title="Mở cửa sổ chính StreamVault"
             className="flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.11] text-[11px] text-zinc-200 transition-colors cursor-pointer"
@@ -182,7 +192,7 @@ export function LiveAlertPopup() {
             type="button"
             onClick={() => {
               setAlertActive(false);
-              api.dismissAlertPopup();
+              api.dismissAlertPopup().catch(() => {});
             }}
             title="Thu gọn thông báo (vẫn giữ chờ duyệt trong app)"
             aria-label="Thu gọn thông báo"

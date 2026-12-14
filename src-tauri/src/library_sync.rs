@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 pub struct ActiveWriteGuard {
@@ -188,7 +188,7 @@ pub fn scan_save_dir_videos(save_dir: &str) -> Vec<ScannedVideoFile> {
 
 async fn remove_thumbnail_file(
     app_data_dir: &Path,
-    thumb_locks: &Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    thumb_locks: &crate::preview_server::ThumbLockMap,
     recording_id: &str,
 ) {
     let thumb_path = recording_thumbnail_path(app_data_dir, recording_id);
@@ -208,7 +208,7 @@ pub async fn sync_recordings_with_save_dir(
     save_dir: &str,
     active_write_paths: &HashSet<String>,
     thumb_semaphore: &Arc<Semaphore>,
-    thumb_locks: &Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    thumb_locks: &crate::preview_server::ThumbLockMap,
 ) -> Result<(Vec<RecordingEntry>, bool), String> {
     let save_dir_owned = save_dir.to_string();
     let scanned = tokio::task::spawn_blocking(move || scan_save_dir_videos(&save_dir_owned))
@@ -366,6 +366,7 @@ pub async fn sync_recordings_with_save_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::Mutex;
 
     #[test]
     fn path_under_dir_checks_boundaries_properly() {

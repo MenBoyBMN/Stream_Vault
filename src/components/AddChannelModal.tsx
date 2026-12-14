@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useId, useMemo, useState } from "react";
 import { Layers, Plus, Radio, X } from "lucide-react";
+import { useEscapeKey } from "../hooks/useEscapeKey";
 import type {
   BulkAddResult,
   EnginePreference,
@@ -47,14 +48,20 @@ export function AddChannelModal({
   const [error, setError] = useState<string | null>(null);
   const [bulkResult, setBulkResult] = useState<BulkAddResult | null>(null);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  const urlInputId = useId();
+  const displayNameId = useId();
+  const bulkUrlsId = useId();
+  const resolutionId = useId();
+  const engineId = useId();
+  const recordModeId = useId();
+
+  const handleClose = useCallback(() => {
+    setError(null);
+    setBulkResult(null);
+    onClose();
+  }, [onClose]);
+
+  useEscapeKey(open, handleClose);
 
   const groupedPlatforms = useMemo(() => {
     const map = new Map<string, PlatformSpec[]>();
@@ -67,12 +74,6 @@ export function AddChannelModal({
   }, [supportedPlatforms]);
 
   if (!open) return null;
-
-  const handleClose = () => {
-    setError(null);
-    setBulkResult(null);
-    onClose();
-  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -211,10 +212,14 @@ export function AddChannelModal({
           {mode === "single" ? (
             <>
               <div>
-                <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                <label
+                  htmlFor={urlInputId}
+                  className="block text-xs font-medium text-zinc-300 mb-1.5"
+                >
                   Đường dẫn livestream / kênh / luồng trực tiếp (.m3u8, .flv, rtmp://)
                 </label>
                 <input
+                  id={urlInputId}
                   type="text"
                   autoFocus
                   value={url}
@@ -225,10 +230,14 @@ export function AddChannelModal({
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                <label
+                  htmlFor={displayNameId}
+                  className="block text-xs font-medium text-zinc-300 mb-1.5"
+                >
                   Tên hiển thị <span className="text-zinc-500">(tùy chọn)</span>
                 </label>
                 <input
+                  id={displayNameId}
                   type="text"
                   value={displayName}
                   onChange={(e) => setDisplayName(e.target.value)}
@@ -239,10 +248,14 @@ export function AddChannelModal({
             </>
           ) : (
             <div>
-              <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+              <label
+                htmlFor={bulkUrlsId}
+                className="block text-xs font-medium text-zinc-300 mb-1.5"
+              >
                 Danh sách URL <span className="text-zinc-500">(mỗi dòng 1 đường dẫn)</span>
               </label>
               <textarea
+                id={bulkUrlsId}
                 rows={6}
                 autoFocus
                 value={bulkUrls}
@@ -255,10 +268,14 @@ export function AddChannelModal({
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
-              <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+              <label
+                htmlFor={resolutionId}
+                className="block text-xs font-medium text-zinc-300 mb-1.5"
+              >
                 Độ phân giải tối đa
               </label>
               <select
+                id={resolutionId}
                 value={resolution}
                 onChange={(e) =>
                   setResolution(e.target.value as ResolutionCap | "")
@@ -274,10 +291,14 @@ export function AddChannelModal({
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+              <label
+                htmlFor={engineId}
+                className="block text-xs font-medium text-zinc-300 mb-1.5"
+              >
                 Engine bắt luồng
               </label>
               <select
+                id={engineId}
                 value={engine}
                 onChange={(e) =>
                   setEngine(e.target.value as EnginePreference | "")
@@ -292,10 +313,14 @@ export function AddChannelModal({
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+              <label
+                htmlFor={recordModeId}
+                className="block text-xs font-medium text-zinc-300 mb-1.5"
+              >
                 Chế độ khi phát hiện live
               </label>
               <select
+                id={recordModeId}
                 value={recordMode}
                 onChange={(e) =>
                   setRecordMode(e.target.value as RecordMode | "")

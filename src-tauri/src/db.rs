@@ -18,6 +18,13 @@ impl Database {
         }
         let conn = Connection::open(db_path)
             .map_err(|e| format!("Không mở được SQLite: {}", e))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;",
+        )
+        .map_err(|e| format!("Lỗi cấu hình SQLite PRAGMA: {}", e))?;
         let db = Self {
             conn: Mutex::new(conn),
         };
@@ -29,6 +36,7 @@ impl Database {
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory()
             .map_err(|e| format!("Không mở được SQLite in-memory: {}", e))?;
+        let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
         let db = Self {
             conn: Mutex::new(conn),
         };
@@ -165,6 +173,13 @@ impl Database {
             .map_err(|e| format!("Lỗi nâng cấp schema recordings (is_external): {}", e))?;
         }
 
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_recordings_started_at ON recordings(started_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_recordings_channel_id ON recordings(channel_id);
+             CREATE INDEX IF NOT EXISTS idx_recordings_file_path ON recordings(file_path);",
+        )
+        .map_err(|e| format!("Lỗi tạo index SQLite: {}", e))?;
+
         Ok(())
     }
 
@@ -181,13 +196,40 @@ impl Database {
 
         match raw {
             Some(json_str) => {
-                let mut parsed: AppSettings = serde_json::from_str(&json_str).unwrap_or_else(|_| {
-                    AppSettings::default_with_save_dir(default_save_dir.to_string())
-                });
+                let mut parsed: AppSettings = match serde_json::from_str(&json_str) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        crate::logger::warn(&format!(
+                            "Corrupted app_settings JSON backed up to app_settings_corrupt_backup: {}",
+                            e
+                        ));
+                        let _ = conn.execute(
+                            "INSERT INTO kv_settings (key, value) VALUES ('app_settings_corrupt_backup', ?1)
+                             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            params![json_str],
+                        );
+                        AppSettings::default_with_save_dir(default_save_dir.to_string())
+                    }
+                };
                 if parsed.save_dir.trim().is_empty() {
                     parsed.save_dir = default_save_dir.to_string();
                 }
                 parsed.ensure_all_platforms();
+                if !parsed.adult_impersonate_migrated {
+                    for p in [Platform::BongaCams, Platform::Cam4, Platform::CamSoda] {
+                        if let Some(cfg) = parsed.platforms.get_mut(&p) {
+                            cfg.impersonate_browser = true;
+                        }
+                    }
+                    parsed.adult_impersonate_migrated = true;
+                    if let Ok(updated_json) = serde_json::to_string(&parsed) {
+                        let _ = conn.execute(
+                            "INSERT INTO kv_settings (key, value) VALUES ('app_settings', ?1)
+                             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            params![updated_json],
+                        );
+                    }
+                }
                 Ok(parsed)
             }
             None => Ok(AppSettings::default_with_save_dir(
@@ -701,5 +743,57 @@ mod tests {
         let fetched = db.get_recording("rec2").unwrap().unwrap();
         assert!(fetched.is_edited);
         assert!(!fetched.is_external);
+    }
+
+    #[test]
+    fn file_db_enables_wal_creates_indexes_and_backs_up_corrupt_settings() {
+        let dir = std::env::temp_dir().join(format!("sv_db_test_{}", uuid::Uuid::new_v4()));
+        let db_path = dir.join("test.db");
+        let db = Database::open(&db_path).unwrap();
+
+        {
+            let conn = db.conn.lock().unwrap();
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+
+            let idx_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN (
+                        'idx_recordings_started_at',
+                        'idx_recordings_channel_id',
+                        'idx_recordings_file_path'
+                    )",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(idx_count, 3);
+
+            conn.execute(
+                "INSERT INTO kv_settings (key, value) VALUES ('app_settings', '{corrupt json')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let loaded = db.load_settings("D:\\Fallback").unwrap();
+        assert_eq!(loaded.save_dir, "D:\\Fallback");
+
+        {
+            let conn = db.conn.lock().unwrap();
+            let backup: String = conn
+                .query_row(
+                    "SELECT value FROM kv_settings WHERE key = 'app_settings_corrupt_backup'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(backup, "{corrupt json");
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4,12 +4,14 @@ mod commands;
 mod db;
 mod editor;
 mod library_sync;
+mod logger;
 mod models;
 mod monitor;
 mod platform;
 mod preview_server;
 mod recorder;
 mod resolver;
+mod security;
 mod tools;
 
 use crate::db::Database;
@@ -18,6 +20,7 @@ use crate::monitor::{spawn_monitor_loop, AppCore};
 use crate::preview_server::{
     build_default_relay_client, start_preview_server, PreviewServerState,
 };
+use crate::security::RwLockExt;
 use crate::tools::{check_engine_status, sync_windows_autostart_on_startup};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -116,6 +119,8 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .expect("Failed to resolve app_data_dir");
+            logger::init(&app_data_dir);
+            logger::info("StreamVault starting up");
             let default_save_dir = app
                 .path()
                 .video_dir()
@@ -144,7 +149,10 @@ pub fn run() {
                 let _ = db.save_settings(&settings);
             }
 
-            let initial_channels = db.list_channels().unwrap_or_default();
+            let initial_channels = db.list_channels().unwrap_or_else(|e| {
+                logger::error(&format!("Failed to load initial channels: {}", e));
+                Vec::new()
+            });
             let mut channel_map: HashMap<String, Channel> = HashMap::new();
             for ch in initial_channels {
                 channel_map.insert(ch.id.clone(), ch);
@@ -157,7 +165,7 @@ pub fn run() {
             let hls_relays = Arc::new(RwLock::new(HashMap::new()));
 
             let preview_port = tauri::async_runtime::block_on(async {
-                start_preview_server(PreviewServerState {
+                match start_preview_server(PreviewServerState {
                     settings: Arc::clone(&settings_arc),
                     db: Arc::clone(&db),
                     editor_media: Arc::clone(&editor_media),
@@ -168,7 +176,13 @@ pub fn run() {
                     relay_client: build_default_relay_client(),
                 })
                 .await
-                .unwrap_or(0)
+                {
+                    Ok(port) => port,
+                    Err(e) => {
+                        logger::error(&format!("Failed to start preview server: {}", e));
+                        0
+                    }
+                }
             });
 
             let initial_engine = tauri::async_runtime::block_on(async {
@@ -181,6 +195,7 @@ pub fn run() {
                 settings: settings_arc,
                 channels: Arc::new(RwLock::new(channel_map)),
                 sessions: Arc::new(Mutex::new(HashMap::new())),
+                starting_channels: Arc::new(Mutex::new(HashSet::new())),
                 pending_approvals: Arc::new(Mutex::new(HashMap::new())),
                 declined_offline_streak: Arc::new(Mutex::new(HashMap::new())),
                 next_poll_at: Arc::new(Mutex::new(HashMap::new())),
@@ -199,6 +214,7 @@ pub fn run() {
                 screenshot_semaphore: Arc::new(Semaphore::new(3)),
                 hls_relays,
                 active_write_paths: Arc::new(RwLock::new(HashSet::new())),
+                consecutive_record_failures: Arc::new(Mutex::new(HashMap::new())),
                 library_sync_lock: Arc::new(Mutex::new(())),
                 recovery_lock: Arc::new(Mutex::new(())),
             });
@@ -250,7 +266,7 @@ pub fn run() {
                     "toggle_monitor" => {
                         let core = app.state::<Arc<AppCore>>().inner().clone();
                         let updated = {
-                            let mut lock = core.settings.write().expect("settings lock");
+                            let mut lock = core.settings.write_unpoisoned();
                             lock.global_monitoring_paused = !lock.global_monitoring_paused;
                             lock.clone()
                         };
@@ -263,13 +279,13 @@ pub fn run() {
                     "toggle_autostart" => {
                         let core = app.state::<Arc<AppCore>>().inner().clone();
                         let (prev, ghost) = {
-                            let s = core.settings.read().expect("settings lock");
+                            let s = core.settings.read_unpoisoned();
                             (s.auto_start, s.ghost_mode)
                         };
                         let next = if ghost { true } else { !prev };
                         if crate::tools::set_windows_autostart(next).is_ok() {
                             let updated = {
-                                let mut lock = core.settings.write().expect("settings lock");
+                                let mut lock = core.settings.write_unpoisoned();
                                 lock.auto_start = next;
                                 lock.clone()
                             };
@@ -286,8 +302,14 @@ pub fn run() {
                         let app_handle = app.clone();
                         let core = app.state::<Arc<AppCore>>().inner().clone();
                         tauri::async_runtime::spawn(async move {
+                            {
+                                let slot = core.editor_export_cancel.lock().await;
+                                if let Some(ref tx) = *slot {
+                                    let _ = tx.send(true);
+                                }
+                            }
                             let _ = tokio::time::timeout(
-                                std::time::Duration::from_secs(12),
+                                std::time::Duration::from_secs(20),
                                 core.shutdown_all_recordings(),
                             )
                             .await;
@@ -306,7 +328,7 @@ pub fn run() {
                         let app_handle = tray.app_handle();
                         let ghost = app_handle
                             .try_state::<Arc<AppCore>>()
-                            .map(|c| c.settings.read().expect("settings lock").ghost_mode)
+                            .map(|c| c.settings.read_unpoisoned().ghost_mode)
                             .unwrap_or(false);
                         if !ghost {
                             show_main_window(app_handle);
@@ -359,12 +381,7 @@ pub fn run() {
                 }
                 if window.label() == "main" {
                     let core = window.state::<Arc<AppCore>>();
-                    let minimize_to_tray = {
-                        core.settings
-                            .read()
-                            .expect("settings lock")
-                            .minimize_to_tray
-                    };
+                    let minimize_to_tray = core.settings.read_unpoisoned().minimize_to_tray;
                     if minimize_to_tray {
                         api.prevent_close();
                         let _ = window.hide();
@@ -399,6 +416,9 @@ pub fn run() {
             commands::toggle_global_monitoring,
             commands::refresh_engine_status,
             commands::download_or_update_ytdlp_cmd,
+            commands::download_or_update_ffmpeg_cmd,
+            commands::diagnose_adult_network_cmd,
+            commands::open_logs_folder,
             commands::probe_and_register_editor_media,
             commands::register_editor_image,
             commands::create_editor_preview_proxy,
@@ -419,9 +439,15 @@ pub fn run() {
                 if let Some(core) = app_handle.try_state::<Arc<AppCore>>() {
                     let core = core.inner().clone();
                     tauri::async_runtime::block_on(async move {
+                        {
+                            let slot = core.editor_export_cancel.lock().await;
+                            if let Some(ref tx) = *slot {
+                                let _ = tx.send(true);
+                            }
+                        }
                         if core.has_active_sessions().await {
                             let _ = tokio::time::timeout(
-                                std::time::Duration::from_secs(8),
+                                std::time::Duration::from_secs(15),
                                 core.shutdown_all_recordings(),
                             )
                             .await;

@@ -1,15 +1,18 @@
 import { useEffect, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
+  Activity,
   BellRing,
   Camera,
   CheckCircle2,
   Cpu,
   Download,
+  FileText,
   Folder,
   Ghost,
   Globe,
   HardDrive,
+  Network,
   RefreshCw,
   Save,
   Shield,
@@ -22,6 +25,7 @@ import type {
   CleanJunkRequest,
   EngineStatus,
   JunkScanReport,
+  NetworkDiagnosticReport,
   Platform,
   PlatformConfig,
   PlatformSpec,
@@ -40,6 +44,7 @@ interface SettingsViewProps {
   onToggleAutoStart: (enabled: boolean) => Promise<void>;
   onRefreshEngine: () => Promise<void>;
   onDownloadYtdlp: () => Promise<string>;
+  onDownloadFfmpeg: () => Promise<string>;
 }
 
 const DEFAULT_PLAT_CFG: PlatformConfig = {
@@ -57,6 +62,7 @@ export function SettingsView({
   onToggleAutoStart,
   onRefreshEngine,
   onDownloadYtdlp,
+  onDownloadFfmpeg,
 }: SettingsViewProps) {
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [selectedPlatform, setSelectedPlatform] =
@@ -66,6 +72,11 @@ export function SettingsView({
   const [togglingAutoStart, setTogglingAutoStart] = useState(false);
   const [savingToggleKey, setSavingToggleKey] = useState<string | null>(null);
   const [downloadingYtdlp, setDownloadingYtdlp] = useState(false);
+  const [downloadingFfmpeg, setDownloadingFfmpeg] = useState(false);
+  const [diagnosingNet, setDiagnosingNet] = useState(false);
+  const [netReport, setNetReport] = useState<NetworkDiagnosticReport | null>(
+    null
+  );
   const [junkReport, setJunkReport] = useState<JunkScanReport | null>(null);
   const [scanningJunk, setScanningJunk] = useState(false);
   const [cleaningJunk, setCleaningJunk] = useState(false);
@@ -85,6 +96,7 @@ export function SettingsView({
   } | null>(null);
 
   const lastSyncedJsonRef = useRef<string>(JSON.stringify(settings));
+  const lastSettingsRef = useRef<AppSettings>(settings);
   const dirtyRef = useRef<boolean>(false);
 
   const updateDraft = (updater: (prev: AppSettings) => AppSettings) => {
@@ -94,6 +106,51 @@ export function SettingsView({
   };
 
   useEffect(() => {
+    const prev = lastSettingsRef.current;
+    const sameShallow =
+      prev === settings ||
+      (prev.saveDir === settings.saveDir &&
+        prev.defaultResolution === settings.defaultResolution &&
+        prev.defaultRecordMode === settings.defaultRecordMode &&
+        prev.pollIntervalSecs === settings.pollIntervalSecs &&
+        prev.gracePeriodSecs === settings.gracePeriodSecs &&
+        prev.maxConcurrentRecordings === settings.maxConcurrentRecordings &&
+        prev.minFreeDiskGb === settings.minFreeDiskGb &&
+        prev.maxFolderSizeGb === settings.maxFolderSizeGb &&
+        prev.autoStart === settings.autoStart &&
+        prev.minimizeToTray === settings.minimizeToTray &&
+        prev.globalMonitoringPaused === settings.globalMonitoringPaused &&
+        prev.alertSoundEnabled === settings.alertSoundEnabled &&
+        prev.alertMaskDetails === settings.alertMaskDetails &&
+        prev.discreetMode === settings.discreetMode &&
+        prev.ghostMode === settings.ghostMode &&
+        prev.liveScreenshotEnabled === settings.liveScreenshotEnabled &&
+        prev.liveScreenshotIntervalSecs === settings.liveScreenshotIntervalSecs &&
+        prev.autoCleanupJunk === settings.autoCleanupJunk &&
+        prev.ffmpegPathOverride === settings.ffmpegPathOverride &&
+        prev.ytdlpPathOverride === settings.ytdlpPathOverride &&
+        prev.streamlinkPathOverride === settings.streamlinkPathOverride &&
+        prev.globalProxyUrl === settings.globalProxyUrl &&
+        prev.adultProxyUrl === settings.adultProxyUrl &&
+        prev.forceIpv4 === settings.forceIpv4 &&
+        prev.useSystemProxy === settings.useSystemProxy &&
+        Object.keys(prev.platforms).length === Object.keys(settings.platforms).length &&
+        Object.keys(prev.platforms).every((k) => {
+          const a = prev.platforms[k as keyof typeof prev.platforms];
+          const b = settings.platforms[k as keyof typeof settings.platforms];
+          return (
+            a?.cookiesPath === b?.cookiesPath &&
+            a?.cookiesFromBrowser === b?.cookiesFromBrowser &&
+            a?.proxyUrl === b?.proxyUrl &&
+            a?.impersonateBrowser === b?.impersonateBrowser
+          );
+        }));
+    if (sameShallow) {
+      lastSettingsRef.current = settings;
+      return;
+    }
+    lastSettingsRef.current = settings;
+
     const nextJson = JSON.stringify(settings);
     if (nextJson === lastSyncedJsonRef.current) return;
     lastSyncedJsonRef.current = nextJson;
@@ -134,26 +191,40 @@ export function SettingsView({
   };
 
   const pickSaveDir = async () => {
-    const selected = await openDialog({
-      directory: true,
-      multiple: false,
-      defaultPath: draft.saveDir,
-      title: "Chọn thư mục lưu video livestream",
-    });
-    if (typeof selected === "string") {
-      updateDraft((prev) => ({ ...prev, saveDir: selected }));
+    try {
+      const selected = await openDialog({
+        directory: true,
+        multiple: false,
+        defaultPath: draft.saveDir,
+        title: "Chọn thư mục lưu video livestream",
+      });
+      if (typeof selected === "string") {
+        updateDraft((prev) => ({ ...prev, saveDir: selected }));
+      }
+    } catch (err) {
+      setNotice({
+        type: "err",
+        text: typeof err === "string" ? err : String(err),
+      });
     }
   };
 
   const pickCookiesFile = async () => {
-    const selected = await openDialog({
-      directory: false,
-      multiple: false,
-      filters: [{ name: "Cookies TXT", extensions: ["txt"] }],
-      title: `Chọn file cookies.txt cho ${selectedPlatform}`,
-    });
-    if (typeof selected === "string") {
-      updatePlatCfg({ cookiesPath: selected });
+    try {
+      const selected = await openDialog({
+        directory: false,
+        multiple: false,
+        filters: [{ name: "Cookies TXT", extensions: ["txt"] }],
+        title: `Chọn file cookies.txt cho ${selectedPlatform}`,
+      });
+      if (typeof selected === "string") {
+        updatePlatCfg({ cookiesPath: selected });
+      }
+    } catch (err) {
+      setNotice({
+        type: "err",
+        text: typeof err === "string" ? err : String(err),
+      });
     }
   };
 
@@ -265,6 +336,58 @@ export function SettingsView({
       });
     } finally {
       setDownloadingYtdlp(false);
+    }
+  };
+
+  const handleDownloadFfmpeg = async () => {
+    setDownloadingFfmpeg(true);
+    setNotice(null);
+    try {
+      const ver = await onDownloadFfmpeg();
+      setNotice({
+        type: "ok",
+        text: `Đã cài đặt / cập nhật FFmpeg thành công (${ver}).`,
+      });
+    } catch (err) {
+      setNotice({
+        type: "err",
+        text: typeof err === "string" ? err : String(err),
+      });
+    } finally {
+      setDownloadingFfmpeg(false);
+    }
+  };
+
+  const handleDiagnoseAdultNetwork = async () => {
+    setDiagnosingNet(true);
+    setNotice(null);
+    try {
+      if (dirtyRef.current) {
+        await onSaveSettings(draft);
+        lastSyncedJsonRef.current = JSON.stringify(draft);
+        dirtyRef.current = false;
+        setDirty(false);
+      }
+      const report = await api.diagnoseAdultNetwork();
+      setNetReport(report);
+    } catch (err) {
+      setNotice({
+        type: "err",
+        text: typeof err === "string" ? err : String(err),
+      });
+    } finally {
+      setDiagnosingNet(false);
+    }
+  };
+
+  const handleOpenLogsFolder = async () => {
+    try {
+      await api.openLogsFolder();
+    } catch (err) {
+      setNotice({
+        type: "err",
+        text: typeof err === "string" ? err : String(err),
+      });
     }
   };
 
@@ -394,7 +517,15 @@ export function SettingsView({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={handleOpenLogsFolder}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-xs text-zinc-200 transition-colors cursor-pointer"
+            >
+              <FileText className="w-3.5 h-3.5 text-zinc-400" />
+              <span>Mở thư mục Log</span>
+            </button>
             <button
               type="button"
               onClick={onRefreshEngine}
@@ -402,6 +533,21 @@ export function SettingsView({
             >
               <RefreshCw className="w-3.5 h-3.5" />
               <span>Kiểm tra lại</span>
+            </button>
+            <button
+              type="button"
+              disabled={downloadingFfmpeg}
+              onClick={handleDownloadFfmpeg}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-xs font-medium text-white transition-colors cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>
+                {downloadingFfmpeg
+                  ? "Đang tải FFmpeg..."
+                  : engineStatus.ffmpegAvailable
+                  ? "Cập nhật FFmpeg"
+                  : "Tải FFmpeg tự động"}
+              </span>
             </button>
             <button
               type="button"
@@ -735,6 +881,7 @@ export function SettingsView({
           </div>
           <ToggleSwitch
             checked={draft.autoCleanupJunk}
+            ariaLabel="Tự động dọn rác thông minh"
             disabled={savingToggleKey === "autoCleanupJunk"}
             onChange={(v) => handleImmediateToggle("autoCleanupJunk", v)}
           />
@@ -1110,6 +1257,167 @@ export function SettingsView({
             ariaLabel="Chế độ Bóng Ma"
           />
         </div>
+      </section>
+
+      {/* Network, Global/Adult Proxy & 18+ Connectivity Diagnostics */}
+      <section className="rounded-xl sv-card p-5 space-y-4">
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-rose-500/12 border border-rose-500/25 flex items-center justify-center text-rose-400">
+              <Network className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-100">
+                Mạng, Proxy &amp; Chẩn đoán kết nối 18+
+              </h2>
+              <p className="text-[11px] text-zinc-400">
+                Vượt chặn nhà mạng (DNS/SNI), đồng bộ IPv4 chống lỗi 403 CDN và hỗ trợ HTTP/HTTPS/SOCKS5.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={diagnosingNet}
+            onClick={handleDiagnoseAdultNetwork}
+            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-xs font-semibold text-white transition-colors cursor-pointer"
+          >
+            <Activity
+              className={`w-3.5 h-3.5 ${diagnosingNet ? "animate-pulse" : ""}`}
+            />
+            <span>
+              {diagnosingNet ? "Đang kiểm tra 5 site 18+..." : "Kiểm tra kết nối 18+"}
+            </span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+              Proxy toàn cục (tùy chọn — áp dụng cho mọi nền tảng)
+            </label>
+            <input
+              type="text"
+              value={draft.globalProxyUrl ?? ""}
+              onChange={(e) =>
+                updateDraft((p) => ({
+                  ...p,
+                  globalProxyUrl: e.target.value || null,
+                }))
+              }
+              placeholder="VD: http://127.0.0.1:7890 hoặc socks5h://127.0.0.1:1080"
+              className="w-full px-3 py-2 rounded-lg sv-input text-xs font-mono placeholder:text-zinc-600"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+              Proxy riêng cho nhóm 18+ (ưu tiên cho CB, SC, BC, CAM4, CS)
+            </label>
+            <input
+              type="text"
+              value={draft.adultProxyUrl ?? ""}
+              onChange={(e) =>
+                updateDraft((p) => ({
+                  ...p,
+                  adultProxyUrl: e.target.value || null,
+                }))
+              }
+              placeholder="Để trống nếu dùng Proxy toàn cục / WARP / VPN"
+              className="w-full px-3 py-2 rounded-lg sv-input text-xs font-mono placeholder:text-zinc-600"
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+          <div className="flex items-center justify-between gap-3 rounded-lg sv-well p-3">
+            <div>
+              <div className="text-xs font-medium text-zinc-200">
+                Tự động nhận System Proxy / VPN Windows
+              </div>
+              <div className="text-[11px] text-zinc-500 mt-0.5">
+                Tự lấy Proxy hệ thống nếu không nhập tay Proxy riêng.
+              </div>
+            </div>
+            <ToggleSwitch
+              checked={draft.useSystemProxy}
+              onChange={(checked) =>
+                updateDraft((p) => ({ ...p, useSystemProxy: checked }))
+              }
+              ariaLabel="Tự động nhận System Proxy Windows"
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-3 rounded-lg sv-well p-3">
+            <div>
+              <div className="text-xs font-medium text-zinc-200">
+                Ép dùng IPv4 thống nhất (-4)
+              </div>
+              <div className="text-[11px] text-zinc-500 mt-0.5">
+                Tránh dò bằng IPv6 rồi ghi bằng IPv4 gây lỗi 403 CDN.
+              </div>
+            </div>
+            <ToggleSwitch
+              checked={draft.forceIpv4}
+              onChange={(checked) =>
+                updateDraft((p) => ({ ...p, forceIpv4: checked }))
+              }
+              ariaLabel="Ép dùng IPv4 thống nhất"
+            />
+          </div>
+        </div>
+
+        {netReport && (
+          <div className="rounded-xl sv-well p-3.5 space-y-3 border border-white/[0.06]">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="text-xs font-medium text-zinc-100">
+                {netReport.summary}
+              </span>
+              <span className="text-[11px] font-mono text-zinc-500">
+                {netReport.effectiveProxy
+                  ? `Proxy: ${netReport.effectiveProxy}`
+                  : netReport.systemProxy
+                  ? `System Proxy: ${netReport.systemProxy}`
+                  : "Kết nối trực tiếp"}{" "}
+                • {netReport.forceIpv4 ? "IPv4" : "Auto IP"}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {netReport.results.map((item) => {
+                const isOk = item.status === "ok";
+                return (
+                  <div
+                    key={item.platform}
+                    className={`rounded-lg border p-2.5 space-y-1 text-xs ${
+                      isOk
+                        ? "bg-emerald-500/8 border-emerald-500/25"
+                        : "bg-rose-500/10 border-rose-500/30"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-zinc-100">
+                        {item.label}
+                      </span>
+                      <span
+                        className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                          isOk
+                            ? "bg-emerald-500/15 text-emerald-300"
+                            : "bg-rose-500/20 text-rose-300"
+                        }`}
+                      >
+                        {isOk ? `OK • ${item.latencyMs}ms` : item.status}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-zinc-400 leading-snug">
+                      {item.detail}
+                    </p>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Platform Cookies, Browser Cookies, Impersonation & Proxy */}

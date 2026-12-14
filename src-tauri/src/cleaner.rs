@@ -8,7 +8,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
-use tokio::sync::Mutex;
 
 const AUTO_PROXY_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 const STALE_TMP_PROXY_AGE: Duration = Duration::from_secs(3600);
@@ -518,7 +517,7 @@ pub fn collect_valid_ids_from_db(
 }
 
 pub async fn collect_locked_thumb_ids(
-    thumb_locks: &Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    thumb_locks: &crate::preview_server::ThumbLockMap,
 ) -> HashSet<String> {
     let guard = thumb_locks.lock().await;
     guard.keys().cloned().collect()

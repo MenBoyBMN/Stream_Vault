@@ -238,6 +238,10 @@ export interface AppSettings {
   ffmpegPathOverride: string | null;
   ytdlpPathOverride: string | null;
   streamlinkPathOverride: string | null;
+  globalProxyUrl: string | null;
+  adultProxyUrl: string | null;
+  forceIpv4: boolean;
+  useSystemProxy: boolean;
   platforms: Record<Platform, PlatformConfig>;
 }
 
@@ -245,6 +249,7 @@ export interface EngineStatus {
   ffmpegAvailable: boolean;
   ffmpegPath: string | null;
   ffmpegVersion: string | null;
+  ffprobeAvailable?: boolean;
   ytdlpAvailable: boolean;
   ytdlpPath: string | null;
   ytdlpVersion: string | null;
@@ -254,6 +259,32 @@ export interface EngineStatus {
   diskFreeBytes: number;
   diskTotalBytes: number;
   saveDirUsedBytes: number;
+}
+
+export type SiteDiagnosticStatus =
+  | "ok"
+  | "dnsBlocked"
+  | "sniOrTimeout"
+  | "proxyError"
+  | "httpError";
+
+export interface SiteDiagnosticResult {
+  platform: Platform;
+  label: string;
+  url: string;
+  status: SiteDiagnosticStatus;
+  httpStatus: number | null;
+  latencyMs: number;
+  detail: string;
+}
+
+export interface NetworkDiagnosticReport {
+  checkedAt: string;
+  effectiveProxy: string | null;
+  systemProxy: string | null;
+  forceIpv4: boolean;
+  summary: string;
+  results: SiteDiagnosticResult[];
 }
 
 export interface BulkAddResult {

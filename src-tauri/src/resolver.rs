@@ -13,6 +13,7 @@ pub struct ResolvedStream {
     pub resolution_label: Option<String>,
     #[allow(dead_code)]
     pub height: Option<u32>,
+    pub skip_browser_cookies: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -94,7 +95,33 @@ pub fn classify_probe_error(stderr: &str) -> ProbeResult {
         || lower.contains("blocked")
     {
         return ProbeResult::RateLimited(
-            "Nền tảng hoặc CDN từ chối truy cập (403 Forbidden — kiểm tra VPN/WARP, Proxy hoặc cập nhật yt-dlp)".to_string(),
+            "Nền tảng hoặc CDN từ chối truy cập (403 Forbidden — kiểm tra VPN/WARP, Proxy 18+ hoặc cập nhật yt-dlp)".to_string(),
+        );
+    }
+
+    // 6. ISP DNS / SNI / TLS connection reset blocks
+    if lower.contains("getaddrinfo failed")
+        || lower.contains("failed to resolve")
+        || lower.contains("name or service not known")
+        || lower.contains("nodename nor servname")
+    {
+        return ProbeResult::Error(
+            "Không phân giải được tên miền (có thể bị nhà mạng chặn DNS — bật WARP/VPN hoặc cấu hình Proxy 18+)"
+                .to_string(),
+        );
+    }
+
+    if lower.contains("connection reset")
+        || lower.contains("winerror 10054")
+        || lower.contains("unexpected_eof")
+        || lower.contains("connection aborted")
+        || lower.contains("remote end closed connection")
+        || lower.contains("ssl:")
+        || lower.contains("timed out")
+    {
+        return ProbeResult::Error(
+            "Kết nối bị ngắt hoặc chặn TLS/SNI từ nhà mạng/CDN (hãy thử bật WARP/VPN hoặc nhập Proxy 18+)"
+                .to_string(),
         );
     }
 
@@ -138,8 +165,7 @@ pub fn classify_probe_error(stderr: &str) -> ProbeResult {
     let first_line = stderr
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .last()
+        .rfind(|l| !l.is_empty())
         .unwrap_or("Không kiểm tra được trạng thái luồng");
 
     let shortened: String = first_line.chars().take(160).collect();
@@ -176,26 +202,37 @@ fn ensure_header_if_absent(headers: &mut HashMap<String, String>, name: &str, va
     }
 }
 
-fn ensure_platform_stream_headers(platform: Platform, headers: &mut HashMap<String, String>) {
-    if platform == Platform::Chaturbate {
-        ensure_header_if_absent(headers, "Origin", "https://chaturbate.com");
-        ensure_header_if_absent(headers, "Referer", "https://chaturbate.com/");
-    }
-}
-
-fn platform_origin_referer(channel: &Channel) -> Option<(String, String)> {
-    if channel.platform != Platform::Chaturbate {
-        return None;
-    }
-    let origin = reqwest::Url::parse(&channel.url)
+fn platform_origin_referer(platform: Platform, url: &str) -> Option<(String, String)> {
+    let default_origin = match platform {
+        Platform::Chaturbate => "https://chaturbate.com",
+        Platform::Stripchat => "https://stripchat.com",
+        Platform::BongaCams => "https://bongacams.com",
+        Platform::Cam4 => "https://www.cam4.com",
+        Platform::CamSoda => "https://www.camsoda.com",
+        _ => return None,
+    };
+    let origin = reqwest::Url::parse(url)
         .ok()
         .and_then(|parsed| {
             let host = parsed.host_str()?;
             Some(format!("{}://{}", parsed.scheme(), host))
         })
-        .unwrap_or_else(|| "https://chaturbate.com".to_string());
+        .unwrap_or_else(|| default_origin.to_string());
     let referer = format!("{}/", origin);
     Some((origin, referer))
+}
+
+fn ensure_platform_stream_headers(platform: Platform, headers: &mut HashMap<String, String>) {
+    let origin = match platform {
+        Platform::Chaturbate => "https://chaturbate.com",
+        Platform::Stripchat => "https://stripchat.com",
+        Platform::BongaCams => "https://bongacams.com",
+        Platform::Cam4 => "https://www.cam4.com",
+        Platform::CamSoda => "https://www.camsoda.com",
+        _ => return,
+    };
+    ensure_header_if_absent(headers, "Origin", origin);
+    ensure_header_if_absent(headers, "Referer", &format!("{}/", origin));
 }
 
 fn is_h264_codec(vcodec: &str) -> bool {
@@ -273,6 +310,7 @@ pub fn select_best_stream_from_json(
                             audio_headers: a_headers,
                             resolution_label: h.map(|x| format!("{}p", x)),
                             height: h,
+                            skip_browser_cookies: false,
                         });
                     }
                 }
@@ -291,6 +329,7 @@ pub fn select_best_stream_from_json(
                         audio_headers: HashMap::new(),
                         resolution_label: h.map(|x| format!("{}p", x)),
                         height: h,
+                        skip_browser_cookies: false,
                     });
                 }
             }
@@ -463,6 +502,7 @@ pub fn select_best_stream_from_json(
             } else {
                 None
             },
+            skip_browser_cookies: false,
         });
     }
 
@@ -482,6 +522,7 @@ pub fn select_best_stream_from_json(
                 audio_headers: HashMap::new(),
                 resolution_label: h.map(|v| format!("{}p", v)),
                 height: h,
+                skip_browser_cookies: false,
             });
         }
     }
@@ -503,37 +544,44 @@ enum YtdlpAttemptError {
     Message(String),
 }
 
-fn build_ytdlp_probe_args(
-    channel: &Channel,
-    max_height: u32,
+pub fn build_ytdlp_format_spec(max_height: u32, prefer_muxed: bool) -> String {
+    if prefer_muxed {
+        format!(
+            "b[height<={0}][vcodec^=avc]/b[height<={0}]/best[height<={0}]/best",
+            max_height
+        )
+    } else {
+        // Prefer H.264 (avc) within cap for maximum hls.js & MP4 compatibility, falling back gracefully
+        format!(
+            "bv*[height<={0}][vcodec^=avc]+ba/bv*[height<={0}]+ba/b[height<={0}][vcodec^=avc]/b[height<={0}]/best[height<={0}]/best",
+            max_height
+        )
+    }
+}
+
+pub fn build_ytdlp_common_network_args(
+    platform: Platform,
+    channel_url: &str,
     platform_cfg: Option<&PlatformConfig>,
+    effective_proxy: Option<&str>,
+    force_ipv4: bool,
     allow_browser_cookies: bool,
 ) -> (Vec<String>, bool) {
-    // Prefer H.264 (avc) within cap for maximum hls.js & MP4 compatibility, falling back gracefully
-    let format_spec = format!(
-        "bv*[height<={0}][vcodec^=avc]+ba/bv*[height<={0}]+ba/b[height<={0}][vcodec^=avc]/b[height<={0}]/best[height<={0}]/best",
-        max_height
-    );
+    let mut args = Vec::new();
 
-    let mut args = vec![
-        "--dump-single-json".to_string(),
-        "--no-playlist".to_string(),
-        "--no-warnings".to_string(),
-        "--socket-timeout".to_string(),
-        "15".to_string(),
-        "-f".to_string(),
-        format_spec,
-    ];
+    if force_ipv4 {
+        args.push("-4".to_string());
+    }
 
     let use_impersonate = platform_cfg
         .map(|c| c.impersonate_browser)
-        .unwrap_or_else(|| channel.platform.default_impersonate());
+        .unwrap_or_else(|| platform.default_impersonate());
     if use_impersonate {
         args.push("--impersonate".to_string());
         args.push("chrome".to_string());
     }
 
-    if let Some((origin, referer)) = platform_origin_referer(channel) {
+    if let Some((origin, referer)) = platform_origin_referer(platform, channel_url) {
         args.push("--add-headers".to_string());
         args.push(format!("Origin:{}", origin));
         args.push("--add-headers".to_string());
@@ -541,8 +589,8 @@ fn build_ytdlp_probe_args(
     }
 
     let mut used_browser_cookies = false;
+    let mut applied_cookie_file = false;
     if let Some(cfg) = platform_cfg {
-        let mut applied_cookie_file = false;
         if let Some(ref cookies) = cfg.cookies_path {
             let trimmed = cookies.trim();
             if !trimmed.is_empty() && Path::new(trimmed).is_file() {
@@ -561,22 +609,54 @@ fn build_ytdlp_probe_args(
                 }
             }
         }
-        if let Some(ref proxy) = cfg.proxy_url {
-            let trimmed = proxy.trim();
-            if !trimmed.is_empty() {
-                args.push("--proxy".to_string());
-                args.push(trimmed.to_string());
-            }
-        }
     }
 
+    if let Some(proxy) = effective_proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--proxy".to_string());
+        args.push(proxy.to_string());
+    }
+
+    (args, used_browser_cookies)
+}
+
+fn build_ytdlp_probe_args(
+    channel: &Channel,
+    max_height: u32,
+    platform_cfg: Option<&PlatformConfig>,
+    effective_proxy: Option<&str>,
+    force_ipv4: bool,
+    allow_browser_cookies: bool,
+) -> (Vec<String>, bool) {
+    let format_spec = build_ytdlp_format_spec(max_height, false);
+
+    let mut args = vec![
+        "--dump-single-json".to_string(),
+        "--no-playlist".to_string(),
+        "--no-warnings".to_string(),
+        "--socket-timeout".to_string(),
+        "15".to_string(),
+        "-f".to_string(),
+        format_spec,
+    ];
+
+    let (net_args, used_browser_cookies) = build_ytdlp_common_network_args(
+        channel.platform,
+        &channel.url,
+        platform_cfg,
+        effective_proxy,
+        force_ipv4,
+        allow_browser_cookies,
+    );
+    args.extend(net_args);
+
+    args.push("--".to_string());
     args.push(channel.url.clone());
     (args, used_browser_cookies)
 }
 
 async fn execute_ytdlp_probe(ytdlp_path: &Path, args: &[String]) -> Result<Value, YtdlpAttemptError> {
     let mut cmd = tokio::process::Command::new(ytdlp_path);
-    cmd.args(args);
+    cmd.args(args).kill_on_drop(true);
     apply_no_window_tokio(&mut cmd);
 
     let output = match tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await
@@ -618,21 +698,53 @@ async fn probe_via_ytdlp(
     channel: &Channel,
     max_height: u32,
     platform_cfg: Option<&PlatformConfig>,
+    effective_proxy: Option<&str>,
+    force_ipv4: bool,
 ) -> ProbeResult {
-    let (args, used_browser_cookies) =
-        build_ytdlp_probe_args(channel, max_height, platform_cfg, true);
+    if let Err(err) = crate::security::validate_stream_url_arg(&channel.url) {
+        return ProbeResult::Error(err);
+    }
+    let (args, used_browser_cookies) = build_ytdlp_probe_args(
+        channel,
+        max_height,
+        platform_cfg,
+        effective_proxy,
+        force_ipv4,
+        true,
+    );
 
     match execute_ytdlp_probe(ytdlp_path, &args).await {
         Ok(json) => json_to_probe_result(&json, channel.platform, max_height),
-        Err(YtdlpAttemptError::Message(msg)) => ProbeResult::Error(msg),
+        Err(YtdlpAttemptError::Message(msg)) => {
+            crate::logger::warn(&format!("yt-dlp probe msg [{}]: {}", channel.display_name, msg));
+            ProbeResult::Error(msg)
+        }
         Err(YtdlpAttemptError::Stderr(stderr)) => {
             if used_browser_cookies && is_browser_cookie_db_error(&stderr) {
-                let (retry_args, _) =
-                    build_ytdlp_probe_args(channel, max_height, platform_cfg, false);
+                let (retry_args, _) = build_ytdlp_probe_args(
+                    channel,
+                    max_height,
+                    platform_cfg,
+                    effective_proxy,
+                    force_ipv4,
+                    false,
+                );
                 return match execute_ytdlp_probe(ytdlp_path, &retry_args).await {
-                    Ok(json) => json_to_probe_result(&json, channel.platform, max_height),
+                    Ok(mut json_val) => {
+                        let _ = &mut json_val;
+                        let mut res = json_to_probe_result(&json_val, channel.platform, max_height);
+                        if let ProbeResult::Live(ref mut stream) = res {
+                            stream.skip_browser_cookies = true;
+                        }
+                        res
+                    }
                     Err(YtdlpAttemptError::Message(msg)) => ProbeResult::Error(msg),
                     Err(YtdlpAttemptError::Stderr(retry_stderr)) => {
+                        crate::logger::warn(&format!(
+                            "yt-dlp probe retry stderr [{}]: {}",
+                            channel.display_name,
+                            retry_stderr.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("")
+                        ));
                         match classify_probe_error(&retry_stderr) {
                             ProbeResult::LoginRequired(_) => ProbeResult::LoginRequired(
                                 "Trình duyệt đang khóa file Cookie — hãy đóng trình duyệt hoặc dùng file cookies.txt trong Cài đặt".to_string(),
@@ -642,7 +754,15 @@ async fn probe_via_ytdlp(
                     }
                 };
             }
-            classify_probe_error(&stderr)
+            let last_line = stderr.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("");
+            let res = classify_probe_error(&stderr);
+            if !matches!(res, ProbeResult::Offline | ProbeResult::AwayOrPrivate(_)) {
+                crate::logger::warn(&format!(
+                    "yt-dlp probe stderr [{}]: {}",
+                    channel.display_name, last_line
+                ));
+            }
+            res
         }
     }
 }
@@ -651,22 +771,20 @@ async fn probe_via_streamlink(
     streamlink_path: &Path,
     channel: &Channel,
     max_height: u32,
-    platform_cfg: Option<&PlatformConfig>,
+    effective_proxy: Option<&str>,
 ) -> ProbeResult {
+    if let Err(err) = crate::security::validate_stream_url_arg(&channel.url) {
+        return ProbeResult::Error(err);
+    }
     let quality = streamlink_quality_chain(max_height);
     let mut cmd = tokio::process::Command::new(streamlink_path);
     cmd.arg("--stream-url");
 
-    if let Some(cfg) = platform_cfg {
-        if let Some(ref proxy) = cfg.proxy_url {
-            let trimmed = proxy.trim();
-            if !trimmed.is_empty() {
-                cmd.arg("--http-proxy").arg(trimmed);
-            }
-        }
+    if let Some(proxy) = effective_proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg("--http-proxy").arg(proxy);
     }
 
-    cmd.arg(&channel.url).arg(quality);
+    cmd.arg("--").arg(&channel.url).arg(quality).kill_on_drop(true);
     apply_no_window_tokio(&mut cmd);
 
     let output = match tokio::time::timeout(std::time::Duration::from_secs(25), cmd.output()).await
@@ -699,6 +817,7 @@ async fn probe_via_streamlink(
                 audio_headers: HashMap::new(),
                 resolution_label: Some(format!("≤{}p", max_height)),
                 height: Some(max_height),
+                skip_browser_cookies: false,
             });
         }
     }
@@ -713,6 +832,8 @@ pub async fn probe_channel(
     channel: &Channel,
     max_height: u32,
     platform_cfg: Option<&PlatformConfig>,
+    effective_proxy: Option<&str>,
+    force_ipv4: bool,
 ) -> ProbeResult {
     let pref = channel.engine_override.unwrap_or(EnginePreference::Auto);
 
@@ -725,13 +846,14 @@ pub async fn probe_channel(
             audio_headers: HashMap::new(),
             resolution_label: Some("Gốc".to_string()),
             height: None,
+            skip_browser_cookies: false,
         });
     }
 
     // 2. Explicit Streamlink override
     if pref == EnginePreference::Streamlink {
         return match streamlink_path {
-            Some(sl) => probe_via_streamlink(sl, channel, max_height, platform_cfg).await,
+            Some(sl) => probe_via_streamlink(sl, channel, max_height, effective_proxy).await,
             None => ProbeResult::Error(
                 "Kênh đang chọn Streamlink nhưng máy chưa cài streamlink.exe".to_string(),
             ),
@@ -741,7 +863,9 @@ pub async fn probe_channel(
     // 3. Explicit yt-dlp override
     if pref == EnginePreference::YtDlp {
         return match ytdlp_path {
-            Some(yt) => probe_via_ytdlp(yt, channel, max_height, platform_cfg).await,
+            Some(yt) => {
+                probe_via_ytdlp(yt, channel, max_height, platform_cfg, effective_proxy, force_ipv4).await
+            }
             None => ProbeResult::Error(
                 "Chưa có yt-dlp.exe (vào Cài đặt để tải tự động)".to_string(),
             ),
@@ -751,7 +875,7 @@ pub async fn probe_channel(
     // 4. Auto mode: smart routing + fallback
     if channel.platform.prefers_streamlink_first() {
         if let Some(sl) = streamlink_path {
-            let res = probe_via_streamlink(sl, channel, max_height, platform_cfg).await;
+            let res = probe_via_streamlink(sl, channel, max_height, effective_proxy).await;
             if !matches!(res, ProbeResult::Error(_)) {
                 return res;
             }
@@ -759,20 +883,20 @@ pub async fn probe_channel(
     }
 
     if let Some(yt) = ytdlp_path {
-        let res = probe_via_ytdlp(yt, channel, max_height, platform_cfg).await;
+        let res = probe_via_ytdlp(yt, channel, max_height, platform_cfg, effective_proxy, force_ipv4).await;
         match res {
             ProbeResult::Error(ref _e)
                 if channel.platform.supports_streamlink() && streamlink_path.is_some() =>
             {
                 if let Some(sl) = streamlink_path {
-                    return probe_via_streamlink(sl, channel, max_height, platform_cfg).await;
+                    return probe_via_streamlink(sl, channel, max_height, effective_proxy).await;
                 }
                 res
             }
             other => other,
         }
     } else if let Some(sl) = streamlink_path {
-        probe_via_streamlink(sl, channel, max_height, platform_cfg).await
+        probe_via_streamlink(sl, channel, max_height, effective_proxy).await
     } else {
         ProbeResult::Error("Chưa có yt-dlp.exe hoặc streamlink.exe".to_string())
     }
@@ -851,13 +975,16 @@ mod tests {
         let mut cfg = PlatformConfig::default_for(Platform::Chaturbate);
         cfg.cookies_from_browser = Some("chrome".into());
 
-        let (args_with_cookies, used) = build_ytdlp_probe_args(&ch, 1080, Some(&cfg), true);
+        let (args_with_cookies, used) =
+            build_ytdlp_probe_args(&ch, 1080, Some(&cfg), None, true, true);
         assert!(used);
+        assert!(args_with_cookies.contains(&"-4".to_string()));
         assert!(args_with_cookies.contains(&"Origin:https://chaturbate.com".to_string()));
         assert!(args_with_cookies.contains(&"Referer:https://chaturbate.com/".to_string()));
         assert!(args_with_cookies.contains(&"--cookies-from-browser".to_string()));
 
-        let (args_without_cookies, used_no) = build_ytdlp_probe_args(&ch, 1080, Some(&cfg), false);
+        let (args_without_cookies, used_no) =
+            build_ytdlp_probe_args(&ch, 1080, Some(&cfg), None, true, false);
         assert!(!used_no);
         assert!(!args_without_cookies.contains(&"--cookies-from-browser".to_string()));
     }
@@ -914,5 +1041,41 @@ mod tests {
         assert!(streamlink_quality_chain(720).starts_with("720p60"));
         assert!(streamlink_quality_chain(480).starts_with("480p60"));
         assert!(streamlink_quality_chain(360).starts_with("360p60"));
+    }
+
+    #[test]
+    fn ytdlp_probe_args_places_end_of_options_before_url() {
+        let ch = Channel {
+            id: "c1".into(),
+            url: "https://www.twitch.tv/shroud".into(),
+            platform: Platform::Twitch,
+            streamer_slug: "shroud".into(),
+            display_name: "Shroud".into(),
+            enabled: true,
+            resolution_override: None,
+            engine_override: None,
+            record_mode_override: None,
+            status: crate::models::ChannelStatus::Monitoring,
+            status_detail: None,
+            active_session_id: None,
+            current_part: 0,
+            recording_started_at: None,
+            live_detected_at: None,
+            recorded_bytes: 0,
+            recorded_duration_secs: 0,
+            resolved_resolution: None,
+            grace_until: None,
+            last_checked_at: None,
+            created_at: "2026-12-12T00:00:00Z".into(),
+            avatar_images: Vec::new(),
+            screenshot_enabled_override: None,
+            screenshot_interval_override: None,
+            last_screenshot_at: None,
+        };
+        let (args, _) = build_ytdlp_probe_args(&ch, 1080, None, None, false, false);
+        let len = args.len();
+        assert!(len >= 2);
+        assert_eq!(args[len - 2], "--");
+        assert_eq!(args[len - 1], ch.url);
     }
 }

@@ -144,7 +144,17 @@ pub struct ProbedMedia {
 
 pub fn escape_ffmpeg_filter_path(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
-    raw.replace(':', "\\:").replace('\'', "\\'")
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            ':' | '\'' | '[' | ']' | ';' | ',' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn resolve_ffprobe_path(ffmpeg_path: &Path) -> PathBuf {
@@ -190,7 +200,8 @@ pub async fn probe_media_file(ffmpeg_path: &Path, file_path: &Path) -> Result<Pr
         .arg("json")
         .arg("-show_format")
         .arg("-show_streams")
-        .arg(file_path);
+        .arg(file_path)
+        .kill_on_drop(true);
     apply_no_window_tokio(&mut probe_cmd);
 
     if let Ok(Ok(out)) =
@@ -251,7 +262,10 @@ pub async fn probe_media_file(ffmpeg_path: &Path, file_path: &Path) -> Result<Pr
 
     // Fallback: parse `ffmpeg -i <file>` stderr
     let mut cmd = tokio::process::Command::new(ffmpeg_path);
-    cmd.arg("-hide_banner").arg("-i").arg(file_path);
+    cmd.arg("-hide_banner")
+        .arg("-i")
+        .arg(file_path)
+        .kill_on_drop(true);
     apply_no_window_tokio(&mut cmd);
 
     let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
@@ -260,8 +274,14 @@ pub async fn probe_media_file(ffmpeg_path: &Path, file_path: &Path) -> Result<Pr
         .map_err(|e| format!("Không chạy được FFmpeg: {}", e))?;
 
     let stderr = String::from_utf8_lossy(&out.stderr);
-    let dur_re = Regex::new(r"Duration:\s*(\d+:\d+:\d+(?:\.\d+)?)").expect("valid regex");
-    let res_re = Regex::new(r"Video:\s*([a-zA-Z0-9_]+).*?(\d{2,5})x(\d{2,5})").expect("valid regex");
+    static DUR_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static RES_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let dur_re = DUR_RE.get_or_init(|| {
+        Regex::new(r"Duration:\s*(\d+:\d+:\d+(?:\.\d+)?)").expect("valid regex")
+    });
+    let res_re = RES_RE.get_or_init(|| {
+        Regex::new(r"Video:\s*([a-zA-Z0-9_]+).*?(\d{2,5})x(\d{2,5})").expect("valid regex")
+    });
 
     let duration_secs = dur_re
         .captures(&stderr)
@@ -334,16 +354,13 @@ fn overlay_position_expr(pos: &str, margin: u32, is_text: bool) -> (String, Stri
 
 fn sanitize_hex_color(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.starts_with('#') && (trimmed.len() == 7 || trimmed.len() == 4) {
-        if trimmed[1..].chars().all(|c| c.is_ascii_hexdigit()) {
-            return trimmed.to_string();
-        }
-    }
-    if trimmed
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric())
-        && !trimmed.is_empty()
+    if trimmed.starts_with('#')
+        && (trimmed.len() == 7 || trimmed.len() == 4)
+        && trimmed[1..].chars().all(|c| c.is_ascii_hexdigit())
     {
+        return trimmed.to_string();
+    }
+    if trimmed.chars().all(|c| c.is_ascii_alphanumeric()) && !trimmed.is_empty() {
         return trimmed.to_string();
     }
     "#ffffff".to_string()
@@ -384,20 +401,32 @@ struct FlatSegment {
     has_audio: bool,
 }
 
+struct FfmpegProgressContext<'a> {
+    expected_secs: f64,
+    job_id: &'a str,
+    mode_label: &'a str,
+    status_text: &'a str,
+    app: Option<&'a AppHandle>,
+}
+
 async fn run_ffmpeg_with_progress(
     ffmpeg_path: &Path,
     args: &[String],
-    expected_secs: f64,
-    job_id: &str,
-    mode_label: &str,
-    status_text: &str,
-    app: Option<&AppHandle>,
+    ctx: FfmpegProgressContext<'_>,
     mut cancel_rx: Option<&mut watch::Receiver<bool>>,
 ) -> Result<(), String> {
+    let FfmpegProgressContext {
+        expected_secs,
+        job_id,
+        mode_label,
+        status_text,
+        app,
+    } = ctx;
     let mut cmd = tokio::process::Command::new(ffmpeg_path);
     cmd.args(args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     apply_no_window_tokio(&mut cmd);
 
     let mut child = cmd
@@ -668,7 +697,8 @@ pub async fn create_preview_proxy_file(
         "-movflags",
         "+faststart",
     ])
-    .arg(&tmp_path);
+    .arg(&tmp_path)
+    .kill_on_drop(true);
     apply_no_window_tokio(&mut cmd);
 
     let out = cmd
@@ -781,7 +811,7 @@ pub async fn run_editor_export(
 
     let can_fast_copy = !req.frame_accurate
         && req.crop.is_none()
-        && req.rotate_deg % 360 == 0
+        && req.rotate_deg.is_multiple_of(360)
         && !req.flip_h
         && !req.flip_v
         && (speed - 1.0).abs() < 0.001
@@ -846,12 +876,14 @@ pub async fn run_editor_export(
             run_ffmpeg_with_progress(
                 ffmpeg_path,
                 &args,
-                expected_output_secs,
-                &job_id,
-                mode_label,
-                "Đang cắt giữ nguyên chất lượng gốc...",
-                app,
-                cancel_rx.as_deref_mut(),
+                FfmpegProgressContext {
+                    expected_secs: expected_output_secs,
+                    job_id: &job_id,
+                    mode_label,
+                    status_text: "Đang cắt giữ nguyên chất lượng gốc...",
+                    app,
+                },
+                cancel_rx,
             )
             .await
         } else {
@@ -892,11 +924,13 @@ pub async fn run_editor_export(
                 if let Err(e) = run_ffmpeg_with_progress(
                     ffmpeg_path,
                     &args,
-                    seg.duration_secs,
-                    &job_id,
-                    mode_label,
-                    &format!("Đang tách đoạn {}/{}...", idx + 1, total_parts),
-                    None,
+                    FfmpegProgressContext {
+                        expected_secs: seg.duration_secs,
+                        job_id: &job_id,
+                        mode_label,
+                        status_text: &format!("Đang tách đoạn {}/{}...", idx + 1, total_parts),
+                        app: None,
+                    },
                     cancel_rx.as_deref_mut(),
                 )
                 .await
@@ -936,12 +970,14 @@ pub async fn run_editor_export(
             run_ffmpeg_with_progress(
                 ffmpeg_path,
                 &args,
-                expected_output_secs,
-                &job_id,
-                mode_label,
-                "Đang ghép các đoạn thành MP4...",
-                app,
-                cancel_rx.as_deref_mut(),
+                FfmpegProgressContext {
+                    expected_secs: expected_output_secs,
+                    job_id: &job_id,
+                    mode_label,
+                    status_text: "Đang ghép các đoạn thành MP4...",
+                    app,
+                },
+                cancel_rx,
             )
             .await
         }
@@ -1110,7 +1146,7 @@ pub async fn run_editor_export(
                 let (tx, ty) = overlay_position_expr(&txt.position, margin, true);
 
                 filters.push(format!(
-                    "[{}]drawtext={}textfile='{}':fontsize={}:fontcolor={}@{:.2}:shadowcolor=black@0.65:shadowx=2:shadowy=2:x={}:y={}[vtxt]",
+                    "[{}]drawtext={}textfile='{}':expansion=none:fontsize={}:fontcolor={}@{:.2}:shadowcolor=black@0.65:shadowx=2:shadowy=2:x={}:y={}[vtxt]",
                     v_label,
                     font_part,
                     escape_ffmpeg_filter_path(&text_file),
@@ -1186,12 +1222,14 @@ pub async fn run_editor_export(
         run_ffmpeg_with_progress(
             ffmpeg_path,
             &args,
-            expected_output_secs,
-            &job_id,
-            mode_label,
-            "Đang xử lý & mã hóa MP4...",
-            app,
-            cancel_rx.as_deref_mut(),
+            FfmpegProgressContext {
+                expected_secs: expected_output_secs,
+                job_id: &job_id,
+                mode_label,
+                status_text: "Đang xử lý & mã hóa MP4...",
+                app,
+            },
+            cancel_rx,
         )
         .await
     };
@@ -1248,8 +1286,11 @@ mod tests {
 
     #[test]
     fn escapes_windows_paths_for_ffmpeg_filters() {
-        let p = Path::new("C:\\Windows\\Fonts\\segoeui.ttf");
-        assert_eq!(escape_ffmpeg_filter_path(p), "C\\:/Windows/Fonts/segoeui.ttf");
+        let p = Path::new("C:\\Windows\\Fonts\\segoe[ui];a,b'c.ttf");
+        assert_eq!(
+            escape_ffmpeg_filter_path(p),
+            "C\\:/Windows/Fonts/segoe\\[ui\\]\\;a\\,b\\'c.ttf"
+        );
     }
 
     #[tokio::test]

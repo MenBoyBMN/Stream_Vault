@@ -1,5 +1,7 @@
 use crate::models::{Channel, EnginePreference, Platform, RecordMode, ResolutionCap};
 use crate::platform::parse_channel_url;
+use crate::security::{is_safe_filename, safe_join_under};
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -107,89 +109,35 @@ pub fn is_allowed_avatar_ext(ext: &str) -> Option<&'static str> {
 }
 
 pub fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((triple >> 6) & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(triple & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
+    BASE64_STANDARD.encode(input)
 }
 
 pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
-    fn val(b: u8) -> Option<u32> {
-        match b {
-            b'A'..=b'Z' => Some((b - b'A') as u32),
-            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
-            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-
-    let cleaned: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let cleaned: String = input.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     if cleaned.is_empty() {
         return Ok(Vec::new());
     }
-    if cleaned.len() % 4 != 0 {
-        return Err("Dữ liệu base64 không hợp lệ.".to_string());
+    let max_encoded_len = MAX_AVATAR_BYTES.div_ceil(3) * 4 + 16;
+    if cleaned.len() > max_encoded_len {
+        return Err("Ảnh đại diện vượt quá kích thước cho phép (2 MB).".to_string());
     }
-
-    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
-    for chunk in cleaned.chunks(4) {
-        let a = val(chunk[0]).ok_or_else(|| "Ký tự base64 không hợp lệ.".to_string())?;
-        let b = val(chunk[1]).ok_or_else(|| "Ký tự base64 không hợp lệ.".to_string())?;
-        let c_pad = chunk[2] == b'=';
-        let d_pad = chunk[3] == b'=';
-        let c = if c_pad {
-            0
-        } else {
-            val(chunk[2]).ok_or_else(|| "Ký tự base64 không hợp lệ.".to_string())?
-        };
-        let d = if d_pad {
-            0
-        } else {
-            val(chunk[3]).ok_or_else(|| "Ký tự base64 không hợp lệ.".to_string())?
-        };
-
-        let triple = (a << 18) | (b << 12) | (c << 6) | d;
-        out.push(((triple >> 16) & 0xFF) as u8);
-        if !c_pad {
-            out.push(((triple >> 8) & 0xFF) as u8);
-        }
-        if !d_pad {
-            out.push((triple & 0xFF) as u8);
-        }
-    }
-    Ok(out)
+    BASE64_STANDARD
+        .decode(cleaned.as_bytes())
+        .map_err(|_| "Dữ liệu base64 không hợp lệ.".to_string())
 }
 
 fn read_channel_avatars(app_data_dir: &Path, ch: &Channel) -> Vec<SharedChannelAvatar> {
-    let dir = app_data_dir.join("channel_images").join(&ch.id);
+    let Ok(dir) = safe_join_under(&app_data_dir.join("channel_images"), &ch.id) else {
+        return Vec::new();
+    };
     if !dir.is_dir() {
         return Vec::new();
     }
     let mut out = Vec::new();
     for fname in ch.avatar_images.iter().take(MAX_AVATARS_PER_CHANNEL) {
+        if !is_safe_filename(fname) {
+            continue;
+        }
         let p = dir.join(fname);
         if !p.is_file() {
             continue;
@@ -422,7 +370,9 @@ pub async fn save_avatars_for_channel(
     if avatars.is_empty() {
         return Vec::new();
     }
-    let dir = app_data_dir.join("channel_images").join(channel_id);
+    let Ok(dir) = safe_join_under(&app_data_dir.join("channel_images"), channel_id) else {
+        return Vec::new();
+    };
     if tokio::fs::create_dir_all(&dir).await.is_err() {
         return Vec::new();
     }
@@ -531,5 +481,12 @@ mod tests {
         assert_eq!(preview.items[1].display_name, "xQc Official");
         assert!(!preview.items[1].enabled);
         assert_eq!(preview.items[1].resolution_override, Some(ResolutionCap::P720));
+    }
+
+    #[test]
+    fn decode_base64_rejects_oversized_avatar_payload() {
+        let oversized = "A".repeat(4 * 1024 * 1024);
+        let err = decode_base64(&oversized).unwrap_err();
+        assert!(err.contains("2 MB"));
     }
 }

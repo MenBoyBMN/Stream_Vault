@@ -1,5 +1,15 @@
 import type { ChannelStatus, EnginePreference, Platform, RecordMode } from "../types";
 
+export function formatError(err: unknown): string {
+  if (typeof err === "string") return err;
+  if (err instanceof Error && err.message) return err.message;
+  try {
+    return String(err);
+  } catch {
+    return "Đã xảy ra lỗi không xác định.";
+  }
+}
+
 export function formatDuration(totalSecs: number): string {
   const s = Math.max(0, Math.floor(totalSecs));
   const hrs = Math.floor(s / 3600);

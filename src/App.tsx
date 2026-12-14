@@ -21,9 +21,15 @@ import {
   X,
 } from "lucide-react";
 import { api } from "./lib/api";
-import { formatDateTime, formatDuration, platformMeta } from "./lib/format";
+import {
+  formatDateTime,
+  formatDuration,
+  formatError,
+  platformMeta,
+} from "./lib/format";
 import { Sidebar, type NavTab } from "./components/Sidebar";
 import { ChannelCard } from "./components/ChannelCard";
+import { ConfirmDialog } from "./components/ConfirmDialog";
 import { AddChannelModal } from "./components/AddChannelModal";
 import {
   ExportChannelsModal,
@@ -86,8 +92,17 @@ export function App() {
     useState<string | null>(null);
   const [capturingLightbox, setCapturingLightbox] = useState(false);
   const [installingYtdlp, setInstallingYtdlp] = useState(false);
+  const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
   const [refreshingAll, setRefreshingAll] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [initError, setInitError] = useState<string | null>(null);
+  const [pendingDeleteChannel, setPendingDeleteChannel] =
+    useState<Channel | null>(null);
+  const [pendingDeleteRecording, setPendingDeleteRecording] = useState<{
+    entry: RecordingEntry;
+    deleteFile: boolean;
+  } | null>(null);
+  const [confirmDeleteBusy, setConfirmDeleteBusy] = useState(false);
   const [approvalBusyIds, setApprovalBusyIds] = useState<
     Record<string, boolean>
   >({});
@@ -100,17 +115,41 @@ export function App() {
   const [platformFilter, setPlatformFilter] = useState<Platform | "all">("all");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
 
+  const loadInitialData = useCallback(() => {
+    let active = true;
+    setInitError(null);
+    api
+      .getAppState()
+      .then((snap) => {
+        if (active) setState(snap);
+      })
+      .catch((err) => {
+        if (active) setInitError(formatError(err));
+      });
+    api
+      .getSupportedPlatforms()
+      .then((list) => {
+        if (active) setSupportedPlatforms(list);
+      })
+      .catch((err) => {
+        if (active) setBannerError(formatError(err));
+      });
+    api
+      .listRecordings()
+      .then((list) => {
+        if (active) setRecordings(list);
+      })
+      .catch((err) => {
+        if (active) setBannerError(formatError(err));
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   useEffect(() => {
     let mounted = true;
-    api.getAppState().then((snap) => {
-      if (mounted) setState(snap);
-    });
-    api.getSupportedPlatforms().then((list) => {
-      if (mounted) setSupportedPlatforms(list);
-    });
-    api.listRecordings().then((list) => {
-      if (mounted) setRecordings(list);
-    });
+    const cancelLoad = loadInitialData();
 
     const unlistenStatePromise = api.onStateUpdated((snap) => {
       if (mounted) setState(snap);
@@ -121,10 +160,11 @@ export function App() {
 
     return () => {
       mounted = false;
-      unlistenStatePromise.then((u) => u());
-      unlistenRecsPromise.then((u) => u());
+      cancelLoad();
+      unlistenStatePromise.then((u) => u()).catch(() => {});
+      unlistenRecsPromise.then((u) => u()).catch(() => {});
     };
-  }, []);
+  }, [loadInitialData]);
 
   const presentPlatforms = useMemo(() => {
     if (!state) return [];
@@ -216,6 +256,268 @@ export function App() {
     setActiveTab("library");
   }, []);
 
+  const handleWatchChannel = useCallback((c: Channel) => {
+    setPreviewChannelId(c.id);
+  }, []);
+
+  const handleStopChannel = useCallback((id: string) => {
+    api.stopChannelRecording(id).catch((err) => {
+      setBannerError(formatError(err));
+    });
+  }, []);
+
+  const handleResumeChannel = useCallback((id: string) => {
+    api.resumeChannelRecording(id).catch((err) => {
+      setBannerError(formatError(err));
+    });
+  }, []);
+
+  const handleCheckChannelNow = useCallback((id: string) => {
+    api.checkChannelNow(id).catch((err) => {
+      setBannerError(formatError(err));
+    });
+  }, []);
+
+  const handleToggleEnabled = useCallback(async (ch: Channel) => {
+    try {
+      await api.updateChannel(
+        ch.id,
+        ch.displayName,
+        ch.resolutionOverride,
+        ch.engineOverride,
+        ch.recordModeOverride,
+        !ch.enabled
+      );
+    } catch (err) {
+      setBannerError(formatError(err));
+    }
+  }, []);
+
+  const handleChangeResolution = useCallback(
+    async (ch: Channel, res: ResolutionCap | null) => {
+      try {
+        await api.updateChannel(
+          ch.id,
+          ch.displayName,
+          res,
+          ch.engineOverride,
+          ch.recordModeOverride,
+          ch.enabled
+        );
+      } catch (err) {
+        setBannerError(formatError(err));
+      }
+    },
+    []
+  );
+
+  const handleChangeEngine = useCallback(
+    async (ch: Channel, engine: EnginePreference | null) => {
+      try {
+        await api.updateChannel(
+          ch.id,
+          ch.displayName,
+          ch.resolutionOverride,
+          engine,
+          ch.recordModeOverride,
+          ch.enabled
+        );
+      } catch (err) {
+        setBannerError(formatError(err));
+      }
+    },
+    []
+  );
+
+  const handleChangeRecordMode = useCallback(
+    async (ch: Channel, recordMode: RecordMode | null) => {
+      try {
+        await api.updateChannel(
+          ch.id,
+          ch.displayName,
+          ch.resolutionOverride,
+          ch.engineOverride,
+          recordMode,
+          ch.enabled
+        );
+      } catch (err) {
+        setBannerError(formatError(err));
+      }
+    },
+    []
+  );
+
+  const handleRenameChannel = useCallback(
+    async (ch: Channel, newName: string) => {
+      try {
+        await api.updateChannel(
+          ch.id,
+          newName,
+          ch.resolutionOverride,
+          ch.engineOverride,
+          ch.recordModeOverride,
+          ch.enabled
+        );
+      } catch (err) {
+        setBannerError(formatError(err));
+        throw err;
+      }
+    },
+    []
+  );
+
+  const handleChangeScreenshotConfig = useCallback(
+    async (
+      ch: Channel,
+      enabledOverride: boolean | null,
+      intervalOverride: number | null
+    ) => {
+      try {
+        const updated = await api.setChannelScreenshotConfig(
+          ch.id,
+          enabledOverride,
+          intervalOverride
+        );
+        setState((prev) =>
+          prev
+            ? {
+                ...prev,
+                channels: prev.channels.map((c) =>
+                  c.id === updated.id ? updated : c
+                ),
+              }
+            : prev
+        );
+      } catch (err) {
+        setBannerError(formatError(err));
+      }
+    },
+    []
+  );
+
+  const handleCaptureScreenshotNow = useCallback(async (channelId: string) => {
+    try {
+      await api.captureChannelScreenshotNow(channelId);
+    } catch (err) {
+      setBannerError(formatError(err));
+    }
+  }, []);
+
+  const handlePreviewScreenshot = useCallback((c: Channel) => {
+    setScreenshotLightboxChannelId(c.id);
+  }, []);
+
+  const handleApproveChannel = useCallback(async (id: string) => {
+    setApprovalBusyIds((prev) => ({ ...prev, [id]: true }));
+    setApprovalErrors((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    try {
+      await api.approveChannelRecording(id);
+    } catch (err) {
+      setApprovalErrors((prev) => ({
+        ...prev,
+        [id]: formatError(err),
+      }));
+    } finally {
+      setApprovalBusyIds((prev) => ({ ...prev, [id]: false }));
+    }
+  }, []);
+
+  const handleDeclineChannel = useCallback(async (id: string) => {
+    setApprovalBusyIds((prev) => ({ ...prev, [id]: true }));
+    setApprovalErrors((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    try {
+      await api.declineChannelRecording(id);
+    } catch (err) {
+      const msg = formatError(err);
+      setApprovalErrors((prev) => ({ ...prev, [id]: msg }));
+      setBannerError(msg);
+    } finally {
+      setApprovalBusyIds((prev) => ({ ...prev, [id]: false }));
+    }
+  }, []);
+
+  const handleDeleteChannel = useCallback((ch: Channel) => {
+    setPendingDeleteChannel(ch);
+  }, []);
+
+  const handleAddChannelImages = useCallback(async (ch: Channel) => {
+    const remaining = 3 - (ch.avatarImages?.length ?? 0);
+    if (remaining <= 0) return;
+    try {
+      const selected = await openDialog({
+        directory: false,
+        multiple: remaining > 1,
+        filters: [
+          {
+            name: "Hình ảnh",
+            extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp"],
+          },
+        ],
+        title: `Chọn tối đa ${remaining} ảnh gợi nhớ cho ${ch.displayName}`,
+      });
+      if (!selected) return;
+      const rawPaths: string[] = Array.isArray(selected)
+        ? selected
+        : [selected as string];
+      const paths = rawPaths.slice(0, remaining);
+      if (paths.length === 0) return;
+      const updated = await api.addChannelImages(ch.id, paths);
+      setState((prev) =>
+        prev
+          ? {
+              ...prev,
+              channels: prev.channels.map((c) =>
+                c.id === updated.id ? updated : c
+              ),
+            }
+          : prev
+      );
+    } catch (err) {
+      setBannerError(formatError(err));
+    }
+  }, []);
+
+  const handleRemoveChannelImage = useCallback(
+    async (channelId: string, imageName: string) => {
+      try {
+        const updated = await api.removeChannelImage(channelId, imageName);
+        setState((prev) =>
+          prev
+            ? {
+                ...prev,
+                channels: prev.channels.map((c) =>
+                  c.id === updated.id ? updated : c
+                ),
+              }
+            : prev
+        );
+        setImageLightbox((curr) => {
+          if (curr?.channelId !== channelId) return curr;
+          if (updated.avatarImages.length === 0) return null;
+          return {
+            channelId,
+            index: Math.min(curr.index, updated.avatarImages.length - 1),
+          };
+        });
+      } catch (err) {
+        setBannerError(formatError(err));
+      }
+    },
+    []
+  );
+
+  const handlePreviewImage = useCallback((c: Channel, index: number) => {
+    setImageLightbox({ channelId: c.id, index });
+  }, []);
+
   useEffect(() => {
     if (activeTab === "library") {
       api.listRecordings().then((list) => setRecordings(list)).catch(() => {});
@@ -235,6 +537,27 @@ export function App() {
   }, [imageLightbox, screenshotLightboxChannelId]);
 
   if (!state) {
+    if (initError) {
+      return (
+        <div className="h-full flex flex-col items-center justify-center gap-4 bg-[#090B10] text-zinc-200 p-6">
+          <div className="max-w-md w-full rounded-2xl bg-[#111520] border border-rose-500/30 p-5 space-y-3 text-center">
+            <AlertTriangle className="w-7 h-7 text-rose-400 mx-auto" />
+            <div className="text-sm font-semibold">
+              Không thể khởi tạo StreamVault
+            </div>
+            <p className="text-xs text-zinc-400 break-words">{initError}</p>
+            <button
+              type="button"
+              onClick={loadInitialData}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-500 text-xs font-semibold text-white cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Thử lại</span>
+            </button>
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="h-full flex flex-col items-center justify-center gap-3 bg-[#090B10] text-zinc-400 text-sm">
         <div className="w-8 h-8 rounded-full border-2 border-teal-500/30 border-t-teal-400 animate-spin" />
@@ -265,8 +588,24 @@ export function App() {
     }
   };
 
+  const handleQuickDownloadFfmpeg = async () => {
+    setInstallingFfmpeg(true);
+    setBannerError(null);
+    try {
+      await api.downloadOrUpdateFfmpeg();
+    } catch (err) {
+      setBannerError(typeof err === "string" ? err : String(err));
+    } finally {
+      setInstallingFfmpeg(false);
+    }
+  };
+
   const handleToggleGlobalPause = async () => {
-    await api.toggleGlobalMonitoring(!state.settings.globalMonitoringPaused);
+    try {
+      await api.toggleGlobalMonitoring(!state.settings.globalMonitoringPaused);
+    } catch (err) {
+      setBannerError(formatError(err));
+    }
   };
 
   const handleCheckAllChannelsNow = async () => {
@@ -304,141 +643,19 @@ export function App() {
     return api.addChannelsBulk(urls, res, engine, recordMode);
   };
 
-  const handleToggleEnabled = async (ch: Channel) => {
-    await api.updateChannel(
-      ch.id,
-      ch.displayName,
-      ch.resolutionOverride,
-      ch.engineOverride,
-      ch.recordModeOverride,
-      !ch.enabled
-    );
-  };
-
-  const handleChangeResolution = async (
-    ch: Channel,
-    res: ResolutionCap | null
-  ) => {
-    await api.updateChannel(
-      ch.id,
-      ch.displayName,
-      res,
-      ch.engineOverride,
-      ch.recordModeOverride,
-      ch.enabled
-    );
-  };
-
-  const handleChangeEngine = async (
-    ch: Channel,
-    engine: EnginePreference | null
-  ) => {
-    await api.updateChannel(
-      ch.id,
-      ch.displayName,
-      ch.resolutionOverride,
-      engine,
-      ch.recordModeOverride,
-      ch.enabled
-    );
-  };
-
-  const handleChangeRecordMode = async (
-    ch: Channel,
-    recordMode: RecordMode | null
-  ) => {
-    await api.updateChannel(
-      ch.id,
-      ch.displayName,
-      ch.resolutionOverride,
-      ch.engineOverride,
-      recordMode,
-      ch.enabled
-    );
-  };
-
-  const handleRenameChannel = async (ch: Channel, newName: string) => {
-    await api.updateChannel(
-      ch.id,
-      newName,
-      ch.resolutionOverride,
-      ch.engineOverride,
-      ch.recordModeOverride,
-      ch.enabled
-    );
-  };
-
-  const handleChangeScreenshotConfig = async (
-    ch: Channel,
-    enabledOverride: boolean | null,
-    intervalOverride: number | null
-  ) => {
+  const confirmDeleteChannel = async () => {
+    if (!pendingDeleteChannel) return;
+    setConfirmDeleteBusy(true);
     try {
-      const updated = await api.setChannelScreenshotConfig(
-        ch.id,
-        enabledOverride,
-        intervalOverride
-      );
-      setState((prev) =>
-        prev
-          ? {
-              ...prev,
-              channels: prev.channels.map((c) =>
-                c.id === updated.id ? updated : c
-              ),
-            }
-          : prev
-      );
+      await api.deleteChannel(pendingDeleteChannel.id);
+      if (previewChannelId === pendingDeleteChannel.id) {
+        setPreviewChannelId(null);
+      }
+      setPendingDeleteChannel(null);
     } catch (err) {
-      setBannerError(typeof err === "string" ? err : String(err));
-    }
-  };
-
-  const handleCaptureScreenshotNow = async (channelId: string) => {
-    try {
-      await api.captureChannelScreenshotNow(channelId);
-    } catch (err) {
-      setBannerError(typeof err === "string" ? err : String(err));
-    }
-  };
-
-  const handleApproveChannel = async (id: string) => {
-    setApprovalBusyIds((prev) => ({ ...prev, [id]: true }));
-    setApprovalErrors((prev) => {
-      const next = { ...prev };
-      delete next[id];
-      return next;
-    });
-    try {
-      await api.approveChannelRecording(id);
-    } catch (err) {
-      setApprovalErrors((prev) => ({
-        ...prev,
-        [id]: typeof err === "string" ? err : String(err),
-      }));
+      setBannerError(formatError(err));
     } finally {
-      setApprovalBusyIds((prev) => ({ ...prev, [id]: false }));
-    }
-  };
-
-  const handleDeclineChannel = async (id: string) => {
-    setApprovalBusyIds((prev) => ({ ...prev, [id]: true }));
-    setApprovalErrors((prev) => {
-      const next = { ...prev };
-      delete next[id];
-      return next;
-    });
-    try {
-      await api.declineChannelRecording(id);
-    } finally {
-      setApprovalBusyIds((prev) => ({ ...prev, [id]: false }));
-    }
-  };
-
-  const handleDeleteChannel = async (ch: Channel) => {
-    await api.deleteChannel(ch.id);
-    if (previewChannelId === ch.id) {
-      setPreviewChannelId(null);
+      setConfirmDeleteBusy(false);
     }
   };
 
@@ -447,81 +664,26 @@ export function App() {
     setState((prev) => (prev ? { ...prev, settings: saved } : prev));
   };
 
-  const handleDeleteRecording = async (
+  const handleDeleteRecording = (
     entry: RecordingEntry,
     deleteFile: boolean
   ) => {
-    await api.deleteRecording(entry.id, deleteFile);
+    setPendingDeleteRecording({ entry, deleteFile });
   };
 
-  const handleAddChannelImages = async (ch: Channel) => {
-    const remaining = 3 - (ch.avatarImages?.length ?? 0);
-    if (remaining <= 0) return;
+  const confirmDeleteRecording = async () => {
+    if (!pendingDeleteRecording) return;
+    setConfirmDeleteBusy(true);
     try {
-      const selected = await openDialog({
-        directory: false,
-        multiple: remaining > 1,
-        filters: [
-          {
-            name: "Hình ảnh",
-            extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp"],
-          },
-        ],
-        title: `Chọn tối đa ${remaining} ảnh gợi nhớ cho ${ch.displayName}`,
-      });
-      if (!selected) return;
-      const rawPaths: string[] = Array.isArray(selected)
-        ? selected
-        : [selected as string];
-      const paths = rawPaths.slice(0, remaining);
-      if (paths.length === 0) return;
-      const updated = await api.addChannelImages(ch.id, paths);
-      setState((prev) =>
-        prev
-          ? {
-              ...prev,
-              channels: prev.channels.map((c) =>
-                c.id === updated.id ? updated : c
-              ),
-            }
-          : prev
+      await api.deleteRecording(
+        pendingDeleteRecording.entry.id,
+        pendingDeleteRecording.deleteFile
       );
+      setPendingDeleteRecording(null);
     } catch (err) {
-      setBannerError(typeof err === "string" ? err : String(err));
-    }
-  };
-
-  const handleRemoveChannelImage = async (
-    channelId: string,
-    imageName: string
-  ) => {
-    try {
-      const updated = await api.removeChannelImage(channelId, imageName);
-      setState((prev) =>
-        prev
-          ? {
-              ...prev,
-              channels: prev.channels.map((c) =>
-                c.id === updated.id ? updated : c
-              ),
-            }
-          : prev
-      );
-      if (imageLightbox?.channelId === channelId) {
-        if (updated.avatarImages.length === 0) {
-          setImageLightbox(null);
-        } else {
-          setImageLightbox({
-            channelId,
-            index: Math.min(
-              imageLightbox.index,
-              updated.avatarImages.length - 1
-            ),
-          });
-        }
-      }
-    } catch (err) {
-      setBannerError(typeof err === "string" ? err : String(err));
+      setBannerError(formatError(err));
+    } finally {
+      setConfirmDeleteBusy(false);
     }
   };
 
@@ -584,6 +746,26 @@ export function App() {
               : "w-full px-6 py-5 space-y-5"
           }
         >
+          {bannerError && (
+            <div
+              role="alert"
+              className="rounded-xl bg-rose-500/15 border border-rose-500/35 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-rose-200"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span className="break-words">{bannerError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBannerError(null)}
+                aria-label="Ẩn thông báo lỗi"
+                className="p-1 rounded-md hover:bg-rose-500/20 text-rose-300 shrink-0 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {!enginesReady && (
             <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-4 flex items-center justify-between gap-4 flex-wrap">
               <div className="flex items-start gap-3">
@@ -598,29 +780,43 @@ export function App() {
                     {!state.engineStatus.ytdlpAvailable &&
                       "Chưa có yt-dlp.exe để bắt link luồng. "}
                     {!state.engineStatus.ffmpegAvailable &&
-                      "Chưa tìm thấy FFmpeg trên PATH."}
+                      "Chưa có FFmpeg để ghi hình và đóng gói MP4."}
                   </div>
-                  {bannerError && (
-                    <div className="text-rose-300">{bannerError}</div>
-                  )}
                 </div>
               </div>
 
-              {!state.engineStatus.ytdlpAvailable && (
-                <button
-                  type="button"
-                  onClick={handleQuickDownloadYtdlp}
-                  disabled={installingYtdlp}
-                  className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-xs font-semibold text-zinc-950 transition-colors cursor-pointer shrink-0"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>
-                    {installingYtdlp
-                      ? "Đang tải yt-dlp.exe..."
-                      : "Tải yt-dlp.exe ngay"}
-                  </span>
-                </button>
-              )}
+              <div className="flex items-center gap-2 flex-wrap shrink-0">
+                {!state.engineStatus.ytdlpAvailable && (
+                  <button
+                    type="button"
+                    onClick={handleQuickDownloadYtdlp}
+                    disabled={installingYtdlp}
+                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-xs font-semibold text-zinc-950 transition-colors cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>
+                      {installingYtdlp
+                        ? "Đang tải yt-dlp.exe..."
+                        : "Tải yt-dlp.exe ngay"}
+                    </span>
+                  </button>
+                )}
+                {!state.engineStatus.ffmpegAvailable && (
+                  <button
+                    type="button"
+                    onClick={handleQuickDownloadFfmpeg}
+                    disabled={installingFfmpeg}
+                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-teal-500 hover:bg-teal-400 disabled:opacity-50 text-xs font-semibold text-zinc-950 transition-colors cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>
+                      {installingFfmpeg
+                        ? "Đang tải FFmpeg (~80MB)..."
+                        : "Tải FFmpeg ngay"}
+                    </span>
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -1026,28 +1222,24 @@ export function App() {
                         state.settings.liveScreenshotIntervalSecs
                       }
                       approvalBusy={Boolean(approvalBusyIds[ch.id])}
-                      onWatch={(c) => setPreviewChannelId(c.id)}
-                      onStop={(id) => api.stopChannelRecording(id)}
-                      onResume={(id) => api.resumeChannelRecording(id)}
+                      onWatch={handleWatchChannel}
+                      onStop={handleStopChannel}
+                      onResume={handleResumeChannel}
                       onApprove={handleApproveChannel}
                       onDecline={handleDeclineChannel}
-                      onCheckNow={(id) => api.checkChannelNow(id)}
+                      onCheckNow={handleCheckChannelNow}
                       onToggleEnabled={handleToggleEnabled}
                       onChangeResolution={handleChangeResolution}
                       onChangeEngine={handleChangeEngine}
                       onChangeRecordMode={handleChangeRecordMode}
                       onChangeScreenshotConfig={handleChangeScreenshotConfig}
                       onCaptureScreenshotNow={handleCaptureScreenshotNow}
-                      onPreviewScreenshot={(c) =>
-                        setScreenshotLightboxChannelId(c.id)
-                      }
+                      onPreviewScreenshot={handlePreviewScreenshot}
                       onRename={handleRenameChannel}
                       onDelete={handleDeleteChannel}
                       onAddImages={handleAddChannelImages}
                       onRemoveImage={handleRemoveChannelImage}
-                      onPreviewImage={(c, index) =>
-                        setImageLightbox({ channelId: c.id, index })
-                      }
+                      onPreviewImage={handlePreviewImage}
                     />
                   ))}
                 </div>
@@ -1086,6 +1278,7 @@ export function App() {
             }
           >
             <VideoEditorView
+              isActive={activeTab === "editor"}
               recordings={recordings}
               previewPort={state.previewPort}
               saveDir={state.settings.saveDir}
@@ -1104,12 +1297,21 @@ export function App() {
               supportedPlatforms={supportedPlatforms}
               onSaveSettings={handleSaveSettings}
               onToggleAutoStart={async (enabled) => {
-                await api.setAutoStart(enabled);
+                try {
+                  await api.setAutoStart(enabled);
+                } catch (err) {
+                  setBannerError(formatError(err));
+                }
               }}
               onRefreshEngine={async () => {
-                await api.refreshEngineStatus();
+                try {
+                  await api.refreshEngineStatus();
+                } catch (err) {
+                  setBannerError(formatError(err));
+                }
               }}
               onDownloadYtdlp={() => api.downloadOrUpdateYtdlp()}
+              onDownloadFfmpeg={() => api.downloadOrUpdateFfmpeg()}
             />
           )}
         </div>
@@ -1140,8 +1342,48 @@ export function App() {
         previewPort={state.previewPort}
         discreetMode={state.settings.discreetMode || state.settings.ghostMode}
         onClose={() => setPreviewChannelId(null)}
-        onStop={(id) => api.stopChannelRecording(id)}
-        onResume={(id) => api.resumeChannelRecording(id)}
+        onStop={(id) =>
+          api.stopChannelRecording(id).catch((err) => {
+            setBannerError(formatError(err));
+          })
+        }
+        onResume={(id) =>
+          api.resumeChannelRecording(id).catch((err) => {
+            setBannerError(formatError(err));
+          })
+        }
+      />
+
+      <ConfirmDialog
+        open={pendingDeleteChannel !== null}
+        title="Xác nhận xóa kênh"
+        description={
+          pendingDeleteChannel
+            ? `Bạn có chắc muốn xóa kênh "${pendingDeleteChannel.displayName}" khỏi danh sách theo dõi?\nCác file video đã quay trước đó vẫn được giữ lại trong Thư viện.`
+            : ""
+        }
+        confirmLabel="Xóa kênh"
+        busy={confirmDeleteBusy}
+        onConfirm={confirmDeleteChannel}
+        onCancel={() => setPendingDeleteChannel(null)}
+      />
+
+      <ConfirmDialog
+        open={pendingDeleteRecording !== null}
+        title="Xác nhận xóa video"
+        description={
+          pendingDeleteRecording
+            ? pendingDeleteRecording.deleteFile
+              ? `Bạn có chắc muốn xóa vĩnh viễn "${pendingDeleteRecording.entry.fileName}" khỏi Thư viện và xóa file video trên ổ đĩa? Thao tác này không thể hoàn tác.`
+              : `Bạn có chắc muốn xóa "${pendingDeleteRecording.entry.fileName}" khỏi danh sách Thư viện?`
+            : ""
+        }
+        confirmLabel={
+          pendingDeleteRecording?.deleteFile ? "Xóa vĩnh viễn" : "Xóa khỏi thư viện"
+        }
+        busy={confirmDeleteBusy}
+        onConfirm={confirmDeleteRecording}
+        onCancel={() => setPendingDeleteRecording(null)}
       />
 
       {lightboxChannel &&
@@ -1155,6 +1397,7 @@ export function App() {
               onClick={(e) => e.stopPropagation()}
               role="dialog"
               aria-modal="true"
+              aria-label={`Ảnh gợi nhớ của ${lightboxChannel.displayName}`}
               className="relative w-full max-w-xl rounded-2xl bg-[#111520] border border-white/[0.12] shadow-2xl overflow-hidden"
             >
               <div className="flex items-center justify-between px-4 py-3 border-b border-white/[0.07] bg-[#0D1017]">
@@ -1235,6 +1478,7 @@ export function App() {
               onClick={(e) => e.stopPropagation()}
               role="dialog"
               aria-modal="true"
+              aria-label={`Ảnh chụp trực tiếp của ${screenshotLightboxChannel.displayName}`}
               className="w-full max-w-4xl rounded-2xl bg-[#111520] border border-white/[0.12] shadow-2xl overflow-hidden flex flex-col"
             >
               <div className="flex items-center justify-between px-5 py-3.5 border-b border-white/[0.07] bg-[#0D1017] gap-3 flex-wrap">
