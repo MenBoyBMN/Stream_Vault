@@ -298,7 +298,7 @@ impl AppCore {
         channel: &Channel,
         stream: &ResolvedStream,
         ytdlp_available: bool,
-        prefer_fallback_relay: bool,
+        prefer_fallback_pipe: bool,
     ) -> RecordingTransport {
         let pref = channel.engine_override.unwrap_or(EnginePreference::Auto);
         if channel.platform == Platform::DirectStream || pref == EnginePreference::DirectFfmpeg {
@@ -312,18 +312,20 @@ impl AppCore {
                 RecordingTransport::DirectFfmpeg
             };
         }
-        if channel.platform.is_adult()
-            && ytdlp_available
-            && stream.audio_url.is_none()
-            && !prefer_fallback_relay
-        {
+        if is_hls {
+            if prefer_fallback_pipe
+                && channel.platform.is_adult()
+                && ytdlp_available
+                && stream.audio_url.is_none()
+            {
+                return RecordingTransport::YtDlpPipe;
+            }
+            return RecordingTransport::HlsRelay;
+        }
+        if channel.platform.is_adult() && ytdlp_available && stream.audio_url.is_none() {
             return RecordingTransport::YtDlpPipe;
         }
-        if is_hls {
-            RecordingTransport::HlsRelay
-        } else {
-            RecordingTransport::DirectFfmpeg
-        }
+        RecordingTransport::DirectFfmpeg
     }
 
     pub fn prepare_stream_for_ffmpeg(
@@ -345,36 +347,45 @@ impl AppCore {
             return (stream.clone(), Vec::new(), false);
         }
 
+        let prefer_tls12 = platform.is_adult()
+            || stream.stream_url.contains("mmcdn.com")
+            || stream.stream_url.contains("doppiocdn.");
+
         let mut tokens = Vec::new();
         let proxy_owned = proxy_url.map(|s| s.to_string());
 
-        let video_url = if let Some(entry) = HlsRelayEntry::from_url(
+        let Some(video_entry) = HlsRelayEntry::from_url(
             &stream.stream_url,
             stream.http_headers.clone(),
             proxy_owned.clone(),
             force_ipv4,
-        ) {
-            let tok = Uuid::new_v4().to_string();
-            {
-                let mut map = self.hls_relays.write_unpoisoned();
-                map.insert(tok.clone(), entry);
-            }
-            tokens.push(tok.clone());
-            format!(
-                "http://127.0.0.1:{}/hls-relay/{}/playlist.m3u8",
-                self.preview_port, tok
-            )
-        } else {
+            prefer_tls12,
+        ) else {
             return (stream.clone(), Vec::new(), false);
         };
+        let shared_tls_profile = video_entry.tls_profile;
+        let shared_client = video_entry.client.clone();
+
+        let video_tok = Uuid::new_v4().to_string();
+        {
+            let mut map = self.hls_relays.write_unpoisoned();
+            map.insert(video_tok.clone(), video_entry);
+        }
+        tokens.push(video_tok.clone());
+        let video_url = format!(
+            "http://127.0.0.1:{}/hls-relay/{}/playlist.m3u8",
+            self.preview_port, video_tok
+        );
 
         let audio_url = match &stream.audio_url {
             Some(a_url) if a_url.contains(".m3u8") => {
-                if let Some(entry) = HlsRelayEntry::from_url(
+                if let Some(entry) = HlsRelayEntry::from_url_with_client(
                     a_url,
                     stream.audio_headers.clone(),
                     proxy_owned,
                     force_ipv4,
+                    shared_tls_profile,
+                    shared_client,
                 ) {
                     let tok = Uuid::new_v4().to_string();
                     {

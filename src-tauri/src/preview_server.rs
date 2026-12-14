@@ -21,6 +21,26 @@ use tower::ServiceExt;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::ServeFile;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayTlsProfile {
+    NativeTls12,
+    NativeDefault,
+    RustlsTls12,
+    RustlsDefault,
+}
+
+impl RelayTlsProfile {
+    fn fallback_order(current: Self) -> Vec<Self> {
+        let all = [
+            Self::NativeTls12,
+            Self::NativeDefault,
+            Self::RustlsTls12,
+            Self::RustlsDefault,
+        ];
+        all.into_iter().filter(|p| *p != current).collect()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HlsRelayEntry {
     pub origin: String,
@@ -29,6 +49,7 @@ pub struct HlsRelayEntry {
     pub headers: HashMap<String, String>,
     pub proxy_url: Option<String>,
     pub force_ipv4: bool,
+    pub tls_profile: RelayTlsProfile,
     pub client: Option<reqwest::Client>,
 }
 
@@ -44,12 +65,75 @@ fn safe_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
+pub fn build_relay_client_with_profile(
+    profile: RelayTlsProfile,
+    proxy_url: Option<&str>,
+    force_ipv4: bool,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(safe_redirect_policy())
+        .connect_timeout(std::time::Duration::from_secs(12))
+        .read_timeout(std::time::Duration::from_secs(20))
+        .pool_idle_timeout(std::time::Duration::from_secs(60));
+
+    builder = match profile {
+        RelayTlsProfile::NativeTls12 => builder
+            .use_native_tls()
+            .max_tls_version(reqwest::tls::Version::TLS_1_2),
+        RelayTlsProfile::NativeDefault => builder.use_native_tls(),
+        RelayTlsProfile::RustlsTls12 => builder
+            .use_rustls_tls()
+            .max_tls_version(reqwest::tls::Version::TLS_1_2),
+        RelayTlsProfile::RustlsDefault => builder.use_rustls_tls(),
+    };
+
+    let trimmed_proxy = proxy_url.map(str::trim).filter(|s| !s.is_empty());
+    let is_ipv6_proxy = trimmed_proxy.map(|p| p.contains("[::")).unwrap_or(false);
+    if force_ipv4 && !is_ipv6_proxy {
+        builder = builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    }
+
+    if let Some(proxy_str) = trimmed_proxy {
+        let p = reqwest::Proxy::all(proxy_str)
+            .map_err(|e| format!("Proxy không hợp lệ '{}': {}", proxy_str, e))?;
+        builder = builder.proxy(p);
+    }
+
+    builder.build().map_err(|e| e.to_string())
+}
+
 impl HlsRelayEntry {
     pub fn from_url(
         playlist_url: &str,
         headers: HashMap<String, String>,
         proxy_url: Option<String>,
         force_ipv4: bool,
+        _prefer_tls12: bool,
+    ) -> Option<Self> {
+        let tls_profile = RelayTlsProfile::NativeDefault;
+        let client = build_relay_client_with_profile(tls_profile, proxy_url.as_deref(), force_ipv4)
+            .map_err(|e| {
+                crate::logger::warn(&format!("HLS relay client build warning: {}", e));
+                e
+            })
+            .ok();
+        Self::from_url_with_client(
+            playlist_url,
+            headers,
+            proxy_url,
+            force_ipv4,
+            tls_profile,
+            client,
+        )
+    }
+
+    pub fn from_url_with_client(
+        playlist_url: &str,
+        headers: HashMap<String, String>,
+        proxy_url: Option<String>,
+        force_ipv4: bool,
+        tls_profile: RelayTlsProfile,
+        client: Option<reqwest::Client>,
     ) -> Option<Self> {
         let parsed = is_public_http_url(playlist_url).ok()?;
         let scheme = parsed.scheme();
@@ -64,37 +148,6 @@ impl HlsRelayEntry {
             None => "/",
         };
         let base_dir = format!("{}{}", origin, dir_path);
-        let trimmed_proxy = proxy_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        let client = if trimmed_proxy.is_some() || force_ipv4 {
-            let mut builder = reqwest::Client::builder()
-                .redirect(safe_redirect_policy())
-                .connect_timeout(std::time::Duration::from_secs(12))
-                .read_timeout(std::time::Duration::from_secs(20))
-                .pool_idle_timeout(std::time::Duration::from_secs(60));
-            if force_ipv4 {
-                builder = builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-            }
-            if let Some(proxy_str) = trimmed_proxy {
-                match reqwest::Proxy::all(proxy_str) {
-                    Ok(p) => {
-                        builder = builder.proxy(p);
-                    }
-                    Err(e) => {
-                        crate::logger::warn(&format!(
-                            "HLS relay invalid proxy '{}': {}",
-                            proxy_str, e
-                        ));
-                    }
-                }
-            }
-            builder.build().ok()
-        } else {
-            None
-        };
 
         Some(Self {
             origin,
@@ -103,6 +156,7 @@ impl HlsRelayEntry {
             headers,
             proxy_url,
             force_ipv4,
+            tls_profile,
             client,
         })
     }
@@ -110,6 +164,7 @@ impl HlsRelayEntry {
 
 pub fn build_default_relay_client() -> reqwest::Client {
     reqwest::Client::builder()
+        .use_native_tls()
         .redirect(safe_redirect_policy())
         .connect_timeout(std::time::Duration::from_secs(12))
         .read_timeout(std::time::Duration::from_secs(20))
@@ -516,6 +571,25 @@ async fn serve_recording_thumbnail(
     }
 }
 
+fn relay_file_hint(resolved: &reqwest::Url) -> String {
+    let ext = resolved
+        .path()
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.rsplit_once('.').map(|(_, e)| e))
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| {
+            !e.is_empty()
+                && e.len() <= 8
+                && e.chars().all(|c| c.is_ascii_alphanumeric())
+        });
+    match ext.as_deref() {
+        Some("m3u8") => "playlist.m3u8".to_string(),
+        Some(e) => format!("seg.{}", e),
+        None => "seg.ts".to_string(),
+    }
+}
+
 fn resolve_and_encode_hls_uri(uri: &str, token: &str, base_url: &reqwest::Url) -> String {
     let trimmed = uri.trim();
     if trimmed.is_empty() {
@@ -528,7 +602,8 @@ fn resolve_and_encode_hls_uri(uri: &str, token: &str, base_url: &reqwest::Url) -
         return trimmed.to_string();
     }
     let encoded = URL_SAFE_NO_PAD.encode(resolved.as_str().as_bytes());
-    format!("/hls-relay/{}/u/{}", token, encoded)
+    let hint = relay_file_hint(&resolved);
+    format!("/hls-relay/{}/u/{}/{}", token, encoded, hint)
 }
 
 pub fn rewrite_m3u8_uris_resolved(body: &str, token: &str, base_url: &reqwest::Url) -> String {
@@ -611,49 +686,12 @@ pub fn rewrite_m3u8_uris(body: &str, token: &str, origin: &str) -> String {
     out
 }
 
-async fn fetch_upstream_for_relay(
-    state: &PreviewServerState,
+fn send_relay_request(
+    client: &reqwest::Client,
     entry: &HlsRelayEntry,
-    upstream_url: &str,
-) -> Result<reqwest::Response, String> {
-    let parsed_target = is_public_http_url(upstream_url)?;
-    let same_origin = reqwest::Url::parse(&entry.origin)
-        .ok()
-        .map(|orig| {
-            orig.scheme() == parsed_target.scheme()
-                && orig.host_str() == parsed_target.host_str()
-                && orig.port_or_known_default() == parsed_target.port_or_known_default()
-        })
-        .unwrap_or(false);
-
-    let client = if let Some(ref c) = entry.client {
-        c.clone()
-    } else if entry.force_ipv4
-        || entry
-            .proxy_url
-            .as_deref()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false)
-    {
-        let mut builder = reqwest::Client::builder()
-            .redirect(safe_redirect_policy())
-            .connect_timeout(std::time::Duration::from_secs(12))
-            .read_timeout(std::time::Duration::from_secs(20));
-        if entry.force_ipv4 {
-            builder = builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        }
-        if let Some(ref proxy) = entry.proxy_url {
-            let trimmed = proxy.trim();
-            if !trimmed.is_empty() {
-                let p = reqwest::Proxy::all(trimmed).map_err(|e| e.to_string())?;
-                builder = builder.proxy(p);
-            }
-        }
-        builder.build().map_err(|e| e.to_string())?
-    } else {
-        state.relay_client.clone()
-    };
-
+    parsed_target: reqwest::Url,
+    same_origin: bool,
+) -> reqwest::RequestBuilder {
     let mut req = client.get(parsed_target);
     let mut has_ua = false;
     for (k, v) in &entry.headers {
@@ -678,7 +716,94 @@ async fn fetch_upstream_for_relay(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         );
     }
-    req.send().await.map_err(|e| e.to_string())
+    req
+}
+
+async fn fetch_upstream_for_relay(
+    state: &PreviewServerState,
+    token: &str,
+    entry: &HlsRelayEntry,
+    upstream_url: &str,
+) -> Result<reqwest::Response, String> {
+    let parsed_target = is_public_http_url(upstream_url)?;
+    let same_origin = reqwest::Url::parse(&entry.origin)
+        .ok()
+        .map(|orig| {
+            orig.scheme() == parsed_target.scheme()
+                && orig.host_str() == parsed_target.host_str()
+                && orig.port_or_known_default() == parsed_target.port_or_known_default()
+        })
+        .unwrap_or(false);
+
+    let primary_client = if let Some(ref c) = entry.client {
+        c.clone()
+    } else if let Ok(c) =
+        build_relay_client_with_profile(entry.tls_profile, entry.proxy_url.as_deref(), entry.force_ipv4)
+    {
+        c
+    } else {
+        state.relay_client.clone()
+    };
+
+    let primary_res = send_relay_request(&primary_client, entry, parsed_target.clone(), same_origin)
+        .send()
+        .await;
+
+    let should_fallback = match &primary_res {
+        Ok(resp) => resp.status() == reqwest::StatusCode::FORBIDDEN,
+        Err(_) => true,
+    };
+
+    if !should_fallback {
+        return primary_res.map_err(|e| e.to_string());
+    }
+
+    let mut last_resp = primary_res;
+    for alt_profile in RelayTlsProfile::fallback_order(entry.tls_profile) {
+        let Ok(alt_client) =
+            build_relay_client_with_profile(alt_profile, entry.proxy_url.as_deref(), entry.force_ipv4)
+        else {
+            continue;
+        };
+        if let Ok(resp) =
+            send_relay_request(&alt_client, entry, parsed_target.clone(), same_origin)
+                .send()
+                .await
+        {
+            if resp.status().is_success() {
+                crate::logger::info(&format!(
+                    "HLS relay switched TLS profile {:?} -> {:?} (HTTP {})",
+                    entry.tls_profile,
+                    alt_profile,
+                    resp.status().as_u16()
+                ));
+                {
+                    let mut map = state.hls_relays.write_unpoisoned();
+                    if let Some(stored) = map.get_mut(token) {
+                        stored.tls_profile = alt_profile;
+                        stored.client = Some(alt_client);
+                    }
+                }
+                return Ok(resp);
+            }
+            last_resp = Ok(resp);
+        }
+    }
+
+    last_resp.map_err(|e| e.to_string())
+}
+
+fn format_upstream_error_detail(resp: &reqwest::Response) -> String {
+    let reason = resp
+        .headers()
+        .get("x-reason")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match reason {
+        Some(r) => format!("HTTP {} ({})", resp.status().as_u16(), r),
+        None => format!("HTTP {}", resp.status().as_u16()),
+    }
 }
 
 async fn serve_hls_relay_playlist(
@@ -708,7 +833,7 @@ async fn serve_hls_relay_playlist(
         _ => entry.playlist_url.clone(),
     };
 
-    let upstream = match fetch_upstream_for_relay(&state, &entry, &upstream_url).await {
+    let upstream = match fetch_upstream_for_relay(&state, &token, &entry, &upstream_url).await {
         Ok(r) => r,
         Err(e) => {
             crate::logger::warn(&format!("HLS relay playlist upstream error: {}", e));
@@ -718,6 +843,7 @@ async fn serve_hls_relay_playlist(
 
     let final_url = upstream.url().clone();
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let err_detail = (!status.is_success()).then(|| format_upstream_error_detail(&upstream));
     let body_text = match upstream.text().await {
         Ok(t) => t,
         Err(e) => {
@@ -728,8 +854,8 @@ async fn serve_hls_relay_playlist(
 
     if !status.is_success() {
         crate::logger::warn(&format!(
-            "HLS relay playlist HTTP {} from {}",
-            status.as_u16(),
+            "HLS relay playlist {} from {}",
+            err_detail.unwrap_or_else(|| format!("HTTP {}", status.as_u16())),
             final_url.host_str().unwrap_or("cdn")
         ));
         return (status, body_text).into_response();
@@ -763,7 +889,7 @@ async fn forward_relay_upstream_url(
         return (StatusCode::NOT_FOUND, "Relay not found").into_response();
     };
 
-    let upstream = match fetch_upstream_for_relay(&state, &entry, &upstream_url).await {
+    let upstream = match fetch_upstream_for_relay(&state, &token, &entry, &upstream_url).await {
         Ok(r) => r,
         Err(e) => {
             crate::logger::warn(&format!("HLS relay asset upstream error: {}", e));
@@ -781,8 +907,8 @@ async fn forward_relay_upstream_url(
 
     if !status.is_success() {
         crate::logger::warn(&format!(
-            "HLS relay asset HTTP {} from {}",
-            status.as_u16(),
+            "HLS relay asset {} from {}",
+            format_upstream_error_detail(&upstream),
             final_url.host_str().unwrap_or("cdn")
         ));
     }
@@ -831,6 +957,24 @@ async fn serve_hls_relay_encoded(
     AxumPath((token, encoded_url)): AxumPath<(String, String)>,
     uri: Uri,
 ) -> Response {
+    serve_hls_relay_encoded_with_hint(state, token, encoded_url, String::new(), uri).await
+}
+
+async fn serve_hls_relay_encoded_hint(
+    State(state): State<PreviewServerState>,
+    AxumPath((token, encoded_url, file_hint)): AxumPath<(String, String, String)>,
+    uri: Uri,
+) -> Response {
+    serve_hls_relay_encoded_with_hint(state, token, encoded_url, file_hint, uri).await
+}
+
+async fn serve_hls_relay_encoded_with_hint(
+    state: PreviewServerState,
+    token: String,
+    encoded_url: String,
+    file_hint: String,
+    uri: Uri,
+) -> Response {
     if !is_valid_session_id(&token) {
         return (StatusCode::BAD_REQUEST, "Invalid relay token").into_response();
     }
@@ -858,7 +1002,7 @@ async fn serve_hls_relay_encoded(
         _ => decoded_url,
     };
 
-    forward_relay_upstream_url(state, token, upstream_url, "").await
+    forward_relay_upstream_url(state, token, upstream_url, &file_hint).await
 }
 
 async fn serve_hls_relay_asset(
@@ -926,6 +1070,10 @@ pub fn build_router(state: PreviewServerState) -> Router {
     Router::new()
         .route("/hls-relay/{token}/playlist.m3u8", get(serve_hls_relay_playlist))
         .route("/hls-relay/{token}/u/{encoded_url}", get(serve_hls_relay_encoded))
+        .route(
+            "/hls-relay/{token}/u/{encoded_url}/{file_hint}",
+            get(serve_hls_relay_encoded_hint),
+        )
         .route("/hls-relay/{token}/root/{*rel_path}", get(serve_hls_relay_root))
         .route("/hls-relay/{token}/rel/{*rel_path}", get(serve_hls_relay_rel))
         .route("/live/{session_id}/snapshot.jpg", get(serve_live_snapshot))
@@ -1006,12 +1154,22 @@ mod tests {
         assert!(map_line.contains("/hls-relay/tok-9/u/"));
 
         let seg1_line = lines.iter().find(|l| l.starts_with("/hls-relay/tok-9/u/") && !l.contains("EXT")).unwrap();
-        let enc1 = seg1_line.trim_start_matches("/hls-relay/tok-9/u/");
+        assert!(seg1_line.ends_with("/seg.ts"));
+        let enc1 = seg1_line
+            .trim_start_matches("/hls-relay/tok-9/u/")
+            .split('/')
+            .next()
+            .unwrap();
         let dec1 = String::from_utf8(URL_SAFE_NO_PAD.decode(enc1).unwrap()).unwrap();
         assert_eq!(dec1, "https://edge-cdn-99.mmcdn.com/live/stream_a/seg_001.ts?part=1");
 
         let seg2_line = lines.last().unwrap();
-        let enc2 = seg2_line.trim_start_matches("/hls-relay/tok-9/u/");
+        assert!(seg2_line.ends_with("/seg.ts"));
+        let enc2 = seg2_line
+            .trim_start_matches("/hls-relay/tok-9/u/")
+            .split('/')
+            .next()
+            .unwrap();
         let dec2 = String::from_utf8(URL_SAFE_NO_PAD.decode(enc2).unwrap()).unwrap();
         assert_eq!(dec2, "https://edge-cdn-99.mmcdn.com/root/seg_002.ts");
     }
@@ -1210,6 +1368,155 @@ mod tests {
         assert!(thumb_bytes.len() > 100);
         assert_eq!(&thumb_bytes[0..2], &[0xFF, 0xD8], "Expected JPEG header");
         assert!(recording_thumbnail_path(&temp_root, &rec.id).is_file());
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_chaturbate_hls_relay_records_and_remuxes() {
+        let appdata = std::env::var("APPDATA").unwrap();
+        let tools = std::path::PathBuf::from(appdata)
+            .join("com.streamvault.desktop")
+            .join("tools");
+        let ytdlp = tools.join("yt-dlp.exe");
+        let ffmpeg = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|d| d.join("ffmpeg.exe"))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| tools.join("ffmpeg.exe"));
+
+        assert!(ytdlp.is_file(), "yt-dlp.exe required");
+        assert!(ffmpeg.is_file(), "ffmpeg.exe required");
+
+        let ch = crate::models::Channel {
+            id: "live-cb-test".into(),
+            url: "https://chaturbate.com/my_eyes_higher/".into(),
+            platform: crate::models::Platform::Chaturbate,
+            streamer_slug: "my_eyes_higher".into(),
+            display_name: "my_eyes_higher".into(),
+            enabled: true,
+            resolution_override: None,
+            engine_override: None,
+            record_mode_override: None,
+            status: crate::models::ChannelStatus::Monitoring,
+            status_detail: None,
+            active_session_id: None,
+            current_part: 0,
+            recording_started_at: None,
+            live_detected_at: None,
+            recorded_bytes: 0,
+            recorded_duration_secs: 0,
+            resolved_resolution: None,
+            grace_until: None,
+            last_checked_at: None,
+            created_at: "2026-12-14T00:00:00Z".into(),
+            avatar_images: Vec::new(),
+            screenshot_enabled_override: None,
+            screenshot_interval_override: None,
+            last_screenshot_at: None,
+        };
+        let cfg = crate::models::PlatformConfig::default_for(crate::models::Platform::Chaturbate);
+        let probe = crate::resolver::probe_channel(
+            Some(&ytdlp),
+            None,
+            &ch,
+            1080,
+            Some(&cfg),
+            None,
+            true,
+        )
+        .await;
+
+        let stream = match probe {
+            crate::resolver::ProbeResult::Live(s) => s,
+            other => panic!("Expected live stream, got {:?}", other),
+        };
+
+        let temp_root = std::env::temp_dir().join(format!("sv_live_cb_{}", uuid::Uuid::new_v4()));
+        let session_dir = temp_root.join(".tmp_sessions").join("live-cb-sess");
+        tokio::fs::create_dir_all(&session_dir).await.unwrap();
+
+        let hls_relays = Arc::new(RwLock::new(HashMap::new()));
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let settings = Arc::new(RwLock::new(AppSettings::default_with_save_dir(
+            temp_root.to_string_lossy().to_string(),
+        )));
+        let port = start_preview_server(PreviewServerState {
+            settings,
+            db,
+            editor_media: Arc::new(RwLock::new(HashMap::new())),
+            app_data_dir: temp_root.clone(),
+            thumb_semaphore: Arc::new(Semaphore::new(2)),
+            thumb_locks: Arc::new(Mutex::new(HashMap::new())),
+            hls_relays: Arc::clone(&hls_relays),
+            relay_client: build_default_relay_client(),
+        })
+        .await
+        .unwrap();
+
+        let v_entry = HlsRelayEntry::from_url(
+            &stream.stream_url,
+            stream.http_headers.clone(),
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        let shared_client = v_entry.client.clone();
+        let shared_prof = v_entry.tls_profile;
+        let v_tok = uuid::Uuid::new_v4().to_string();
+        hls_relays.write_unpoisoned().insert(v_tok.clone(), v_entry);
+
+        let relayed_audio = stream.audio_url.as_ref().map(|a_url| {
+            let a_entry = HlsRelayEntry::from_url_with_client(
+                a_url,
+                stream.audio_headers.clone(),
+                None,
+                true,
+                shared_prof,
+                shared_client.clone(),
+            )
+            .unwrap();
+            let a_tok = uuid::Uuid::new_v4().to_string();
+            hls_relays.write_unpoisoned().insert(a_tok.clone(), a_entry);
+            format!("http://127.0.0.1:{}/hls-relay/{}/playlist.m3u8", port, a_tok)
+        });
+
+        let relayed = ResolvedStream {
+            stream_url: format!("http://127.0.0.1:{}/hls-relay/{}/playlist.m3u8", port, v_tok),
+            http_headers: HashMap::new(),
+            audio_url: relayed_audio,
+            audio_headers: HashMap::new(),
+            resolution_label: stream.resolution_label.clone(),
+            height: stream.height,
+            skip_browser_cookies: false,
+        };
+
+        let (child, stdin, stderr_buf) = crate::recorder::start_or_resume_ffmpeg_monitored(
+            &ffmpeg,
+            &session_dir,
+            &relayed,
+            None,
+        )
+        .await
+        .unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        graceful_stop_ffmpeg(child, stdin).await;
+
+        let (bytes, dur, segs) = crate::recorder::get_session_metrics(&session_dir);
+        let errs = stderr_buf.lock().unwrap().clone();
+        println!("LIVE CB: bytes={} dur={}s segs={} errs={:?}", bytes, dur, segs, errs);
+        assert!(bytes > 10_000, "Expected recorded bytes > 10KB, got {}, errs={:?}", bytes, errs);
+
+        let out_mp4 = temp_root.join("live_cb.mp4");
+        let files = finalize_session_to_mp4(&ffmpeg, &session_dir, &out_mp4)
+            .await
+            .unwrap();
+        assert!(!files.is_empty(), "Expected finalized MP4");
+        let mp4_size = std::fs::metadata(&files[0]).unwrap().len();
+        println!("FINALIZED MP4: {} ({} bytes)", files[0].display(), mp4_size);
+        assert!(mp4_size > 10_000);
 
         let _ = std::fs::remove_dir_all(&temp_root);
     }

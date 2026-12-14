@@ -833,6 +833,7 @@ pub async fn diagnose_adult_network(settings: &AppSettings) -> NetworkDiagnostic
     let system_proxy = detect_system_proxy();
 
     let mut builder = reqwest::Client::builder()
+        .use_native_tls()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
         .connect_timeout(std::time::Duration::from_secs(8))
         .timeout(std::time::Duration::from_secs(10));

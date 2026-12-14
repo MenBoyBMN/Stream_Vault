@@ -372,8 +372,11 @@ fn push_input_args(
             "-reconnect_delay_max".to_string(),
             "5".to_string(),
             "-rw_timeout".to_string(),
-            "15000000".to_string(),
+            "25000000".to_string(),
         ]);
+        if url.contains("/hls-relay/") {
+            args.extend(["-allowed_extensions".to_string(), "ALL".to_string()]);
+        }
 
         if let Some(proxy) = proxy_url {
             let p = proxy.trim();
