@@ -42,7 +42,7 @@ pub async fn write_session_meta(
     tokio::fs::write(&tmp_path, json.as_bytes())
         .await
         .map_err(|e| format!("Không ghi được metadata phiên tạm: {}", e))?;
-    tokio::fs::rename(&tmp_path, &final_path)
+    rename_with_windows_retry(&tmp_path, &final_path)
         .await
         .map_err(|e| format!("Không lưu được metadata phiên: {}", e))?;
 
@@ -282,7 +282,7 @@ pub async fn capture_latest_segment_snapshot(
         return Err("Ảnh chụp trống.".to_string());
     }
 
-    tokio::fs::rename(&tmp_path, &final_path)
+    rename_with_windows_retry(&tmp_path, &final_path)
         .await
         .map_err(|e| format!("Không lưu được ảnh chụp: {}", e))?;
 
@@ -328,6 +328,15 @@ pub fn get_session_metrics(session_dir: &Path) -> (u64, u64, u32) {
         }
     }
 
+    // Estimate live duration from segment count (4s/segment) without opening `index.m3u8`
+    // while FFmpeg is actively writing/renaming `index.m3u8.tmp -> index.m3u8` on Windows.
+    let est_duration_secs = (seg_count as u64).saturating_mul(4);
+    (total_bytes, est_duration_secs, seg_count)
+}
+
+/// Reads exact duration from `index.m3u8` `#EXTINF:` entries.
+/// Only call this after FFmpeg recording processes for `session_dir` have stopped.
+pub fn read_playlist_duration_secs(session_dir: &Path) -> u64 {
     let mut duration_secs_f64: f64 = 0.0;
     let playlist_path = session_dir.join("index.m3u8");
     if let Ok(content) = std::fs::read_to_string(&playlist_path) {
@@ -341,8 +350,7 @@ pub fn get_session_metrics(session_dir: &Path) -> (u64, u64, u32) {
             }
         }
     }
-
-    (total_bytes, duration_secs_f64.round() as u64, seg_count)
+    duration_secs_f64.round().max(0.0) as u64
 }
 
 fn push_input_args(
@@ -1001,20 +1009,94 @@ async fn validate_and_group_segments(
         .collect()
 }
 
-async fn verify_output_media(ffmpeg_path: &Path, media_path: &Path) -> bool {
-    let size_ok = tokio::fs::metadata(media_path)
+const FASTSTART_MAX_INPUT_BYTES: u64 = 512 * 1024 * 1024;
+const REMUX_IDLE_TIMEOUT_SECS: u64 = 120;
+const REMUX_MIN_CAP_SECS: u64 = 300;
+const REMUX_MAX_CAP_SECS: u64 = 3600;
+
+pub(crate) fn compute_remux_max_timeout_secs(total_input_bytes: u64) -> u64 {
+    // Allow ~2 MB/s conservative floor across HDD/antivirus load, clamped to [5m, 60m].
+    (total_input_bytes / (2 * 1024 * 1024)).clamp(REMUX_MIN_CAP_SECS, REMUX_MAX_CAP_SECS)
+}
+
+fn is_retryable_windows_lock_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(32) | Some(33) | Some(5))
+        || err.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+fn is_cross_device_error(err: &std::io::Error) -> bool {
+    // Windows ERROR_NOT_SAME_DEVICE (17), Unix EXDEV (18)
+    matches!(err.raw_os_error(), Some(17) | Some(18))
+}
+
+async fn rename_same_fs_with_retry(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
+    const RETRY_DELAYS_MS: [u64; 8] = [250, 500, 1000, 1500, 2000, 2500, 3000, 4000];
+    let mut attempt = 0usize;
+    loop {
+        match tokio::fs::rename(src, dst).await {
+            Ok(()) => return Ok(()),
+            Err(err) if is_retryable_windows_lock_error(&err) && attempt < RETRY_DELAYS_MS.len() => {
+                let delay_ms = RETRY_DELAYS_MS[attempt];
+                crate::logger::warn(&format!(
+                    "Rename lock retry {}/{} ({} -> {}) after {}ms: {}",
+                    attempt + 1,
+                    RETRY_DELAYS_MS.len(),
+                    src.display(),
+                    dst.display(),
+                    delay_ms,
+                    err
+                ));
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Renames `src` to `dst` with exponential backoff on Windows file-lock errors
+/// (`os error 32` sharing violation, `33` lock violation, `5` access denied),
+/// falling back to copy + atomic sibling rename across volumes (`EXDEV`).
+pub async fn rename_with_windows_retry(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
+    match rename_same_fs_with_retry(src, dst).await {
+        Ok(()) => Ok(()),
+        Err(err) if is_cross_device_error(&err) => {
+            let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+            let staging = parent.join(format!(".{}.staging.tmp", uuid::Uuid::new_v4()));
+            if let Err(copy_err) = tokio::fs::copy(src, &staging).await {
+                let _ = tokio::fs::remove_file(&staging).await;
+                return Err(copy_err);
+            }
+            if let Err(ren_err) = rename_same_fs_with_retry(&staging, dst).await {
+                let _ = tokio::fs::remove_file(&staging).await;
+                return Err(ren_err);
+            }
+            let _ = tokio::fs::remove_file(src).await;
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn verify_output_media(ffmpeg_path: &Path, media_path: &Path) -> Result<(), String> {
+    let meta = tokio::fs::metadata(media_path)
         .await
-        .map(|m| m.is_file() && m.len() > 256)
-        .unwrap_or(false);
-    if !size_ok {
-        return false;
+        .map_err(|e| format!("không đọc được file đầu ra: {}", e))?;
+    if !meta.is_file() || meta.len() <= 256 {
+        return Err(format!(
+            "file đầu ra quá nhỏ hoặc không hợp lệ ({} bytes)",
+            meta.len()
+        ));
     }
 
-    let Ok(info) = crate::editor::probe_media_file(ffmpeg_path, media_path).await else {
-        return false;
-    };
+    let info = crate::editor::probe_media_file(ffmpeg_path, media_path)
+        .await
+        .map_err(|e| format!("probe thất bại: {}", e))?;
     if info.width == 0 || info.height == 0 || info.duration_secs <= 0.05 {
-        return false;
+        return Err(format!(
+            "metadata media không hợp lệ ({}x{}, {:.2}s)",
+            info.width, info.height, info.duration_secs
+        ));
     }
 
     let mut cmd = tokio::process::Command::new(ffmpeg_path);
@@ -1027,10 +1109,43 @@ async fn verify_output_media(ffmpeg_path: &Path, media_path: &Path) -> bool {
         .kill_on_drop(true);
     apply_no_window_tokio(&mut cmd);
 
-    match tokio::time::timeout(std::time::Duration::from_secs(12), cmd.output()).await {
-        Ok(Ok(out)) => out.status.success(),
-        _ => false,
+    match tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => Ok(()),
+        Ok(Ok(out)) => {
+            let err_text = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let tail: String = err_text.chars().take(240).collect();
+            if tail.is_empty() {
+                Err(format!(
+                    "giải mã khung hình đầu thất bại (exit {:?})",
+                    out.status.code()
+                ))
+            } else {
+                Err(format!(
+                    "giải mã khung hình đầu thất bại (exit {:?}): {}",
+                    out.status.code(),
+                    tail
+                ))
+            }
+        }
+        Ok(Err(e)) => Err(format!("không chạy được FFmpeg xác minh: {}", e)),
+        Err(_) => Err("quá thời gian xác minh khung hình đầu (30s)".to_string()),
     }
+}
+
+fn format_remux_stderr_tail(buf: &Arc<StdMutex<Vec<String>>>) -> String {
+    let Ok(guard) = buf.lock() else {
+        return String::new();
+    };
+    if guard.is_empty() {
+        return String::new();
+    }
+    let start = guard.len().saturating_sub(5);
+    let joined = guard[start..].join(" | ");
+    let mut truncated: String = joined.chars().take(480).collect();
+    if joined.chars().count() > 480 {
+        truncated.push_str("...");
+    }
+    truncated
 }
 
 async fn run_ffmpeg_remux_concat(
@@ -1039,6 +1154,8 @@ async fn run_ffmpeg_remux_concat(
     output_path: &Path,
     is_mp4: bool,
     use_aac_bsf: bool,
+    use_faststart: bool,
+    total_input_bytes: u64,
 ) -> Result<(bool, String), String> {
     let mut cmd = tokio::process::Command::new(ffmpeg_path);
     cmd.args([
@@ -1046,6 +1163,9 @@ async fn run_ffmpeg_remux_concat(
         "-hide_banner",
         "-loglevel",
         "warning",
+        "-nostats",
+        "-progress",
+        "pipe:1",
         "-fflags",
         "+genpts+discardcorrupt",
         "-f",
@@ -1072,29 +1192,201 @@ async fn run_ffmpeg_remux_concat(
         if use_aac_bsf {
             cmd.args(["-bsf:a", "aac_adtstoasc"]);
         }
-        cmd.args(["-movflags", "+faststart", "-f", "mp4"]);
+        if use_faststart {
+            cmd.args(["-movflags", "+faststart"]);
+        }
+        cmd.args(["-f", "mp4"]);
     } else {
         cmd.args(["-f", "matroska"]);
     }
 
     cmd.arg(output_path)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     apply_no_window_tokio(&mut cmd);
 
-    let out = tokio::time::timeout(std::time::Duration::from_secs(180), cmd.output())
-        .await
-        .map_err(|_| "Quá thời gian đóng gói video (180s)".to_string())?
-        .map_err(|e| format!("Lỗi chạy FFmpeg remux: {}", e))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Lỗi khởi chạy FFmpeg remux: {}", e))?;
 
-    let valid = out.status.success() && verify_output_media(ffmpeg_path, output_path).await;
-    if !valid {
+    let started_at = std::time::Instant::now();
+    let last_progress_at = Arc::new(StdMutex::new(started_at));
+    let stderr_lines: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let progress_ts = Arc::clone(&last_progress_at);
+    let stdout_task = tokio::spawn(async move {
+        let Some(out) = stdout_pipe else {
+            return;
+        };
+        let mut lines = BufReader::new(out).lines();
+        let mut max_frame: u64 = 0;
+        let mut max_out_time: u64 = 0;
+        let mut max_total_size: u64 = 0;
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            let Some((key, val)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let v_str = val.trim();
+            let advanced = match key.trim() {
+                "frame" => v_str.parse::<u64>().ok().is_some_and(|v| {
+                    if v > max_frame {
+                        max_frame = v;
+                        true
+                    } else {
+                        false
+                    }
+                }),
+                "out_time_us" | "out_time_ms" => v_str.parse::<u64>().ok().is_some_and(|v| {
+                    if v > max_out_time {
+                        max_out_time = v;
+                        true
+                    } else {
+                        false
+                    }
+                }),
+                "total_size" => v_str.parse::<u64>().ok().is_some_and(|v| {
+                    if v > max_total_size {
+                        max_total_size = v;
+                        true
+                    } else {
+                        false
+                    }
+                }),
+                "progress" => v_str == "end",
+                _ => false,
+            };
+            if advanced {
+                if let Ok(mut guard) = progress_ts.lock() {
+                    *guard = std::time::Instant::now();
+                }
+            }
+        }
+    });
+
+    let stderr_buf = Arc::clone(&stderr_lines);
+    let stderr_task = tokio::spawn(async move {
+        let Some(err) = stderr_pipe else {
+            return;
+        };
+        let mut lines = BufReader::new(err).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(mut guard) = stderr_buf.lock() {
+                if guard.len() >= 30 {
+                    guard.remove(0);
+                }
+                guard.push(trimmed.to_string());
+            }
+        }
+    });
+
+    let max_cap_secs = compute_remux_max_timeout_secs(total_input_bytes);
+    let mut last_disk_size: u64 = 0;
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(3));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await;
+
+    let exit_status = loop {
+        tokio::select! {
+            wait_res = child.wait() => {
+                break wait_res.map_err(|e| format!("Lỗi chờ FFmpeg remux: {}", e))?;
+            }
+            _ = tick.tick() => {
+                if let Ok(meta) = tokio::fs::metadata(output_path).await {
+                    let cur_sz = meta.len();
+                    if cur_sz > last_disk_size {
+                        last_disk_size = cur_sz;
+                        if let Ok(mut guard) = last_progress_at.lock() {
+                            *guard = std::time::Instant::now();
+                        }
+                    }
+                }
+                let idle_secs = last_progress_at
+                    .lock()
+                    .map(|t| t.elapsed().as_secs())
+                    .unwrap_or(0);
+                let total_secs = started_at.elapsed().as_secs();
+
+                if idle_secs >= REMUX_IDLE_TIMEOUT_SECS {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), stderr_task).await;
+                    stdout_task.abort();
+                    let _ = tokio::fs::remove_file(output_path).await;
+                    let tail = format_remux_stderr_tail(&stderr_lines);
+                    let tail_note = if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | stderr: {}", tail)
+                    };
+                    return Err(format!(
+                        "FFmpeg remux không tiến triển trong {}s (đã chạy {}s, output {:.1} MB){}",
+                        idle_secs,
+                        total_secs,
+                        last_disk_size as f64 / (1024.0 * 1024.0),
+                        tail_note
+                    ));
+                }
+
+                if total_secs >= max_cap_secs {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), stderr_task).await;
+                    stdout_task.abort();
+                    let _ = tokio::fs::remove_file(output_path).await;
+                    let tail = format_remux_stderr_tail(&stderr_lines);
+                    let tail_note = if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | stderr: {}", tail)
+                    };
+                    return Err(format!(
+                        "Quá giới hạn thời gian đóng gói video ({}s cho {:.1} MB){}",
+                        max_cap_secs,
+                        total_input_bytes as f64 / (1024.0 * 1024.0),
+                        tail_note
+                    ));
+                }
+            }
+        }
+    };
+
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), stdout_task).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), stderr_task).await;
+    let stderr_tail = format_remux_stderr_tail(&stderr_lines);
+    let stderr_suffix = if stderr_tail.is_empty() {
+        String::new()
+    } else {
+        format!(" | stderr: {}", stderr_tail)
+    };
+
+    if !exit_status.success() {
         let _ = tokio::fs::remove_file(output_path).await;
+        return Ok((
+            false,
+            format!("ffmpeg exit {:?}{}", exit_status.code(), stderr_suffix),
+        ));
     }
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    Ok((valid, stderr))
+
+    match verify_output_media(ffmpeg_path, output_path).await {
+        Ok(()) => Ok((true, stderr_tail)),
+        Err(verify_err) => {
+            let _ = tokio::fs::remove_file(output_path).await;
+            Ok((
+                false,
+                format!("xác minh đầu ra thất bại: {}{}", verify_err, stderr_suffix),
+            ))
+        }
+    }
 }
 
 async fn write_concat_file_for_group(
@@ -1125,10 +1417,20 @@ fn make_group_output_path(base_mp4_path: &Path, group_idx: usize) -> PathBuf {
     parent.join(format!("{}_seg{}.mp4", stem, group_idx + 1))
 }
 
+#[allow(dead_code)]
 pub async fn finalize_session_to_mp4(
     ffmpeg_path: &Path,
     session_dir: &Path,
     output_mp4_path: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    finalize_session_to_mp4_with_guard(ffmpeg_path, session_dir, output_mp4_path, None).await
+}
+
+pub async fn finalize_session_to_mp4_with_guard(
+    ffmpeg_path: &Path,
+    session_dir: &Path,
+    output_mp4_path: &Path,
+    mut write_guard: Option<&mut crate::library_sync::ActiveWriteGuard>,
 ) -> Result<Vec<PathBuf>, String> {
     let segments = collect_non_empty_segments(session_dir);
     if segments.is_empty() {
@@ -1151,65 +1453,135 @@ pub async fn finalize_session_to_mp4(
     let mut finalized_paths: Vec<PathBuf> = Vec::new();
     let mut mp4_errors: Vec<String> = Vec::new();
     let mut mkv_errors: Vec<String> = Vec::new();
+    let group_total = groups.len();
 
     for (idx, (group_files, has_aac)) in groups.iter().enumerate() {
         let target_mp4 = make_group_output_path(output_mp4_path, idx);
-        let tmp_mp4 = target_mp4.with_extension("tmp.mp4");
+        let tmp_mp4 = session_dir.join(format!("remux_group_{}.tmp.mp4", idx));
+        let _ = tokio::fs::remove_file(&tmp_mp4).await;
         let concat_path = session_dir.join(format!("concat_group_{}.txt", idx));
         write_concat_file_for_group(&concat_path, group_files).await?;
 
-        let (mut ok, mut err) =
-            run_ffmpeg_remux_concat(ffmpeg_path, &concat_path, &tmp_mp4, true, *has_aac).await?;
+        let group_input_bytes: u64 = group_files
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+            .sum();
+        let use_faststart = group_input_bytes <= FASTSTART_MAX_INPUT_BYTES;
+        let max_cap_secs = compute_remux_max_timeout_secs(group_input_bytes);
+        crate::logger::info(&format!(
+            "Starting remux group {}/{}: {} segments ({:.1} MB), faststart={}, cap={}s -> {}",
+            idx + 1,
+            group_total,
+            group_files.len(),
+            group_input_bytes as f64 / (1024.0 * 1024.0),
+            use_faststart,
+            max_cap_secs,
+            target_mp4.display()
+        ));
+
+        let (mut ok, mut err) = run_ffmpeg_remux_concat(
+            ffmpeg_path,
+            &concat_path,
+            &tmp_mp4,
+            true,
+            *has_aac,
+            use_faststart,
+            group_input_bytes,
+        )
+        .await?;
         if !ok && *has_aac {
-            if !err.is_empty() {
-                mp4_errors.push(err.clone());
-            }
-            let (ok_retry, err_retry) =
-                run_ffmpeg_remux_concat(ffmpeg_path, &concat_path, &tmp_mp4, true, false).await?;
+            mp4_errors.push(if err.is_empty() {
+                "MP4 (aac_adtstoasc) thất bại không rõ chi tiết".to_string()
+            } else {
+                err.clone()
+            });
+            let (ok_retry, err_retry) = run_ffmpeg_remux_concat(
+                ffmpeg_path,
+                &concat_path,
+                &tmp_mp4,
+                true,
+                false,
+                use_faststart,
+                group_input_bytes,
+            )
+            .await?;
             ok = ok_retry;
             err = err_retry;
         }
 
         if ok {
-            tokio::fs::rename(&tmp_mp4, &target_mp4)
+            if let Some(ref mut guard) = write_guard {
+                guard.track(&target_mp4);
+            }
+            rename_with_windows_retry(&tmp_mp4, &target_mp4)
                 .await
                 .map_err(|e| format!("Không hoàn tất đổi tên file MP4: {}", e))?;
             crate::logger::info(&format!(
-                "Finalized verified MP4 ({} segments): {}",
+                "Finalized verified MP4 ({} segments, {:.1} MB, faststart={}): {}",
                 group_files.len(),
+                group_input_bytes as f64 / (1024.0 * 1024.0),
+                use_faststart,
                 target_mp4.display()
             ));
             finalized_paths.push(target_mp4);
             continue;
         }
-        if !err.is_empty() {
-            mp4_errors.push(err);
-        }
+        mp4_errors.push(if err.is_empty() {
+            "MP4 remux thất bại không có chi tiết".to_string()
+        } else {
+            err
+        });
 
         let target_mkv = target_mp4.with_extension("mkv");
-        let tmp_mkv = target_mp4.with_extension("tmp.mkv");
-        let (mkv_ok, mkv_err) =
-            run_ffmpeg_remux_concat(ffmpeg_path, &concat_path, &tmp_mkv, false, false).await?;
+        let tmp_mkv = session_dir.join(format!("remux_group_{}.tmp.mkv", idx));
+        let _ = tokio::fs::remove_file(&tmp_mkv).await;
+        let (mkv_ok, mkv_err) = run_ffmpeg_remux_concat(
+            ffmpeg_path,
+            &concat_path,
+            &tmp_mkv,
+            false,
+            false,
+            false,
+            group_input_bytes,
+        )
+        .await?;
         if mkv_ok {
-            tokio::fs::rename(&tmp_mkv, &target_mkv)
+            if let Some(ref mut guard) = write_guard {
+                guard.track(&target_mkv);
+            }
+            rename_with_windows_retry(&tmp_mkv, &target_mkv)
                 .await
                 .map_err(|e| format!("Không hoàn tất đổi tên file MKV: {}", e))?;
             crate::logger::warn(&format!(
-                "Finalized MKV fallback ({} segments): {}",
+                "Finalized MKV fallback ({} segments, {:.1} MB): {}",
                 group_files.len(),
+                group_input_bytes as f64 / (1024.0 * 1024.0),
                 target_mkv.display()
             ));
             finalized_paths.push(target_mkv);
-        } else if !mkv_err.is_empty() {
-            mkv_errors.push(mkv_err);
+        } else {
+            mkv_errors.push(if mkv_err.is_empty() {
+                "MKV fallback thất bại không có chi tiết".to_string()
+            } else {
+                mkv_err
+            });
         }
     }
 
     if finalized_paths.is_empty() {
+        let mp4_detail = if mp4_errors.is_empty() {
+            "không có chi tiết".to_string()
+        } else {
+            mp4_errors.join(" ; ")
+        };
+        let mkv_detail = if mkv_errors.is_empty() {
+            "không có chi tiết".to_string()
+        } else {
+            mkv_errors.join(" ; ")
+        };
         return Err(format!(
             "Không thể đóng gói video hợp lệ. MP4: {} | MKV: {}",
-            mp4_errors.join(" ; "),
-            mkv_errors.join(" ; ")
+            mp4_detail, mkv_detail
         ));
     }
 
@@ -1321,7 +1693,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.len(), 1);
-        assert!(verify_output_media(&ffmpeg, &res[0]).await);
+        assert!(verify_output_media(&ffmpeg, &res[0]).await.is_ok());
 
         // 2. Resolution change across discontinuity should split into 2 verified MP4 files
         let sess_dir2 = root.join(".tmp_sessions").join("s2");
@@ -1340,8 +1712,57 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res2.len(), 2);
-        assert!(verify_output_media(&ffmpeg, &res2[0]).await);
-        assert!(verify_output_media(&ffmpeg, &res2[1]).await);
+        assert!(verify_output_media(&ffmpeg, &res2[0]).await.is_ok());
+        assert!(verify_output_media(&ffmpeg, &res2[1]).await.is_ok());
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[test]
+    fn compute_remux_max_timeout_secs_scales_and_clamps() {
+        assert_eq!(compute_remux_max_timeout_secs(0), 300);
+        assert_eq!(compute_remux_max_timeout_secs(100 * 1024 * 1024), 300);
+        assert_eq!(compute_remux_max_timeout_secs(2 * 1024 * 1024 * 1024), 1024);
+        assert_eq!(compute_remux_max_timeout_secs(20 * 1024 * 1024 * 1024), 3600);
+    }
+
+    #[tokio::test]
+    async fn rename_with_windows_retry_moves_file_and_recovers_after_transient_lock() {
+        let root = std::env::temp_dir().join(format!("sv_rename_test_{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+
+        let src = root.join("video.tmp.mp4");
+        let dst = root.join("video.mp4");
+        tokio::fs::write(&src, b"test-video-data").await.unwrap();
+
+        rename_with_windows_retry(&src, &dst).await.unwrap();
+        assert!(!src.exists());
+        assert_eq!(tokio::fs::read(&dst).await.unwrap(), b"test-video-data");
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let src2 = root.join("locked.tmp.mp4");
+            let dst2 = root.join("locked.mp4");
+            tokio::fs::write(&src2, b"locked-data").await.unwrap();
+
+            // Hold file open without FILE_SHARE_DELETE (default share read/write only) to trigger os error 32,
+            // then drop handle after 350ms so retry succeeds.
+            let handle = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1) // FILE_SHARE_READ only (no delete)
+                .open(&src2)
+                .unwrap();
+
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                drop(handle);
+            });
+
+            rename_with_windows_retry(&src2, &dst2).await.unwrap();
+            assert!(!src2.exists());
+            assert_eq!(tokio::fs::read(&dst2).await.unwrap(), b"locked-data");
+        }
 
         let _ = tokio::fs::remove_dir_all(&root).await;
     }

@@ -12,11 +12,11 @@ use crate::models::{
 use crate::platform::sanitize_filename_segment;
 use crate::preview_server::{HlsRelayEntry, ThumbLockMap};
 use crate::recorder::{
-    capture_latest_segment_snapshot, finalize_session_to_mp4, find_latest_segment,
+    capture_latest_segment_snapshot, finalize_session_to_mp4_with_guard, find_latest_segment,
     get_session_metrics, graceful_stop_session_processes, infer_session_time_bounds,
-    read_session_meta, start_or_resume_ffmpeg_monitored, start_or_resume_ytdlp_pipe_monitored,
-    summarize_session_stderr, write_session_meta, ActiveSession, RecordingTransport,
-    SessionRecoveryMeta,
+    read_playlist_duration_secs, read_session_meta, start_or_resume_ffmpeg_monitored,
+    start_or_resume_ytdlp_pipe_monitored, summarize_session_stderr, write_session_meta,
+    ActiveSession, RecordingTransport, SessionRecoveryMeta,
 };
 use crate::resolver::{probe_channel, ProbeResult, ResolvedStream};
 use crate::security::RwLockExt;
@@ -67,6 +67,8 @@ pub struct AppCore {
     pub consecutive_record_failures: Arc<Mutex<HashMap<String, u32>>>,
     pub library_sync_lock: Arc<Mutex<()>>,
     pub recovery_lock: Arc<Mutex<()>>,
+    pub finalize_semaphore: Arc<Semaphore>,
+    pub finalizing_sessions: Arc<Mutex<HashSet<String>>>,
 }
 
 impl AppCore {
@@ -770,9 +772,9 @@ impl AppCore {
         spawn_result
     }
 
-    pub async fn finalize_and_clear_session(
-        &self,
-        app: Option<&AppHandle>,
+    pub async fn enqueue_finalize_session(
+        self: &Arc<Self>,
+        app: Option<AppHandle>,
         channel_id: &str,
         target_status: ChannelStatus,
         target_detail: Option<String>,
@@ -783,104 +785,168 @@ impl AppCore {
         };
 
         let Some(mut session) = session_opt else {
-            self.update_channel_state(channel_id, |ch| {
-                ch.status = target_status;
-                ch.status_detail = target_detail.clone();
-                ch.active_session_id = None;
-                ch.recording_started_at = None;
-                ch.recorded_bytes = 0;
-                ch.recorded_duration_secs = 0;
-                ch.grace_until = None;
-                ch.last_screenshot_at = None;
-            });
-            if let Some(a) = app {
-                self.emit_state(a);
+            let already_finalizing = {
+                let map = self.channels.read_unpoisoned();
+                map.get(channel_id)
+                    .map(|c| c.status == ChannelStatus::Finalizing)
+                    .unwrap_or(false)
+            };
+            if !already_finalizing {
+                self.update_channel_state(channel_id, |ch| {
+                    ch.status = target_status;
+                    ch.status_detail = target_detail.clone();
+                    ch.active_session_id = None;
+                    ch.recording_started_at = None;
+                    ch.recorded_bytes = 0;
+                    ch.recorded_duration_secs = 0;
+                    ch.grace_until = None;
+                    ch.last_screenshot_at = None;
+                });
+                if let Some(ref a) = app {
+                    self.emit_state(a);
+                }
             }
             return;
         };
-
-        // Mark finalizing
-        self.update_channel_state(channel_id, |ch| {
-            ch.status = ChannelStatus::Finalizing;
-            ch.status_detail = Some("Đang đóng gói MP4...".to_string());
-        });
-        if let Some(a) = app {
-            self.emit_state(a);
-        }
-
-        if let Some(child) = session.child.take() {
-            graceful_stop_session_processes(
-                child,
-                session.stdin.take(),
-                session.feeder_child.take(),
-            )
-            .await;
-        } else if let Some(mut feeder) = session.feeder_child.take() {
-            let _ = feeder.kill().await;
-            let _ = feeder.wait().await;
-        }
-        self.release_hls_relays(&session.relay_tokens);
-
-        let (bytes_before, dur_secs, _) = get_session_metrics(&session.session_dir);
-        let settings = self.settings.read_unpoisoned().clone();
-        let ffmpeg_opt = resolve_ffmpeg_path(&settings, &self.app_data_dir);
 
         let channel_snap = {
             let map = self.channels.read_unpoisoned();
             map.get(channel_id).cloned()
         };
 
-        if let (Some(ffmpeg), Some(ch)) = (ffmpeg_opt, channel_snap) {
-            let meta = SessionRecoveryMeta {
-                session_id: session.session_id.clone(),
-                channel_id: ch.id.clone(),
-                channel_name: ch.display_name.clone(),
-                platform: ch.platform,
-                streamer_slug: ch.streamer_slug.clone(),
-                part_number: session.part_number,
-                started_at: session.started_at.to_rfc3339(),
-                resolved_resolution: session.resolved_resolution.clone(),
-            };
-            if let Err(err) = self
-                .finalize_session_dir_and_record(
-                    app,
-                    &ffmpeg,
-                    &settings.save_dir,
-                    &session.session_dir,
-                    &meta,
-                    dur_secs,
-                    bytes_before,
-                    Utc::now().to_rfc3339(),
-                )
-                .await
-            {
-                crate::logger::error(&format!("Finalize failed for {}: {}", channel_id, err));
-            }
-        } else {
-            let _ = tokio::fs::remove_dir_all(&session.session_dir).await;
-        }
-
-        let used_after = query_save_dir_video_bytes_async(&settings.save_dir).await;
         {
-            let mut eng = self.engine_status.write_unpoisoned();
-            eng.save_dir_used_bytes = used_after;
+            let mut fin = self.finalizing_sessions.lock().await;
+            fin.insert(session.session_id.clone());
         }
 
+        // Mark finalizing immediately so monitor loop / UI stay responsive while remux runs in background
         self.update_channel_state(channel_id, |ch| {
-            ch.status = target_status;
-            ch.status_detail = target_detail;
+            ch.status = ChannelStatus::Finalizing;
+            ch.status_detail = Some("Đang dừng ghi & chờ đóng gói MP4...".to_string());
             ch.active_session_id = None;
             ch.recording_started_at = None;
-            ch.recorded_bytes = 0;
-            ch.recorded_duration_secs = 0;
-            ch.resolved_resolution = None;
             ch.grace_until = None;
             ch.last_screenshot_at = None;
         });
-
-        if let Some(a) = app {
+        if let Some(ref a) = app {
             self.emit_state(a);
         }
+
+        let core = Arc::clone(self);
+        let channel_id_owned = channel_id.to_string();
+        tokio::spawn(async move {
+            if let Some(child) = session.child.take() {
+                graceful_stop_session_processes(
+                    child,
+                    session.stdin.take(),
+                    session.feeder_child.take(),
+                )
+                .await;
+            } else if let Some(mut feeder) = session.feeder_child.take() {
+                let _ = feeder.kill().await;
+                let _ = feeder.wait().await;
+            }
+            core.release_hls_relays(&session.relay_tokens);
+
+            let (bytes_before, est_dur, _) = get_session_metrics(&session.session_dir);
+            let playlist_dur = read_playlist_duration_secs(&session.session_dir);
+            let dur_secs = playlist_dur.max(est_dur);
+            let settings = core.settings.read_unpoisoned().clone();
+            let ffmpeg_opt = resolve_ffmpeg_path(&settings, &core.app_data_dir);
+
+            if let (Some(ffmpeg), Some(ch)) = (ffmpeg_opt, channel_snap) {
+                if core.finalize_semaphore.available_permits() == 0 {
+                    let mut updated = false;
+                    core.update_channel_state(&channel_id_owned, |c| {
+                        if c.status == ChannelStatus::Finalizing {
+                            c.status_detail = Some("Đang chờ lượt đóng gói MP4...".to_string());
+                            updated = true;
+                        }
+                    });
+                    if updated {
+                        if let Some(ref a) = app {
+                            core.emit_state(a);
+                        }
+                    }
+                }
+
+                let _finalize_permit = core.finalize_semaphore.acquire().await;
+                {
+                    let mut updated = false;
+                    core.update_channel_state(&channel_id_owned, |c| {
+                        if c.status == ChannelStatus::Finalizing {
+                            c.status_detail = Some("Đang đóng gói MP4...".to_string());
+                            updated = true;
+                        }
+                    });
+                    if updated {
+                        if let Some(ref a) = app {
+                            core.emit_state(a);
+                        }
+                    }
+                }
+
+                let meta = SessionRecoveryMeta {
+                    session_id: session.session_id.clone(),
+                    channel_id: ch.id.clone(),
+                    channel_name: ch.display_name.clone(),
+                    platform: ch.platform,
+                    streamer_slug: ch.streamer_slug.clone(),
+                    part_number: session.part_number,
+                    started_at: session.started_at.to_rfc3339(),
+                    resolved_resolution: session.resolved_resolution.clone(),
+                };
+                if let Err(err) = core
+                    .finalize_session_dir_and_record(
+                        app.as_ref(),
+                        &ffmpeg,
+                        &settings.save_dir,
+                        &session.session_dir,
+                        &meta,
+                        dur_secs,
+                        bytes_before,
+                        Utc::now().to_rfc3339(),
+                    )
+                    .await
+                {
+                    crate::logger::error(&format!(
+                        "Finalize failed for {}: {}",
+                        channel_id_owned, err
+                    ));
+                }
+            } else {
+                let _ = tokio::fs::remove_dir_all(&session.session_dir).await;
+            }
+
+            {
+                let mut fin = core.finalizing_sessions.lock().await;
+                fin.remove(&session.session_id);
+            }
+
+            let used_after = query_save_dir_video_bytes_async(&settings.save_dir).await;
+            {
+                let mut eng = core.engine_status.write_unpoisoned();
+                eng.save_dir_used_bytes = used_after;
+            }
+
+            let mut transitioned = false;
+            core.update_channel_state(&channel_id_owned, |ch| {
+                if ch.status == ChannelStatus::Finalizing {
+                    ch.status = target_status;
+                    ch.status_detail = target_detail;
+                    ch.recorded_bytes = 0;
+                    ch.recorded_duration_secs = 0;
+                    ch.resolved_resolution = None;
+                    transitioned = true;
+                }
+            });
+
+            if transitioned {
+                if let Some(ref a) = app {
+                    core.emit_state(a);
+                }
+            }
+        });
     }
 
     fn build_unique_recording_output_path(
@@ -932,12 +998,14 @@ impl AppCore {
     ) -> Result<Vec<RecordingEntry>, String> {
         let out_path = Self::build_unique_recording_output_path(save_dir, meta);
         let mkv_fallback = out_path.with_extension("mkv");
-        let _write_guard = ActiveWriteGuard::new(
+        let mut write_guard = ActiveWriteGuard::new(
             Arc::clone(&self.active_write_paths),
             &[&out_path, &mkv_fallback],
         );
 
-        let final_paths = finalize_session_to_mp4(ffmpeg, session_dir, &out_path).await?;
+        let final_paths =
+            finalize_session_to_mp4_with_guard(ffmpeg, session_dir, &out_path, Some(&mut write_guard))
+                .await?;
         if final_paths.is_empty() {
             return Ok(Vec::new());
         }
@@ -1032,10 +1100,14 @@ impl AppCore {
             return 0;
         };
 
-        let active_session_ids: HashSet<String> = {
+        let mut active_session_ids: HashSet<String> = {
             let lock = self.sessions.lock().await;
             lock.values().map(|s| s.session_id.clone()).collect()
         };
+        {
+            let fin = self.finalizing_sessions.lock().await;
+            active_session_ids.extend(fin.iter().cloned());
+        }
 
         let Ok(entries) = std::fs::read_dir(&tmp_root) else {
             return 0;
@@ -1059,19 +1131,28 @@ impl AppCore {
 
         let mut recovered_count: usize = 0;
         for (session_id, session_dir) in candidate_dirs {
-            // Re-check active sessions before touching each folder
+            // Re-check active and finalizing sessions before touching each folder
             {
                 let lock = self.sessions.lock().await;
                 if lock.values().any(|s| s.session_id == session_id) {
                     continue;
                 }
             }
+            {
+                let fin = self.finalizing_sessions.lock().await;
+                if fin.contains(&session_id) {
+                    continue;
+                }
+            }
 
-            let (bytes_before, dur_secs, seg_count) = get_session_metrics(&session_dir);
+            let (bytes_before, est_dur, seg_count) = get_session_metrics(&session_dir);
             if seg_count == 0 || bytes_before == 0 {
                 let _ = tokio::fs::remove_dir_all(&session_dir).await;
                 continue;
             }
+
+            let _finalize_permit = self.finalize_semaphore.acquire().await;
+            let dur_secs = read_playlist_duration_secs(&session_dir).max(est_dur);
 
             let (earliest_utc, latest_utc) = infer_session_time_bounds(&session_dir);
             let mut meta = read_session_meta(&session_dir).unwrap_or_else(|| SessionRecoveryMeta {
@@ -1143,10 +1224,14 @@ impl AppCore {
             let s = self.settings.read_unpoisoned();
             s.save_dir.clone()
         };
-        let active_session_ids: HashSet<String> = {
+        let mut active_session_ids: HashSet<String> = {
             let lock = self.sessions.lock().await;
             lock.values().map(|s| s.session_id.clone()).collect()
         };
+        {
+            let fin = self.finalizing_sessions.lock().await;
+            active_session_ids.extend(fin.iter().cloned());
+        }
         let export_active = {
             let lock = self.editor_export_cancel.lock().await;
             lock.is_some()
@@ -1244,18 +1329,33 @@ impl AppCore {
     }
 
     pub async fn shutdown_all_recordings(&self) {
-        let ids: Vec<String> = {
-            let lock = self.sessions.lock().await;
-            lock.keys().cloned().collect()
+        let drained: Vec<ActiveSession> = {
+            let mut lock = self.sessions.lock().await;
+            lock.drain().map(|(_, s)| s).collect()
         };
-        if ids.is_empty() {
+        if drained.is_empty() {
             return;
         }
-        futures_util::future::join_all(
-            ids.iter()
-                .map(|id| self.finalize_and_clear_session(None, id, ChannelStatus::Monitoring, None)),
-        )
+        let count = drained.len();
+        futures_util::future::join_all(drained.into_iter().map(|mut session| async move {
+            if let Some(child) = session.child.take() {
+                graceful_stop_session_processes(
+                    child,
+                    session.stdin.take(),
+                    session.feeder_child.take(),
+                )
+                .await;
+            } else if let Some(mut feeder) = session.feeder_child.take() {
+                let _ = feeder.kill().await;
+                let _ = feeder.wait().await;
+            }
+            self.release_hls_relays(&session.relay_tokens);
+        }))
         .await;
+        crate::logger::info(&format!(
+            "Gracefully stopped {} active recording(s) on app exit; remux deferred to next startup recovery.",
+            count
+        ));
     }
 
     pub fn update_channel_state<F>(&self, channel_id: &str, f: F)
@@ -1664,7 +1764,7 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                     cid, fail_count, backoff_secs, detail
                 ));
 
-                core.finalize_and_clear_session(Some(&app), &cid, target_status, Some(detail))
+                core.enqueue_finalize_session(Some(app.clone()), &cid, target_status, Some(detail))
                     .await;
             }
 
@@ -1735,8 +1835,8 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
             }
 
             for cid in expired_grace {
-                core.finalize_and_clear_session(
-                    Some(&app),
+                core.enqueue_finalize_session(
+                    Some(app.clone()),
                     &cid,
                     ChannelStatus::Monitoring,
                     Some("Phiên live đã kết thúc".to_string()),
@@ -1770,8 +1870,8 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                         let min_bytes = settings.min_free_disk_gb.saturating_mul(1024 * 1024 * 1024);
                         if free_bytes > 0 && free_bytes < min_bytes {
                             for cid in active_ids {
-                                core.finalize_and_clear_session(
-                                    Some(&app),
+                                core.enqueue_finalize_session(
+                                    Some(app.clone()),
                                     &cid,
                                     ChannelStatus::DiskFull,
                                     Some(format!(
@@ -2009,8 +2109,8 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                 let (free_bytes, _) = query_disk_space_async(&settings.save_dir).await;
                 let min_bytes = settings.min_free_disk_gb.saturating_mul(1024 * 1024 * 1024);
                 if free_bytes > 0 && free_bytes < min_bytes {
-                    core.finalize_and_clear_session(
-                        Some(&app),
+                    core.enqueue_finalize_session(
+                        Some(app.clone()),
                         &channel_id,
                         ChannelStatus::DiskFull,
                         Some("Ổ cứng đầy, đã lưu phần đã quay".to_string()),

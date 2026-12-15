@@ -21,13 +21,25 @@ impl ActiveWriteGuard {
         if let Ok(mut guard) = set.write() {
             for p in paths {
                 let k = normalize_path_key(p);
-                if !k.is_empty() {
-                    guard.insert(k.clone());
+                if !k.is_empty() && guard.insert(k.clone()) {
                     keys.push(k);
                 }
             }
         }
         Self { set, keys }
+    }
+
+    /// Registers an additional path under this guard until the guard is dropped.
+    pub fn track(&mut self, path: &Path) {
+        let k = normalize_path_key(path);
+        if k.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.set.write() {
+            if guard.insert(k.clone()) {
+                self.keys.push(k);
+            }
+        }
     }
 }
 
@@ -490,6 +502,63 @@ mod tests {
         assert!(changed2);
         assert_eq!(list2.len(), 1);
         assert_eq!(list2[0].id, "app-1");
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn sync_ignores_tmp_mp4_on_disk_and_cleans_stale_tmp_db_rows() {
+        let temp_root =
+            std::env::temp_dir().join(format!("sv_lib_sync_tmp_{}", Uuid::new_v4()));
+        let save_dir = temp_root.join("Videos");
+        std::fs::create_dir_all(&save_dir).unwrap();
+
+        let tmp_video = save_dir.join("2026-12-15_p9.tmp.mp4");
+        std::fs::write(&tmp_video, b"partial-mp4-bytes").unwrap();
+        let valid_video = save_dir.join("2026-12-15_p1.mp4");
+        std::fs::write(&valid_video, b"valid-mp4-bytes").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        // Pre-existing stale DB entry pointing to a `.tmp.mp4` file
+        db.insert_recording(&RecordingEntry {
+            id: "stale-tmp-1".into(),
+            channel_id: "external".into(),
+            channel_name: "2026-12-15_p9.tmp".into(),
+            platform: Platform::Generic,
+            streamer_slug: "external".into(),
+            file_path: tmp_video.to_string_lossy().to_string(),
+            file_name: "2026-12-15_p9.tmp.mp4".into(),
+            part_number: 1,
+            duration_secs: 1,
+            file_size_bytes: 17,
+            resolution: None,
+            started_at: Utc::now().to_rfc3339(),
+            ended_at: Utc::now().to_rfc3339(),
+            is_edited: false,
+            is_external: true,
+        })
+        .unwrap();
+
+        let sem = Arc::new(Semaphore::new(2));
+        let locks = Arc::new(Mutex::new(HashMap::new()));
+        let active = HashSet::new();
+
+        let (list, changed) = sync_recordings_with_save_dir(
+            &db,
+            &temp_root,
+            None,
+            &save_dir.to_string_lossy(),
+            &active,
+            &sem,
+            &locks,
+        )
+        .await
+        .unwrap();
+
+        assert!(changed);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].file_name, "2026-12-15_p1.mp4");
+        assert!(!list.iter().any(|r| r.id == "stale-tmp-1"));
 
         let _ = std::fs::remove_dir_all(&temp_root);
     }

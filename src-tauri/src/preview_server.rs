@@ -174,6 +174,7 @@ pub fn build_default_relay_client() -> reqwest::Client {
 }
 
 pub type ThumbLockMap = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
+pub type LiveM3u8Cache = Arc<Mutex<HashMap<String, (std::time::Instant, Vec<u8>)>>>;
 
 #[derive(Clone)]
 pub struct PreviewServerState {
@@ -185,6 +186,7 @@ pub struct PreviewServerState {
     pub thumb_locks: ThumbLockMap,
     pub hls_relays: Arc<RwLock<HashMap<String, HlsRelayEntry>>>,
     pub relay_client: reqwest::Client,
+    pub live_m3u8_cache: LiveM3u8Cache,
 }
 
 fn is_valid_session_id(id: &str) -> bool {
@@ -238,6 +240,27 @@ async fn serve_live_snapshot(
     resp
 }
 
+async fn read_live_hls_file_with_retry(path: &Path) -> Result<Vec<u8>, std::io::Error> {
+    const DELAYS_MS: [u64; 3] = [35, 70, 120];
+    let mut attempt = 0usize;
+    loop {
+        match tokio::fs::read(path).await {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) => {
+                let retryable = matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) || matches!(err.raw_os_error(), Some(5) | Some(32) | Some(33));
+                if !retryable || attempt >= DELAYS_MS.len() {
+                    return Err(err);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(DELAYS_MS[attempt])).await;
+                attempt += 1;
+            }
+        }
+    }
+}
+
 async fn serve_live_hls(
     State(state): State<PreviewServerState>,
     AxumPath((session_id, filename)): AxumPath<(String, String)>,
@@ -256,9 +279,54 @@ async fn serve_live_hls(
         .join(&session_id)
         .join(&filename);
 
-    let bytes = match tokio::fs::read(&file_path).await {
-        Ok(b) => b,
-        Err(_) => return (StatusCode::NOT_FOUND, "Not found").into_response(),
+    let bytes = if filename == "index.m3u8" {
+        let now = std::time::Instant::now();
+        let fresh_cached = {
+            let cache = state.live_m3u8_cache.lock().await;
+            cache.get(&session_id).and_then(|(ts, cached)| {
+                if !cached.is_empty() && now.duration_since(*ts) < std::time::Duration::from_millis(1000) {
+                    Some(cached.clone())
+                } else {
+                    None
+                }
+            })
+        };
+
+        if let Some(cached) = fresh_cached {
+            cached
+        } else {
+            match read_live_hls_file_with_retry(&file_path).await {
+                Ok(b) if !b.is_empty() => {
+                    let mut cache = state.live_m3u8_cache.lock().await;
+                    if cache.len() > 64 {
+                        cache.retain(|_, (ts, _)| now.duration_since(*ts) < std::time::Duration::from_secs(60));
+                    }
+                    cache.insert(session_id.clone(), (now, b.clone()));
+                    b
+                }
+                _ => {
+                    let stale_cached = {
+                        let cache = state.live_m3u8_cache.lock().await;
+                        cache.get(&session_id).and_then(|(ts, cached)| {
+                            if !cached.is_empty() && now.duration_since(*ts) < std::time::Duration::from_secs(10) {
+                                Some(cached.clone())
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    match stale_cached {
+                        Some(b) => b,
+                        None => return (StatusCode::NOT_FOUND, "Not found").into_response(),
+                    }
+                }
+            }
+        }
+    } else {
+        match read_live_hls_file_with_retry(&file_path).await {
+            Ok(b) => b,
+            Err(_) => return (StatusCode::NOT_FOUND, "Not found").into_response(),
+        }
     };
 
     let (content_type, cache_control) = if filename == "index.m3u8" {
@@ -1267,6 +1335,7 @@ mod tests {
             thumb_locks: Arc::new(Mutex::new(HashMap::new())),
             hls_relays: Arc::new(RwLock::new(HashMap::new())),
             relay_client: build_default_relay_client(),
+            live_m3u8_cache: Arc::new(Mutex::new(HashMap::new())),
         })
         .await
         .unwrap();
@@ -1450,6 +1519,7 @@ mod tests {
             thumb_locks: Arc::new(Mutex::new(HashMap::new())),
             hls_relays: Arc::clone(&hls_relays),
             relay_client: build_default_relay_client(),
+            live_m3u8_cache: Arc::new(Mutex::new(HashMap::new())),
         })
         .await
         .unwrap();

@@ -222,8 +222,8 @@ pub async fn update_channel(
             let mut ds = core.declined_offline_streak.lock().await;
             ds.remove(&id);
         }
-        core.finalize_and_clear_session(
-            Some(&app),
+        core.enqueue_finalize_session(
+            Some(app.clone()),
             &id,
             ChannelStatus::Idle,
             Some("Đã tắt theo dõi".to_string()),
@@ -243,8 +243,10 @@ pub async fn update_channel(
         ch.record_mode_override = record_mode_override;
         ch.enabled = enabled;
         if !enabled {
-            ch.status = ChannelStatus::Idle;
-            ch.status_detail = Some("Đã tắt theo dõi".to_string());
+            if ch.status != ChannelStatus::Finalizing {
+                ch.status = ChannelStatus::Idle;
+                ch.status_detail = Some("Đã tắt theo dõi".to_string());
+            }
             ch.live_detected_at = None;
         } else if !prev_enabled && enabled {
             ch.status = ChannelStatus::Monitoring;
@@ -289,7 +291,7 @@ pub async fn delete_channel(
         let mut cf = core.consecutive_record_failures.lock().await;
         cf.remove(&id);
     }
-    core.finalize_and_clear_session(Some(&app), &id, ChannelStatus::Idle, None)
+    core.enqueue_finalize_session(Some(app.clone()), &id, ChannelStatus::Idle, None)
         .await;
 
     core.db.delete_channel(&id)?;
@@ -587,8 +589,8 @@ pub async fn stop_channel_recording(
         let mut cf = core.consecutive_record_failures.lock().await;
         cf.remove(&id);
     }
-    core.finalize_and_clear_session(
-        Some(&app),
+    core.enqueue_finalize_session(
+        Some(app.clone()),
         &id,
         ChannelStatus::PausedByUser,
         Some("Đã ngừng quay theo yêu cầu".to_string()),

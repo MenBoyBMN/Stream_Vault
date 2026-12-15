@@ -373,6 +373,18 @@ pub async fn query_disk_space_async(save_dir: &str) -> (u64, u64) {
 }
 
 pub fn is_completed_video_file(path: &Path) -> bool {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower_name = file_name.to_ascii_lowercase();
+    if lower_name.starts_with('.')
+        || lower_name.contains(".tmp.")
+        || lower_name.ends_with(".tmp")
+        || lower_name.ends_with(".part")
+        || lower_name.ends_with(".partial")
+    {
+        return false;
+    }
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
@@ -1253,5 +1265,18 @@ mod tests {
             Some("socks5h://127.0.0.1:1080".to_string())
         );
         assert_eq!(parse_windows_proxy_server("   "), None);
+    }
+
+    #[test]
+    fn is_completed_video_file_rejects_temp_and_partial_files() {
+        assert!(is_completed_video_file(Path::new("stream_p1.mp4")));
+        assert!(is_completed_video_file(Path::new("stream_p1.MKV")));
+        assert!(!is_completed_video_file(Path::new("stream_p1.tmp.mp4")));
+        assert!(!is_completed_video_file(Path::new("stream_p1.tmp.mkv")));
+        assert!(!is_completed_video_file(Path::new("stream_p1.mp4.tmp")));
+        assert!(!is_completed_video_file(Path::new("stream_p1.mp4.part")));
+        assert!(!is_completed_video_file(Path::new("stream_p1.partial")));
+        assert!(!is_completed_video_file(Path::new(".hidden.mp4")));
+        assert!(!is_completed_video_file(Path::new("notes.txt")));
     }
 }

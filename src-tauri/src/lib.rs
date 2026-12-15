@@ -174,6 +174,7 @@ pub fn run() {
                     thumb_locks: Arc::clone(&thumb_locks),
                     hls_relays: Arc::clone(&hls_relays),
                     relay_client: build_default_relay_client(),
+                    live_m3u8_cache: Arc::new(Mutex::new(HashMap::new())),
                 })
                 .await
                 {
@@ -217,6 +218,8 @@ pub fn run() {
                 consecutive_record_failures: Arc::new(Mutex::new(HashMap::new())),
                 library_sync_lock: Arc::new(Mutex::new(())),
                 recovery_lock: Arc::new(Mutex::new(())),
+                finalize_semaphore: Arc::new(Semaphore::new(1)),
+                finalizing_sessions: Arc::new(Mutex::new(HashSet::new())),
             });
 
             app.manage(Arc::clone(&core));
