@@ -220,6 +220,7 @@ pub fn run() {
                 recovery_lock: Arc::new(Mutex::new(())),
                 finalize_semaphore: Arc::new(Semaphore::new(1)),
                 finalizing_sessions: Arc::new(Mutex::new(HashSet::new())),
+                relay_verify_in_flight: Arc::new(Mutex::new(HashSet::new())),
             });
 
             app.manage(Arc::clone(&core));

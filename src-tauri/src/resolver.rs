@@ -155,13 +155,27 @@ pub(crate) fn parse_bongacams_status_json(json: &Value) -> FastRoomStatus {
 }
 
 fn build_fast_status_client(proxy_url: Option<&str>, force_ipv4: bool) -> Option<reqwest::Client> {
+    type FastStatusClientPool =
+        std::sync::Mutex<HashMap<(Option<String>, bool), reqwest::Client>>;
+    static CLIENTS: std::sync::OnceLock<FastStatusClientPool> = std::sync::OnceLock::new();
+
+    let trimmed_proxy = proxy_url.map(str::trim).filter(|s| !s.is_empty());
+    let key = (trimmed_proxy.map(str::to_string), force_ipv4);
+    let cache = CLIENTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+
+    if let Ok(guard) = cache.lock() {
+        if let Some(existing) = guard.get(&key) {
+            return Some(existing.clone());
+        }
+    }
+
     let mut builder = reqwest::Client::builder()
         .use_native_tls()
         .connect_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(7))
+        .pool_idle_timeout(std::time::Duration::from_secs(60))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
 
-    let trimmed_proxy = proxy_url.map(str::trim).filter(|s| !s.is_empty());
     let is_ipv6_proxy = trimmed_proxy.map(|p| p.contains("[::")).unwrap_or(false);
     if force_ipv4 && !is_ipv6_proxy {
         builder = builder.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
@@ -171,7 +185,14 @@ fn build_fast_status_client(proxy_url: Option<&str>, force_ipv4: bool) -> Option
             builder = builder.proxy(proxy);
         }
     }
-    builder.build().ok()
+    let client = builder.build().ok()?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(key, client.clone());
+    }
+    Some(client)
 }
 
 fn extract_clean_slug(channel: &Channel) -> Option<String> {
@@ -487,6 +508,19 @@ pub fn classify_probe_error(stderr: &str) -> ProbeResult {
     {
         return ProbeResult::RateLimited(
             "Nền tảng hoặc CDN từ chối truy cập (403 Forbidden — kiểm tra VPN/WARP, Proxy 18+ hoặc cập nhật yt-dlp)".to_string(),
+        );
+    }
+
+    // 8. Transient upstream 502/503/504 server errors
+    if lower.contains("http error 502")
+        || lower.contains("http error 503")
+        || lower.contains("http error 504")
+        || lower.contains("502 bad gateway")
+        || lower.contains("503 service unavailable")
+        || lower.contains("504 gateway timeout")
+    {
+        return ProbeResult::Error(
+            "Máy chủ nền tảng tạm thời quá tải (502/503/504) — sẽ tự kiểm tra lại".to_string(),
         );
     }
 
@@ -1189,6 +1223,53 @@ pub async fn probe_channel(
     effective_proxy: Option<&str>,
     force_ipv4: bool,
 ) -> ProbeResult {
+    probe_channel_inner(
+        ytdlp_path,
+        streamlink_path,
+        channel,
+        max_height,
+        platform_cfg,
+        effective_proxy,
+        force_ipv4,
+        false,
+    )
+    .await
+}
+
+/// Same as `probe_channel`, skipping `check_cam_room_status_fast` when caller already ran it.
+pub async fn probe_channel_skip_fast_precheck(
+    ytdlp_path: Option<&Path>,
+    streamlink_path: Option<&Path>,
+    channel: &Channel,
+    max_height: u32,
+    platform_cfg: Option<&PlatformConfig>,
+    effective_proxy: Option<&str>,
+    force_ipv4: bool,
+) -> ProbeResult {
+    probe_channel_inner(
+        ytdlp_path,
+        streamlink_path,
+        channel,
+        max_height,
+        platform_cfg,
+        effective_proxy,
+        force_ipv4,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn probe_channel_inner(
+    ytdlp_path: Option<&Path>,
+    streamlink_path: Option<&Path>,
+    channel: &Channel,
+    max_height: u32,
+    platform_cfg: Option<&PlatformConfig>,
+    effective_proxy: Option<&str>,
+    force_ipv4: bool,
+    skip_fast_precheck: bool,
+) -> ProbeResult {
     let pref = channel.engine_override.unwrap_or(EnginePreference::Auto);
 
     // 1. Direct FFmpeg / raw stream URL
@@ -1216,7 +1297,8 @@ pub async fn probe_channel(
 
     // Fast (~300ms) native room-status pre-check for supported cam platforms:
     // resolves Offline / Private / Away / Hidden without spawning yt-dlp.
-    let use_fast_precheck = matches!(pref, EnginePreference::Auto | EnginePreference::YtDlp)
+    let use_fast_precheck = !skip_fast_precheck
+        && matches!(pref, EnginePreference::Auto | EnginePreference::YtDlp)
         && supports_fast_room_status(channel.platform);
     if use_fast_precheck {
         match check_cam_room_status_fast(channel, effective_proxy, force_ipv4).await {
@@ -1335,6 +1417,10 @@ mod tests {
         assert!(matches!(
             classify_probe_error("ERROR: [Chaturbate] alice: Model is offline (HTTP Error 403)"),
             ProbeResult::Offline
+        ));
+        assert!(matches!(
+            classify_probe_error("ERROR: [Chaturbate] alice: Unable to download webpage: HTTP Error 503: Service Unavailable"),
+            ProbeResult::Error(ref m) if m.contains("502/503/504")
         ));
     }
 

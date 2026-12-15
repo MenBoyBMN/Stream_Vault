@@ -19,8 +19,8 @@ use crate::recorder::{
     ActiveSession, RecordingTransport, SessionRecoveryMeta,
 };
 use crate::resolver::{
-    check_cam_room_status_fast, probe_channel, supports_fast_room_status, FastRoomStatus,
-    ProbeResult, ResolvedStream,
+    check_cam_room_status_fast, probe_channel_skip_fast_precheck, supports_fast_room_status,
+    FastRoomStatus, ProbeResult, ResolvedStream,
 };
 use crate::security::RwLockExt;
 use crate::tools::{
@@ -72,6 +72,7 @@ pub struct AppCore {
     pub recovery_lock: Arc<Mutex<()>>,
     pub finalize_semaphore: Arc<Semaphore>,
     pub finalizing_sessions: Arc<Mutex<HashSet<String>>>,
+    pub relay_verify_in_flight: Arc<Mutex<HashSet<String>>>,
 }
 
 impl AppCore {
@@ -1837,9 +1838,6 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
             }
 
             for (cid, hung_child, hung_stdin, hung_feeder, ff_err) in stalled_sessions {
-                tauri::async_runtime::spawn(async move {
-                    graceful_stop_session_processes(hung_child, hung_stdin, hung_feeder).await;
-                });
                 let deadline = now + Duration::seconds(grace_secs as i64);
                 let detail = ff_err
                     .map(|e| format!("{} — đang tự nối lại...", e))
@@ -1852,9 +1850,15 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                     }
                 });
                 {
+                    // Set fallback poll after stop timeout; immediate poll fires once old FFmpeg exits cleanly.
                     let mut np = core.next_poll_at.lock().await;
-                    np.insert(cid, now + Duration::seconds(3));
+                    np.insert(cid.clone(), now + Duration::seconds(15));
                 }
+                let core_cloned = Arc::clone(&core);
+                tauri::async_runtime::spawn(async move {
+                    graceful_stop_session_processes(hung_child, hung_stdin, hung_feeder).await;
+                    core_cloned.schedule_immediate_poll(&cid).await;
+                });
             }
 
             for (cid, ff_err) in unexpected_exits {
@@ -2063,10 +2067,38 @@ async fn verify_active_recording_on_relay_denied(
     channel_id: String,
     expected_session_id: String,
 ) {
+    {
+        let mut in_flight = core.relay_verify_in_flight.lock().await;
+        if in_flight.contains(&channel_id) {
+            return;
+        }
+        in_flight.insert(channel_id.clone());
+    }
+
+    verify_active_recording_on_relay_denied_inner(
+        &core,
+        &app,
+        &channel_id,
+        &expected_session_id,
+    )
+    .await;
+
+    {
+        let mut in_flight = core.relay_verify_in_flight.lock().await;
+        in_flight.remove(&channel_id);
+    }
+}
+
+async fn verify_active_recording_on_relay_denied_inner(
+    core: &Arc<AppCore>,
+    app: &AppHandle,
+    channel_id: &str,
+    expected_session_id: &str,
+) {
     let settings = core.settings.read_unpoisoned().clone();
     let ch = {
         let map = core.channels.read_unpoisoned();
-        let Some(c) = map.get(&channel_id).cloned() else {
+        let Some(c) = map.get(channel_id).cloned() else {
             return;
         };
         c
@@ -2096,7 +2128,7 @@ async fn verify_active_recording_on_relay_denied(
                     return fast;
                 }
             }
-            match probe_channel(
+            match probe_channel_skip_fast_precheck(
                 ytdlp_path.as_deref(),
                 streamlink_path.as_deref(),
                 &ch_cloned,
@@ -2117,7 +2149,7 @@ async fn verify_active_recording_on_relay_denied(
 
     let bytes_snapshot_1 = {
         let sessions = core.sessions.lock().await;
-        match sessions.get(&channel_id) {
+        match sessions.get(channel_id) {
             Some(s) if s.session_id == expected_session_id && !s.stop_requested_by_user => {
                 s.last_recorded_bytes
             }
@@ -2137,7 +2169,7 @@ async fn verify_active_recording_on_relay_denied(
             // Abort if session ended, changed, or resumed writing new bytes during the 6s wait
             {
                 let sessions = core.sessions.lock().await;
-                match sessions.get(&channel_id) {
+                match sessions.get(channel_id) {
                     Some(s)
                         if s.session_id == expected_session_id
                             && !s.stop_requested_by_user
@@ -2155,11 +2187,11 @@ async fn verify_active_recording_on_relay_denied(
                     ));
                     {
                         let mut np = core.next_poll_at.lock().await;
-                        np.insert(channel_id.clone(), Utc::now() + Duration::seconds(15));
+                        np.insert(channel_id.to_string(), Utc::now() + Duration::seconds(15));
                     }
                     core.enqueue_finalize_session(
                         Some(app.clone()),
-                        &channel_id,
+                        channel_id,
                         ChannelStatus::Private,
                         Some(reason),
                     )
@@ -2172,7 +2204,7 @@ async fn verify_active_recording_on_relay_denied(
                     ));
                     core.enqueue_finalize_session(
                         Some(app.clone()),
-                        &channel_id,
+                        channel_id,
                         ChannelStatus::Monitoring,
                         Some("Phiên live đã kết thúc (Offline)".to_string()),
                     )
@@ -2186,7 +2218,7 @@ async fn verify_active_recording_on_relay_denied(
             let grace_secs = settings.grace_period_secs;
             let taken = {
                 let mut sessions = core.sessions.lock().await;
-                if let Some(sess) = sessions.get_mut(&channel_id) {
+                if let Some(sess) = sessions.get_mut(channel_id) {
                     if sess.session_id == expected_session_id
                         && !sess.stop_requested_by_user
                         && core.max_relay_playlist_denied(&sess.relay_tokens) >= 3
@@ -2215,26 +2247,28 @@ async fn verify_active_recording_on_relay_denied(
                     "HLS relay 403/404 [{}] but room is still Public — refreshing stream URL",
                     ch.display_name
                 ));
-                if let Some(child) = child_opt {
-                    tauri::async_runtime::spawn(async move {
-                        graceful_stop_session_processes(child, stdin_opt, feeder_opt).await;
-                    });
-                } else if let Some(mut feeder) = feeder_opt {
-                    tauri::async_runtime::spawn(async move {
-                        let _ = feeder.kill().await;
-                        let _ = feeder.wait().await;
-                    });
-                }
                 let deadline = Utc::now() + Duration::seconds(grace_secs as i64);
-                core.update_channel_state(&channel_id, |c| {
+                core.update_channel_state(channel_id, |c| {
                     c.status = ChannelStatus::GraceWait;
                     c.status_detail = Some("CDN hết hạn token — đang nối lại...".to_string());
                     if c.grace_until.is_none() {
                         c.grace_until = Some(deadline.to_rfc3339());
                     }
                 });
-                core.emit_state(&app);
-                core.schedule_immediate_poll(&channel_id).await;
+                {
+                    let mut np = core.next_poll_at.lock().await;
+                    np.insert(channel_id.to_string(), Utc::now() + Duration::seconds(15));
+                }
+                core.emit_state(app);
+
+                // Wait for the old FFmpeg/feeder processes to exit cleanly BEFORE starting the new one.
+                if let Some(child) = child_opt {
+                    graceful_stop_session_processes(child, stdin_opt, feeder_opt).await;
+                } else if let Some(mut feeder) = feeder_opt {
+                    let _ = feeder.kill().await;
+                    let _ = feeder.wait().await;
+                }
+                core.schedule_immediate_poll(channel_id).await;
             }
         }
         FastRoomStatus::Unknown => {}
@@ -2348,7 +2382,7 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
             Some(permit)
         };
 
-        probe_channel(
+        probe_channel_skip_fast_precheck(
             ytdlp_path.as_deref(),
             streamlink_path.as_deref(),
             &ch,

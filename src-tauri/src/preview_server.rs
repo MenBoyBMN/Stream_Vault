@@ -52,6 +52,7 @@ pub struct HlsRelayEntry {
     pub tls_profile: RelayTlsProfile,
     pub client: Option<reqwest::Client>,
     pub consecutive_playlist_denied: Arc<std::sync::atomic::AtomicU32>,
+    pub has_succeeded_once: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn safe_redirect_policy() -> reqwest::redirect::Policy {
@@ -160,6 +161,7 @@ impl HlsRelayEntry {
             tls_profile,
             client,
             consecutive_playlist_denied: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            has_succeeded_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 }
@@ -819,8 +821,30 @@ async fn fetch_upstream_for_relay(
         .send()
         .await;
 
+    let already_succeeded = entry
+        .has_succeeded_once
+        .load(std::sync::atomic::Ordering::Relaxed);
+
     let should_fallback = match &primary_res {
-        Ok(resp) => resp.status() == reqwest::StatusCode::FORBIDDEN,
+        Ok(resp) if resp.status().is_success() => {
+            entry
+                .has_succeeded_once
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            false
+        }
+        Ok(resp) if resp.status() == reqwest::StatusCode::FORBIDDEN => {
+            let is_app_denial = resp
+                .headers()
+                .get("x-reason")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| {
+                    let l = s.to_ascii_lowercase();
+                    l.contains("forbidden") || l.contains("stream_missed") || l.contains("token")
+                })
+                .unwrap_or(false);
+            !already_succeeded && !is_app_denial
+        }
+        Ok(_) => false,
         Err(_) => true,
     };
 
@@ -841,6 +865,9 @@ async fn fetch_upstream_for_relay(
                 .await
         {
             if resp.status().is_success() {
+                entry
+                    .has_succeeded_once
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 crate::logger::info(&format!(
                     "HLS relay switched TLS profile {:?} -> {:?} (HTTP {})",
                     entry.tls_profile,
@@ -998,6 +1025,18 @@ async fn forward_relay_upstream_url(
             .as_deref()
             .map(|ct| ct.to_ascii_lowercase().contains("mpegurl"))
             .unwrap_or(false);
+
+    if is_m3u8 {
+        if status.is_success() {
+            entry
+                .consecutive_playlist_denied
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+        } else if status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND {
+            entry
+                .consecutive_playlist_denied
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 
     if is_m3u8 && status.is_success() {
         let text = match upstream.text().await {

@@ -385,7 +385,14 @@ fn push_input_args(
             "25000000".to_string(),
         ]);
         if url.contains("/hls-relay/") {
-            args.extend(["-allowed_extensions".to_string(), "ALL".to_string()]);
+            args.extend([
+                "-allowed_extensions".to_string(),
+                "ALL".to_string(),
+                "-http_persistent".to_string(),
+                "0".to_string(),
+                "-max_reload".to_string(),
+                "8".to_string(),
+            ]);
         }
 
         if let Some(proxy) = proxy_url {
@@ -471,7 +478,7 @@ pub fn build_ffmpeg_hls_args(
             "-map".to_string(),
             "0:v:0".to_string(),
             "-map".to_string(),
-            "1:a:0".to_string(),
+            "1:a:0?".to_string(),
         ]);
     }
 
