@@ -192,6 +192,7 @@ export function App() {
         pendingApproval++;
       } else if (
         ch.status === "monitoring" ||
+        ch.status === "private" ||
         ch.status === "checking" ||
         ch.status === "declinedLive"
       ) {
@@ -223,6 +224,7 @@ export function App() {
       } else if (statusFilter === "monitoring") {
         if (
           ch.status !== "monitoring" &&
+          ch.status !== "private" &&
           ch.status !== "checking" &&
           ch.status !== "declinedLive"
         ) {

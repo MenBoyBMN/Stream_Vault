@@ -18,7 +18,10 @@ use crate::recorder::{
     start_or_resume_ytdlp_pipe_monitored, summarize_session_stderr, write_session_meta,
     ActiveSession, RecordingTransport, SessionRecoveryMeta,
 };
-use crate::resolver::{probe_channel, ProbeResult, ResolvedStream};
+use crate::resolver::{
+    check_cam_room_status_fast, probe_channel, supports_fast_room_status, FastRoomStatus,
+    ProbeResult, ResolvedStream,
+};
 use crate::security::RwLockExt;
 use crate::tools::{
     check_engine_status, format_bytes_gb, query_disk_space_async, query_save_dir_video_bytes_async,
@@ -224,6 +227,7 @@ impl AppCore {
             && matches!(
                 ch.status,
                 ChannelStatus::Monitoring
+                    | ChannelStatus::Private
                     | ChannelStatus::Error
                     | ChannelStatus::RateLimited
                     | ChannelStatus::LoginRequired
@@ -544,6 +548,37 @@ impl AppCore {
         }
     }
 
+    pub fn max_relay_playlist_denied(&self, tokens: &[String]) -> u32 {
+        if tokens.is_empty() {
+            return 0;
+        }
+        let map = self.hls_relays.read_unpoisoned();
+        tokens
+            .iter()
+            .filter_map(|tok| map.get(tok))
+            .map(|entry| {
+                entry
+                    .consecutive_playlist_denied
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn reset_relay_playlist_denied(&self, tokens: &[String]) {
+        if tokens.is_empty() {
+            return;
+        }
+        let map = self.hls_relays.read_unpoisoned();
+        for tok in tokens {
+            if let Some(entry) = map.get(tok) {
+                entry
+                    .consecutive_playlist_denied
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
     pub async fn start_fresh_recording(
         &self,
         app: &AppHandle,
@@ -714,6 +749,8 @@ impl AppCore {
                         last_progress_at: started_at,
                         last_screenshot_attempt_at: None,
                         last_screenshot_segment: None,
+                        last_relay_verify_at: None,
+                        offline_or_private_streak: 0,
                     };
                     {
                         let mut lock = self.sessions.lock().await;
@@ -1498,10 +1535,12 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
             }
             tick_counter = tick_counter.wrapping_add(1);
 
-            // 1. Check active sessions: process exit, stall watchdog & live metrics
-            const RECORDING_STALL_TIMEOUT_SECS: i64 = 45;
+            // 1. Check active sessions: process exit, stall watchdog, real-time relay 403/404 & live metrics
+            const RECORDING_STALL_TIMEOUT_SECS: i64 = 25;
+            const RELAY_DENIED_TRIGGER_THRESHOLD: u32 = 3;
             let mut unexpected_exits: Vec<(String, Option<String>)> = Vec::new();
             let mut fatal_zero_byte_exits: Vec<(String, Option<String>)> = Vec::new();
+            let mut relay_verify_targets: Vec<(String, String)> = Vec::new();
             type StalledSessionItem = (
                 String,
                 tokio::process::Child,
@@ -1572,6 +1611,7 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                         sess.last_recorded_bytes = bytes;
                         sess.last_progress_at = now;
                         sess.consecutive_zero_byte_exits = 0;
+                        sess.offline_or_private_streak = 0;
                         sess.grace_deadline = None;
                         sess.grace_reason = None;
                     }
@@ -1643,6 +1683,20 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                                         ));
                                     }
                                 } else if !sess.stop_requested_by_user {
+                                    // Real-time HLS relay 403/404 signal -> fast room-status check (~3-4s)
+                                    let denied_count = core.max_relay_playlist_denied(&sess.relay_tokens);
+                                    if denied_count >= RELAY_DENIED_TRIGGER_THRESHOLD {
+                                        let verify_due = sess
+                                            .last_relay_verify_at
+                                            .map(|t| (now - t).num_seconds() >= 10)
+                                            .unwrap_or(true);
+                                        if verify_due {
+                                            sess.last_relay_verify_at = Some(now);
+                                            relay_verify_targets
+                                                .push((cid.clone(), sess.session_id.clone()));
+                                        }
+                                    }
+
                                     if let Some(&(ss_enabled, ss_interval)) =
                                         channel_ss_prefs.get(cid)
                                     {
@@ -1683,6 +1737,20 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                         sess.grace_reason.clone(),
                     ));
                 }
+            }
+
+            for (cid, expected_session_id) in relay_verify_targets {
+                let core_cloned = Arc::clone(&core);
+                let app_cloned = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    verify_active_recording_on_relay_denied(
+                        core_cloned,
+                        app_cloned,
+                        cid,
+                        expected_session_id,
+                    )
+                    .await;
+                });
             }
 
             for cid in due_screenshots {
@@ -1930,6 +1998,7 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                                 && matches!(
                                     ch.status,
                                     ChannelStatus::Monitoring
+                                        | ChannelStatus::Private
                                         | ChannelStatus::PendingApproval
                                         | ChannelStatus::DeclinedLive
                                         | ChannelStatus::GraceWait
@@ -1956,7 +2025,11 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
             for ch in due_channels {
                 // Pre-schedule next poll with jitter so same channel isn't re-queued on next 2s tick
                 let interval = match ch.status {
-                    ChannelStatus::GraceWait => 15i64,
+                    ChannelStatus::GraceWait => 12i64,
+                    ChannelStatus::Private => {
+                        let jitter: f64 = rand::thread_rng().gen_range(0.85..1.15);
+                        (17.0 * jitter) as i64
+                    }
                     ChannelStatus::PendingApproval | ChannelStatus::DeclinedLive => 60i64,
                     ChannelStatus::RateLimited
                     | ChannelStatus::LoginRequired
@@ -1984,6 +2057,190 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
     });
 }
 
+async fn verify_active_recording_on_relay_denied(
+    core: Arc<AppCore>,
+    app: AppHandle,
+    channel_id: String,
+    expected_session_id: String,
+) {
+    let settings = core.settings.read_unpoisoned().clone();
+    let ch = {
+        let map = core.channels.read_unpoisoned();
+        let Some(c) = map.get(&channel_id).cloned() else {
+            return;
+        };
+        c
+    };
+    let effective_proxy = resolve_effective_proxy(&settings, ch.platform);
+
+    let check_once = |ch_ref: &Channel| {
+        let proxy_owned = effective_proxy.clone();
+        let force_ipv4 = settings.force_ipv4;
+        let ytdlp_path = resolve_ytdlp_path(&settings, &core.app_data_dir);
+        let streamlink_path = resolve_streamlink_path(&settings, &core.app_data_dir);
+        let cap = ch_ref
+            .resolution_override
+            .unwrap_or(settings.default_resolution)
+            .max_height();
+        let platform_cfg = settings.platforms.get(&ch_ref.platform).cloned();
+        let ch_cloned = ch_ref.clone();
+        async move {
+            if supports_fast_room_status(ch_cloned.platform) {
+                let fast = check_cam_room_status_fast(
+                    &ch_cloned,
+                    proxy_owned.as_deref(),
+                    force_ipv4,
+                )
+                .await;
+                if fast != FastRoomStatus::Unknown {
+                    return fast;
+                }
+            }
+            match probe_channel(
+                ytdlp_path.as_deref(),
+                streamlink_path.as_deref(),
+                &ch_cloned,
+                cap,
+                platform_cfg.as_ref(),
+                proxy_owned.as_deref(),
+                force_ipv4,
+            )
+            .await
+            {
+                ProbeResult::Live(_) => FastRoomStatus::Public,
+                ProbeResult::Offline => FastRoomStatus::Offline,
+                ProbeResult::AwayOrPrivate(r) => FastRoomStatus::Private(r),
+                _ => FastRoomStatus::Unknown,
+            }
+        }
+    };
+
+    let bytes_snapshot_1 = {
+        let sessions = core.sessions.lock().await;
+        match sessions.get(&channel_id) {
+            Some(s) if s.session_id == expected_session_id && !s.stop_requested_by_user => {
+                s.last_recorded_bytes
+            }
+            _ => return,
+        }
+    };
+
+    let first_status = check_once(&ch).await;
+    match first_status {
+        FastRoomStatus::Offline | FastRoomStatus::Private(_) => {
+            crate::logger::info(&format!(
+                "HLS relay 403/404 fast-check #1 [{}]: {:?} — re-checking in 6s",
+                ch.display_name, first_status
+            ));
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+
+            // Abort if session ended, changed, or resumed writing new bytes during the 6s wait
+            {
+                let sessions = core.sessions.lock().await;
+                match sessions.get(&channel_id) {
+                    Some(s)
+                        if s.session_id == expected_session_id
+                            && !s.stop_requested_by_user
+                            && s.last_recorded_bytes == bytes_snapshot_1 => {}
+                    _ => return,
+                }
+            }
+
+            let second_status = check_once(&ch).await;
+            match second_status {
+                FastRoomStatus::Private(reason) => {
+                    crate::logger::info(&format!(
+                        "Confirmed Private [{}] (2/2 checks) — finalizing recording immediately",
+                        ch.display_name
+                    ));
+                    {
+                        let mut np = core.next_poll_at.lock().await;
+                        np.insert(channel_id.clone(), Utc::now() + Duration::seconds(15));
+                    }
+                    core.enqueue_finalize_session(
+                        Some(app.clone()),
+                        &channel_id,
+                        ChannelStatus::Private,
+                        Some(reason),
+                    )
+                    .await;
+                }
+                FastRoomStatus::Offline => {
+                    crate::logger::info(&format!(
+                        "Confirmed Offline [{}] (2/2 checks) — finalizing recording immediately",
+                        ch.display_name
+                    ));
+                    core.enqueue_finalize_session(
+                        Some(app.clone()),
+                        &channel_id,
+                        ChannelStatus::Monitoring,
+                        Some("Phiên live đã kết thúc (Offline)".to_string()),
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+        }
+        FastRoomStatus::Public => {
+            // Streamer is still Public; CDN edge/token expired -> seamlessly trigger fast reconnect into same session
+            let grace_secs = settings.grace_period_secs;
+            let taken = {
+                let mut sessions = core.sessions.lock().await;
+                if let Some(sess) = sessions.get_mut(&channel_id) {
+                    if sess.session_id == expected_session_id
+                        && !sess.stop_requested_by_user
+                        && core.max_relay_playlist_denied(&sess.relay_tokens) >= 3
+                    {
+                        core.reset_relay_playlist_denied(&sess.relay_tokens);
+                        sess.offline_or_private_streak = 0;
+                        let child = sess.child.take();
+                        let stdin = sess.stdin.take();
+                        let feeder = sess.feeder_child.take();
+                        if sess.grace_deadline.is_none() {
+                            sess.grace_deadline =
+                                Some(Utc::now() + Duration::seconds(grace_secs as i64));
+                        }
+                        sess.grace_reason = Some("CDN hết hạn token — đang làm mới".to_string());
+                        Some((child, stdin, feeder))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            if let Some((child_opt, stdin_opt, feeder_opt)) = taken {
+                crate::logger::info(&format!(
+                    "HLS relay 403/404 [{}] but room is still Public — refreshing stream URL",
+                    ch.display_name
+                ));
+                if let Some(child) = child_opt {
+                    tauri::async_runtime::spawn(async move {
+                        graceful_stop_session_processes(child, stdin_opt, feeder_opt).await;
+                    });
+                } else if let Some(mut feeder) = feeder_opt {
+                    tauri::async_runtime::spawn(async move {
+                        let _ = feeder.kill().await;
+                        let _ = feeder.wait().await;
+                    });
+                }
+                let deadline = Utc::now() + Duration::seconds(grace_secs as i64);
+                core.update_channel_state(&channel_id, |c| {
+                    c.status = ChannelStatus::GraceWait;
+                    c.status_detail = Some("CDN hết hạn token — đang nối lại...".to_string());
+                    if c.grace_until.is_none() {
+                        c.grace_until = Some(deadline.to_rfc3339());
+                    }
+                });
+                core.emit_state(&app);
+                core.schedule_immediate_poll(&channel_id).await;
+            }
+        }
+        FastRoomStatus::Unknown => {}
+    }
+}
+
 async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: String) {
     let settings = core.settings.read_unpoisoned().clone();
     let ch = {
@@ -1994,22 +2251,6 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
         c
     };
 
-    // Channels in GraceWait get priority (bypass per-platform offline queue) so reconnect is fast
-    let _plat_permit = if ch.status == ChannelStatus::GraceWait {
-        None
-    } else {
-        let platform_sem = {
-            let mut lock = core.platform_semaphores.lock().await;
-            Arc::clone(lock.entry(ch.platform).or_insert_with(|| {
-                let permits = if ch.platform.default_impersonate() { 1 } else { 2 };
-                Arc::new(Semaphore::new(permits))
-            }))
-        };
-        let Ok(permit) = platform_sem.acquire_owned().await else {
-            return;
-        };
-        Some(permit)
-    };
     let Ok(_global_permit) = core.probe_semaphore.acquire().await else {
         return;
     };
@@ -2024,6 +2265,7 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
     }
 
     let was_grace = ch.status == ChannelStatus::GraceWait;
+    let was_private = ch.status == ChannelStatus::Private;
     let was_pending = ch.status == ChannelStatus::PendingApproval;
     let was_declined = ch.status == ChannelStatus::DeclinedLive;
     let was_storage_full = ch.status == ChannelStatus::StorageFull;
@@ -2055,7 +2297,7 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
         return;
     };
 
-    if !was_grace && !was_pending && !was_declined && !was_storage_full {
+    if !was_grace && !was_private && !was_pending && !was_declined && !was_storage_full {
         core.update_channel_state(&channel_id, |c| {
             c.status = ChannelStatus::Checking;
             c.status_detail = Some("Đang kiểm tra trạng thái...".to_string());
@@ -2070,16 +2312,53 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
     let platform_cfg = settings.platforms.get(&ch.platform).cloned();
     let effective_proxy = resolve_effective_proxy(&settings, ch.platform);
 
-    let probe = probe_channel(
-        ytdlp_path.as_deref(),
-        streamlink_path.as_deref(),
-        &ch,
-        cap,
-        platform_cfg.as_ref(),
-        effective_proxy.as_deref(),
-        settings.force_ipv4,
-    )
-    .await;
+    // Fast (~300ms) cam pre-check BEFORE acquiring heavy per-platform yt-dlp semaphore
+    // so offline/private cam rooms don't queue behind yt-dlp processes.
+    let pref = ch.engine_override.unwrap_or(EnginePreference::Auto);
+    let fast_early_result = if matches!(pref, EnginePreference::Auto | EnginePreference::YtDlp)
+        && supports_fast_room_status(ch.platform)
+    {
+        match check_cam_room_status_fast(&ch, effective_proxy.as_deref(), settings.force_ipv4).await
+        {
+            FastRoomStatus::Offline => Some(ProbeResult::Offline),
+            FastRoomStatus::Private(reason) => Some(ProbeResult::AwayOrPrivate(reason)),
+            FastRoomStatus::Public | FastRoomStatus::Unknown => None,
+        }
+    } else {
+        None
+    };
+
+    let probe = if let Some(early) = fast_early_result {
+        early
+    } else {
+        // Channels in GraceWait get priority (bypass per-platform offline queue) so reconnect is fast
+        let _plat_permit = if was_grace {
+            None
+        } else {
+            let platform_sem = {
+                let mut lock = core.platform_semaphores.lock().await;
+                Arc::clone(lock.entry(ch.platform).or_insert_with(|| {
+                    let permits = if ch.platform.default_impersonate() { 1 } else { 2 };
+                    Arc::new(Semaphore::new(permits))
+                }))
+            };
+            let Ok(permit) = platform_sem.acquire_owned().await else {
+                return;
+            };
+            Some(permit)
+        };
+
+        probe_channel(
+            ytdlp_path.as_deref(),
+            streamlink_path.as_deref(),
+            &ch,
+            cap,
+            platform_cfg.as_ref(),
+            effective_proxy.as_deref(),
+            settings.force_ipv4,
+        )
+        .await
+    };
     let now_str = Utc::now().to_rfc3339();
 
     // Verify channel was not paused/deleted/started manually while yt-dlp was probing
@@ -2195,6 +2474,8 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                                     sess.recent_stderr = recent_stderr;
                                     sess.feeder_stderr = feeder_stderr;
                                     sess.grace_reason = None;
+                                    sess.offline_or_private_streak = 0;
+                                    sess.last_relay_verify_at = None;
                                     let (cur_bytes, _, _) = get_session_metrics(&sess.session_dir);
                                     if cur_bytes > 0 {
                                         sess.grace_deadline = None;
@@ -2360,7 +2641,36 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
         }
         ProbeResult::Offline => {
             if was_grace {
+                let streak = {
+                    let mut lock = core.sessions.lock().await;
+                    if let Some(sess) = lock.get_mut(&channel_id) {
+                        sess.offline_or_private_streak =
+                            sess.offline_or_private_streak.saturating_add(1);
+                        sess.offline_or_private_streak
+                    } else {
+                        0
+                    }
+                };
+                if streak >= 2 {
+                    crate::logger::info(&format!(
+                        "GraceWait confirmed Offline [{}] ({} checks) — finalizing immediately",
+                        current_ch.display_name, streak
+                    ));
+                    core.enqueue_finalize_session(
+                        Some(app.clone()),
+                        &channel_id,
+                        ChannelStatus::Monitoring,
+                        Some("Phiên live đã kết thúc (Offline)".to_string()),
+                    )
+                    .await;
+                    return;
+                }
+                {
+                    let mut np = core.next_poll_at.lock().await;
+                    np.insert(channel_id.clone(), Utc::now() + Duration::seconds(8));
+                }
                 core.update_channel_state(&channel_id, |c| {
+                    c.status_detail = Some("Nghi ngờ đã Offline — đang xác nhận lại...".to_string());
                     c.last_checked_at = Some(now_str);
                 });
             } else if is_pending_now {
@@ -2412,8 +2722,40 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
         }
         ProbeResult::AwayOrPrivate(reason) => {
             if was_grace {
+                let streak = {
+                    let mut lock = core.sessions.lock().await;
+                    if let Some(sess) = lock.get_mut(&channel_id) {
+                        sess.offline_or_private_streak =
+                            sess.offline_or_private_streak.saturating_add(1);
+                        sess.offline_or_private_streak
+                    } else {
+                        0
+                    }
+                };
+                if streak >= 2 {
+                    crate::logger::info(&format!(
+                        "GraceWait confirmed Private/Away [{}] ({} checks) — finalizing immediately",
+                        current_ch.display_name, streak
+                    ));
+                    {
+                        let mut np = core.next_poll_at.lock().await;
+                        np.insert(channel_id.clone(), Utc::now() + Duration::seconds(15));
+                    }
+                    core.enqueue_finalize_session(
+                        Some(app.clone()),
+                        &channel_id,
+                        ChannelStatus::Private,
+                        Some(reason),
+                    )
+                    .await;
+                    return;
+                }
+                {
+                    let mut np = core.next_poll_at.lock().await;
+                    np.insert(channel_id.clone(), Utc::now() + Duration::seconds(8));
+                }
                 core.update_channel_state(&channel_id, |c| {
-                    c.status_detail = Some(reason);
+                    c.status_detail = Some(format!("{} — đang xác nhận lại...", reason));
                     c.last_checked_at = Some(now_str);
                 });
             } else if is_pending_now {
@@ -2422,7 +2764,7 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                     pa.remove(&channel_id);
                 }
                 core.update_channel_state(&channel_id, |c| {
-                    c.status = ChannelStatus::Monitoring;
+                    c.status = ChannelStatus::Private;
                     c.status_detail = Some(reason);
                     c.live_detected_at = None;
                     c.resolved_resolution = None;
@@ -2444,7 +2786,7 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                         ds.remove(&channel_id);
                     }
                     core.update_channel_state(&channel_id, |c| {
-                        c.status = ChannelStatus::Monitoring;
+                        c.status = ChannelStatus::Private;
                         c.status_detail = Some(reason);
                         c.last_checked_at = Some(now_str);
                     });
@@ -2455,7 +2797,7 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                 }
             } else {
                 core.update_channel_state(&channel_id, |c| {
-                    c.status = ChannelStatus::Monitoring;
+                    c.status = ChannelStatus::Private;
                     c.status_detail = Some(reason);
                     c.last_checked_at = Some(now_str);
                 });

@@ -153,6 +153,8 @@ pub struct ActiveSession {
     pub last_progress_at: DateTime<Utc>,
     pub last_screenshot_attempt_at: Option<DateTime<Utc>>,
     pub last_screenshot_segment: Option<String>,
+    pub last_relay_verify_at: Option<DateTime<Utc>>,
+    pub offline_or_private_streak: u8,
 }
 
 fn pick_important_stderr_line(buf: &Arc<StdMutex<Vec<String>>>) -> Option<String> {

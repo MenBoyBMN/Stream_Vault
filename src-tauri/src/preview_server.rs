@@ -51,6 +51,7 @@ pub struct HlsRelayEntry {
     pub force_ipv4: bool,
     pub tls_profile: RelayTlsProfile,
     pub client: Option<reqwest::Client>,
+    pub consecutive_playlist_denied: Arc<std::sync::atomic::AtomicU32>,
 }
 
 fn safe_redirect_policy() -> reqwest::redirect::Policy {
@@ -158,6 +159,7 @@ impl HlsRelayEntry {
             force_ipv4,
             tls_profile,
             client,
+            consecutive_playlist_denied: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         })
     }
 }
@@ -921,6 +923,11 @@ async fn serve_hls_relay_playlist(
     };
 
     if !status.is_success() {
+        if status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND {
+            entry
+                .consecutive_playlist_denied
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         crate::logger::warn(&format!(
             "HLS relay playlist {} from {}",
             err_detail.unwrap_or_else(|| format!("HTTP {}", status.as_u16())),
@@ -928,6 +935,10 @@ async fn serve_hls_relay_playlist(
         ));
         return (status, body_text).into_response();
     }
+
+    entry
+        .consecutive_playlist_denied
+        .store(0, std::sync::atomic::Ordering::Relaxed);
 
     let rewritten = rewrite_m3u8_uris_resolved(&body_text, &token, &final_url);
     let mut resp = Response::new(Body::from(rewritten));

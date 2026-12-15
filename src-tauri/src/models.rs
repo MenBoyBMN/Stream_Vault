@@ -319,6 +319,7 @@ impl ResolutionCap {
 pub enum ChannelStatus {
     Idle,
     Monitoring,
+    Private,
     Checking,
     PendingApproval,
     DeclinedLive,
@@ -339,6 +340,7 @@ impl ChannelStatus {
         match self {
             ChannelStatus::Idle => "idle",
             ChannelStatus::Monitoring => "monitoring",
+            ChannelStatus::Private => "private",
             ChannelStatus::Checking => "checking",
             ChannelStatus::PendingApproval => "pendingApproval",
             ChannelStatus::DeclinedLive => "declinedLive",
@@ -359,6 +361,7 @@ impl ChannelStatus {
         match s {
             "idle" => ChannelStatus::Idle,
             "monitoring" => ChannelStatus::Monitoring,
+            "private" => ChannelStatus::Private,
             "checking" => ChannelStatus::Checking,
             "pendingApproval" => ChannelStatus::PendingApproval,
             "declinedLive" => ChannelStatus::DeclinedLive,

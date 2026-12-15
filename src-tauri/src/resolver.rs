@@ -16,6 +16,338 @@ pub struct ResolvedStream {
     pub skip_browser_cookies: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FastRoomStatus {
+    Public,
+    Private(String),
+    Offline,
+    Unknown,
+}
+
+pub fn supports_fast_room_status(platform: Platform) -> bool {
+    matches!(
+        platform,
+        Platform::Chaturbate | Platform::Stripchat | Platform::CamSoda | Platform::BongaCams
+    )
+}
+
+fn map_cam_status_token(raw: &str) -> FastRoomStatus {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return FastRoomStatus::Unknown;
+    }
+    if matches!(s.as_str(), "public" | "online" | "free" | "free_chat" | "live") {
+        return FastRoomStatus::Public;
+    }
+    if matches!(
+        s.as_str(),
+        "offline" | "off" | "not_found" | "closed" | "stopped" | "disabled"
+    ) {
+        return FastRoomStatus::Offline;
+    }
+    if s.contains("away") || s == "idle" || s == "paused" || s == "brb" {
+        return FastRoomStatus::Private("Streamer đang tạm vắng (Away)".to_string());
+    }
+    if s.contains("group") {
+        return FastRoomStatus::Private("Phòng đang Group Show".to_string());
+    }
+    if s.contains("ticket") || s.contains("club") || s.contains("vip") {
+        return FastRoomStatus::Private("Phòng đang Ticket / VIP Show".to_string());
+    }
+    if s.contains("hidden") {
+        return FastRoomStatus::Private("Phòng đang ẩn (Hidden)".to_string());
+    }
+    if s.contains("password") {
+        return FastRoomStatus::Private("Phòng yêu cầu mật khẩu".to_string());
+    }
+    if s.contains("private")
+        || s.contains("p2p")
+        || s.contains("c2c")
+        || s.contains("spy")
+        || s.contains("voyeur")
+    {
+        return FastRoomStatus::Private("Phòng đang ở chế độ riêng tư (Private)".to_string());
+    }
+    FastRoomStatus::Unknown
+}
+
+pub(crate) fn parse_chaturbate_status_json(json: &Value) -> FastRoomStatus {
+    if let Some(rs) = json.get("room_status").and_then(Value::as_str) {
+        let mapped = map_cam_status_token(rs);
+        if mapped == FastRoomStatus::Public {
+            // Confirm an HLS url is actually present when `url` field exists (edge_hls_url_ajax)
+            if let Some(url) = json.get("url").and_then(Value::as_str) {
+                if url.trim().is_empty() {
+                    return FastRoomStatus::Unknown;
+                }
+            }
+            return FastRoomStatus::Public;
+        }
+        if mapped != FastRoomStatus::Unknown {
+            return mapped;
+        }
+    }
+    FastRoomStatus::Unknown
+}
+
+pub(crate) fn parse_stripchat_status_json(json: &Value) -> FastRoomStatus {
+    let status_opt = json
+        .get("user")
+        .and_then(|u| u.get("user"))
+        .and_then(|u| u.get("status"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            json.get("user")
+                .and_then(|u| u.get("status"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            json.get("cam")
+                .and_then(|c| c.get("status"))
+                .and_then(Value::as_str)
+        });
+    if let Some(st) = status_opt {
+        return map_cam_status_token(st);
+    }
+    FastRoomStatus::Unknown
+}
+
+pub(crate) fn parse_camsoda_status_json(json: &Value) -> FastRoomStatus {
+    if json
+        .get("private")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return FastRoomStatus::Private("Phòng đang ở chế độ riêng tư (Private)".to_string());
+    }
+    if let Some(st) = json.get("status").and_then(Value::as_str) {
+        return map_cam_status_token(st);
+    }
+    if let Some(user_st) = json
+        .get("user")
+        .and_then(|u| u.get("status"))
+        .and_then(Value::as_str)
+    {
+        return map_cam_status_token(user_st);
+    }
+    FastRoomStatus::Unknown
+}
+
+pub(crate) fn parse_bongacams_status_json(json: &Value) -> FastRoomStatus {
+    if json.get("status").and_then(Value::as_str) == Some("error") {
+        return FastRoomStatus::Offline;
+    }
+    let show_type = json
+        .get("performerData")
+        .and_then(|p| p.get("showType").or_else(|| p.get("show_type")))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            json.get("localData")
+                .and_then(|l| l.get("videoServerUrl"))
+                .and_then(Value::as_str)
+                .filter(|u| !u.trim().is_empty())
+                .map(|_| "public")
+        });
+    if let Some(st) = show_type {
+        return map_cam_status_token(st);
+    }
+    FastRoomStatus::Unknown
+}
+
+fn build_fast_status_client(proxy_url: Option<&str>, force_ipv4: bool) -> Option<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .use_native_tls()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(7))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+
+    let trimmed_proxy = proxy_url.map(str::trim).filter(|s| !s.is_empty());
+    let is_ipv6_proxy = trimmed_proxy.map(|p| p.contains("[::")).unwrap_or(false);
+    if force_ipv4 && !is_ipv6_proxy {
+        builder = builder.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+    }
+    if let Some(p) = trimmed_proxy {
+        if let Ok(proxy) = reqwest::Proxy::all(p) {
+            builder = builder.proxy(proxy);
+        }
+    }
+    builder.build().ok()
+}
+
+fn extract_clean_slug(channel: &Channel) -> Option<String> {
+    let raw = channel.streamer_slug.trim();
+    if !raw.is_empty()
+        && raw.len() <= 80
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Some(raw.to_string());
+    }
+    let parsed = reqwest::Url::parse(&channel.url).ok()?;
+    let seg = parsed
+        .path_segments()?
+        .find(|s| !s.trim().is_empty())?
+        .trim();
+    if !seg.is_empty()
+        && seg.len() <= 80
+        && seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        Some(seg.to_string())
+    } else {
+        None
+    }
+}
+
+/// Lightweight (~200-500ms) JSON room-status check for cam platforms.
+/// Returns `FastRoomStatus::Unknown` on any network/Cloudflare/parse issue so callers fall back to yt-dlp.
+pub async fn check_cam_room_status_fast(
+    channel: &Channel,
+    effective_proxy: Option<&str>,
+    force_ipv4: bool,
+) -> FastRoomStatus {
+    if !supports_fast_room_status(channel.platform) {
+        return FastRoomStatus::Unknown;
+    }
+    let Some(slug) = extract_clean_slug(channel) else {
+        return FastRoomStatus::Unknown;
+    };
+    let Some(client) = build_fast_status_client(effective_proxy, force_ipv4) else {
+        return FastRoomStatus::Unknown;
+    };
+
+    match channel.platform {
+        Platform::Chaturbate => {
+            // Primary: lightweight edge HLS AJAX endpoint returning exact `room_status`
+            if let Ok(resp) = client
+                .post("https://chaturbate.com/get_edge_hls_url_ajax/")
+                .header("Origin", "https://chaturbate.com")
+                .header("Referer", format!("https://chaturbate.com/{}/", slug))
+                .header("X-Requested-With", "XMLHttpRequest")
+                .header("Accept", "application/json, text/javascript, */*; q=0.01")
+                .form(&[("room_slug", slug.as_str()), ("bandwidth", "high")])
+                .send()
+                .await
+            {
+                if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                    return FastRoomStatus::Offline;
+                }
+                if resp.status().is_success() {
+                    if let Ok(text) = resp.text().await {
+                        if let Ok(json) = serde_json::from_str::<Value>(&text) {
+                            let parsed = parse_chaturbate_status_json(&json);
+                            if parsed != FastRoomStatus::Unknown {
+                                return parsed;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Secondary: chatvideocontext JSON endpoint
+            if let Ok(resp) = client
+                .get(format!("https://chaturbate.com/api/chatvideocontext/{}/", slug))
+                .header("Origin", "https://chaturbate.com")
+                .header("Referer", format!("https://chaturbate.com/{}/", slug))
+                .header("X-Requested-With", "XMLHttpRequest")
+                .header("Accept", "application/json")
+                .send()
+                .await
+            {
+                if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                    return FastRoomStatus::Offline;
+                }
+                if resp.status().is_success() {
+                    if let Ok(text) = resp.text().await {
+                        if let Ok(json) = serde_json::from_str::<Value>(&text) {
+                            return parse_chaturbate_status_json(&json);
+                        }
+                    }
+                }
+            }
+            FastRoomStatus::Unknown
+        }
+        Platform::Stripchat => {
+            if let Ok(resp) = client
+                .get(format!(
+                    "https://stripchat.com/api/front/v2/models/username/{}/cam",
+                    slug
+                ))
+                .header("Origin", "https://stripchat.com")
+                .header("Referer", format!("https://stripchat.com/{}", slug))
+                .header("Accept", "application/json")
+                .send()
+                .await
+            {
+                if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                    return FastRoomStatus::Offline;
+                }
+                if resp.status().is_success() {
+                    if let Ok(text) = resp.text().await {
+                        if let Ok(json) = serde_json::from_str::<Value>(&text) {
+                            return parse_stripchat_status_json(&json);
+                        }
+                    }
+                }
+            }
+            FastRoomStatus::Unknown
+        }
+        Platform::CamSoda => {
+            if let Ok(resp) = client
+                .get(format!("https://www.camsoda.com/api/v1/chat/react/{}", slug))
+                .header("Origin", "https://www.camsoda.com")
+                .header("Referer", format!("https://www.camsoda.com/{}", slug))
+                .header("Accept", "application/json")
+                .send()
+                .await
+            {
+                if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                    return FastRoomStatus::Offline;
+                }
+                if resp.status().is_success() {
+                    if let Ok(text) = resp.text().await {
+                        if let Ok(json) = serde_json::from_str::<Value>(&text) {
+                            return parse_camsoda_status_json(&json);
+                        }
+                    }
+                }
+            }
+            FastRoomStatus::Unknown
+        }
+        Platform::BongaCams => {
+            if let Ok(resp) = client
+                .post("https://bongacams.com/tools/amf.php")
+                .header("Origin", "https://bongacams.com")
+                .header("Referer", format!("https://bongacams.com/{}", slug))
+                .header("X-Requested-With", "XMLHttpRequest")
+                .header("Accept", "application/json")
+                .form(&[
+                    ("method", "getRoomData"),
+                    ("args[]", slug.as_str()),
+                    ("args[]", "false"),
+                ])
+                .send()
+                .await
+            {
+                if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                    return FastRoomStatus::Offline;
+                }
+                if resp.status().is_success() {
+                    if let Ok(text) = resp.text().await {
+                        if let Ok(json) = serde_json::from_str::<Value>(&text) {
+                            return parse_bongacams_status_json(&json);
+                        }
+                    }
+                }
+            }
+            FastRoomStatus::Unknown
+        }
+        _ => FastRoomStatus::Unknown,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ProbeResult {
     Live(ResolvedStream),
@@ -88,7 +420,66 @@ pub fn classify_probe_error(stderr: &str) -> ProbeResult {
         );
     }
 
-    // 5. HTTP 403 / CDN access denied -> back off (300s) with accurate explanation
+    // 5. Room states: private, away, group, hidden, ticket, password, club, spy, p2p
+    // Checked BEFORE generic HTTP 403 so rooms transitioning to private/away are never misclassified as RateLimited.
+    if lower.contains("private show")
+        || lower.contains("in a private")
+        || lower.contains("room is currently private")
+        || lower.contains("is private")
+        || lower.contains("private mode")
+        || lower.contains("group show")
+        || lower.contains("ticket show")
+        || lower.contains("club show")
+        || lower.contains("hidden")
+        || lower.contains("password")
+        || lower.contains("voyeur")
+        || lower.contains("cam2cam")
+        || lower.contains("p2p")
+        || lower.contains("spy")
+        || lower.contains("performer is away")
+        || lower.contains("model is away")
+        || lower.contains("temporarily away")
+        || lower.contains("away")
+    {
+        let reason = if lower.contains("away") {
+            "Streamer đang tạm vắng (Away)".to_string()
+        } else if lower.contains("group") {
+            "Phòng đang Group Show".to_string()
+        } else if lower.contains("ticket") || lower.contains("club") {
+            "Phòng đang Ticket / VIP Show".to_string()
+        } else if lower.contains("private") || lower.contains("p2p") || lower.contains("cam2cam") {
+            "Phòng đang ở chế độ riêng tư (Private)".to_string()
+        } else {
+            "Phòng đang tạm ẩn / yêu cầu quyền xem".to_string()
+        };
+        return ProbeResult::AwayOrPrivate(reason);
+    }
+
+    // 6. Offline / scheduled / not live / ended
+    if lower.contains("offline")
+        || lower.contains("not live")
+        || lower.contains("is not currently live")
+        || lower.contains("is not live")
+        || lower.contains("not broadcasting")
+        || lower.contains("not online")
+        || lower.contains("currently offline")
+        || lower.contains("model is offline")
+        || lower.contains("stream is offline")
+        || lower.contains("room is offline")
+        || lower.contains("channel is offline")
+        || lower.contains("no playable streams found")
+        || lower.contains("this live event will begin")
+        || lower.contains("premieres in")
+        || lower.contains("no video formats")
+        || lower.contains("live has ended")
+        || lower.contains("broadcast has ended")
+        || lower.contains("stream has ended")
+        || (lower.contains("unable to extract") && lower.contains("offline"))
+    {
+        return ProbeResult::Offline;
+    }
+
+    // 7. HTTP 403 / CDN access denied -> back off with accurate explanation
     if lower.contains("http error 403")
         || lower.contains("403 forbidden")
         || lower.contains("access denied")
@@ -99,7 +490,7 @@ pub fn classify_probe_error(stderr: &str) -> ProbeResult {
         );
     }
 
-    // 6. ISP DNS / SNI / TLS connection reset blocks
+    // 8. ISP DNS / SNI / TLS connection reset blocks
     if lower.contains("getaddrinfo failed")
         || lower.contains("failed to resolve")
         || lower.contains("name or service not known")
@@ -123,43 +514,6 @@ pub fn classify_probe_error(stderr: &str) -> ProbeResult {
             "Kết nối bị ngắt hoặc chặn TLS/SNI từ nhà mạng/CDN (hãy thử bật WARP/VPN hoặc nhập Proxy 18+)"
                 .to_string(),
         );
-    }
-
-    // 4. Room states: private, away, group, hidden, ticket, password
-    if lower.contains("private show")
-        || lower.contains("room is currently private")
-        || lower.contains("is private")
-        || lower.contains("away")
-        || lower.contains("group show")
-        || lower.contains("hidden")
-        || lower.contains("ticket show")
-        || lower.contains("password")
-        || lower.contains("spy")
-    {
-        let reason = if lower.contains("away") {
-            "Streamer đang tạm vắng (Away)".to_string()
-        } else if lower.contains("private") {
-            "Phòng đang ở chế độ riêng tư (Private)".to_string()
-        } else {
-            "Phòng đang tạm ẩn / yêu cầu quyền xem".to_string()
-        };
-        return ProbeResult::AwayOrPrivate(reason);
-    }
-
-    // 5. Offline / scheduled / not live
-    if lower.contains("offline")
-        || lower.contains("not live")
-        || lower.contains("is not currently live")
-        || lower.contains("is not live")
-        || lower.contains("no playable streams found")
-        || lower.contains("this live event will begin")
-        || lower.contains("premieres in")
-        || lower.contains("room is offline")
-        || lower.contains("no video formats")
-        || lower.contains("live has ended")
-        || lower.contains("unable to extract") && lower.contains("offline")
-    {
-        return ProbeResult::Offline;
     }
 
     let first_line = stderr
@@ -860,9 +1214,21 @@ pub async fn probe_channel(
         };
     }
 
+    // Fast (~300ms) native room-status pre-check for supported cam platforms:
+    // resolves Offline / Private / Away / Hidden without spawning yt-dlp.
+    let use_fast_precheck = matches!(pref, EnginePreference::Auto | EnginePreference::YtDlp)
+        && supports_fast_room_status(channel.platform);
+    if use_fast_precheck {
+        match check_cam_room_status_fast(channel, effective_proxy, force_ipv4).await {
+            FastRoomStatus::Offline => return ProbeResult::Offline,
+            FastRoomStatus::Private(reason) => return ProbeResult::AwayOrPrivate(reason),
+            FastRoomStatus::Public | FastRoomStatus::Unknown => {}
+        }
+    }
+
     // 3. Explicit yt-dlp override
     if pref == EnginePreference::YtDlp {
-        return match ytdlp_path {
+        let res = match ytdlp_path {
             Some(yt) => {
                 probe_via_ytdlp(yt, channel, max_height, platform_cfg, effective_proxy, force_ipv4).await
             }
@@ -870,6 +1236,7 @@ pub async fn probe_channel(
                 "Chưa có yt-dlp.exe (vào Cài đặt để tải tự động)".to_string(),
             ),
         };
+        return recheck_403_via_fast_status(res, channel, effective_proxy, force_ipv4).await;
     }
 
     // 4. Auto mode: smart routing + fallback
@@ -884,6 +1251,7 @@ pub async fn probe_channel(
 
     if let Some(yt) = ytdlp_path {
         let res = probe_via_ytdlp(yt, channel, max_height, platform_cfg, effective_proxy, force_ipv4).await;
+        let res = recheck_403_via_fast_status(res, channel, effective_proxy, force_ipv4).await;
         match res {
             ProbeResult::Error(ref _e)
                 if channel.platform.supports_streamlink() && streamlink_path.is_some() =>
@@ -900,6 +1268,24 @@ pub async fn probe_channel(
     } else {
         ProbeResult::Error("Chưa có yt-dlp.exe hoặc streamlink.exe".to_string())
     }
+}
+
+async fn recheck_403_via_fast_status(
+    res: ProbeResult,
+    channel: &Channel,
+    effective_proxy: Option<&str>,
+    force_ipv4: bool,
+) -> ProbeResult {
+    if let ProbeResult::RateLimited(ref msg) = res {
+        if msg.contains("403") && !msg.contains("429") && supports_fast_room_status(channel.platform) {
+            match check_cam_room_status_fast(channel, effective_proxy, force_ipv4).await {
+                FastRoomStatus::Private(reason) => return ProbeResult::AwayOrPrivate(reason),
+                FastRoomStatus::Offline => return ProbeResult::Offline,
+                FastRoomStatus::Public | FastRoomStatus::Unknown => {}
+            }
+        }
+    }
+    res
 }
 
 #[cfg(test)]
@@ -941,6 +1327,86 @@ mod tests {
             classify_probe_error("ERROR: This stream is not available in your country"),
             ProbeResult::GeoBlocked(_)
         ));
+        // Private / Offline must win over generic 403 so rooms going private aren't punished with 300s RateLimited
+        assert!(matches!(
+            classify_probe_error("ERROR: [Chaturbate] alice: Room is in a private show (HTTP Error 403 Forbidden)"),
+            ProbeResult::AwayOrPrivate(_)
+        ));
+        assert!(matches!(
+            classify_probe_error("ERROR: [Chaturbate] alice: Model is offline (HTTP Error 403)"),
+            ProbeResult::Offline
+        ));
+    }
+
+    #[test]
+    fn parses_fast_cam_room_status_payloads() {
+        // Chaturbate
+        assert_eq!(
+            parse_chaturbate_status_json(&json!({ "room_status": "public", "url": "https://edge.mmcdn.com/playlist.m3u8" })),
+            FastRoomStatus::Public
+        );
+        assert_eq!(
+            parse_chaturbate_status_json(&json!({ "room_status": "public", "url": "" })),
+            FastRoomStatus::Unknown
+        );
+        assert!(matches!(
+            parse_chaturbate_status_json(&json!({ "room_status": "private", "url": "" })),
+            FastRoomStatus::Private(ref s) if s.contains("Private")
+        ));
+        assert!(matches!(
+            parse_chaturbate_status_json(&json!({ "room_status": "away" })),
+            FastRoomStatus::Private(ref s) if s.contains("Away")
+        ));
+        assert_eq!(
+            parse_chaturbate_status_json(&json!({ "room_status": "offline" })),
+            FastRoomStatus::Offline
+        );
+
+        // Stripchat
+        assert_eq!(
+            parse_stripchat_status_json(&json!({ "user": { "user": { "status": "public" } } })),
+            FastRoomStatus::Public
+        );
+        assert!(matches!(
+            parse_stripchat_status_json(&json!({ "user": { "user": { "status": "private" } } })),
+            FastRoomStatus::Private(_)
+        ));
+        assert!(matches!(
+            parse_stripchat_status_json(&json!({ "user": { "user": { "status": "groupShow" } } })),
+            FastRoomStatus::Private(ref s) if s.contains("Group")
+        ));
+        assert_eq!(
+            parse_stripchat_status_json(&json!({ "user": { "user": { "status": "off" } } })),
+            FastRoomStatus::Offline
+        );
+
+        // CamSoda
+        assert_eq!(
+            parse_camsoda_status_json(&json!({ "status": "online", "private": false })),
+            FastRoomStatus::Public
+        );
+        assert!(matches!(
+            parse_camsoda_status_json(&json!({ "status": "online", "private": true })),
+            FastRoomStatus::Private(_)
+        ));
+        assert_eq!(
+            parse_camsoda_status_json(&json!({ "status": "offline" })),
+            FastRoomStatus::Offline
+        );
+
+        // BongaCams
+        assert_eq!(
+            parse_bongacams_status_json(&json!({ "status": "success", "performerData": { "showType": "public" } })),
+            FastRoomStatus::Public
+        );
+        assert!(matches!(
+            parse_bongacams_status_json(&json!({ "status": "success", "performerData": { "showType": "private" } })),
+            FastRoomStatus::Private(_)
+        ));
+        assert_eq!(
+            parse_bongacams_status_json(&json!({ "status": "error" })),
+            FastRoomStatus::Offline
+        );
     }
 
     #[test]

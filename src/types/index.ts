@@ -34,6 +34,7 @@ export type ResolutionCap = "1080p" | "720p" | "480p" | "360p";
 export type ChannelStatus =
   | "idle"
   | "monitoring"
+  | "private"
   | "checking"
   | "pendingApproval"
   | "declinedLive"

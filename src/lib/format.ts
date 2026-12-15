@@ -176,6 +176,13 @@ export function statusMeta(status: ChannelStatus): {
         pillClass: "bg-emerald-500/12 text-emerald-300 border-emerald-500/25",
         railClass: "bg-emerald-500/80",
       };
+    case "private":
+      return {
+        label: "Đang Private",
+        dotClass: "bg-violet-400 animate-pulse shadow-[0_0_8px_rgba(167,139,250,0.75)]",
+        pillClass: "bg-violet-500/15 text-violet-300 border-violet-500/35",
+        railClass: "bg-violet-500",
+      };
     case "pausedByUser":
       return {
         label: "Đã ngừng",
