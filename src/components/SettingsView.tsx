@@ -43,7 +43,7 @@ interface SettingsViewProps {
   supportedPlatforms: PlatformSpec[];
   onSaveSettings: (s: AppSettings) => Promise<void>;
   onToggleAutoStart: (enabled: boolean) => Promise<void>;
-  onRefreshEngine: () => Promise<void>;
+  onRefreshEngine: () => Promise<EngineStatus | void>;
   onDownloadYtdlp: () => Promise<string>;
   onDownloadFfmpeg: () => Promise<string>;
   updater: AppUpdaterState;
@@ -76,6 +76,22 @@ export function SettingsView({
   const [savingToggleKey, setSavingToggleKey] = useState<string | null>(null);
   const [downloadingYtdlp, setDownloadingYtdlp] = useState(false);
   const [downloadingFfmpeg, setDownloadingFfmpeg] = useState(false);
+  const [checkingEngine, setCheckingEngine] = useState(false);
+  const [engineScanState, setEngineScanState] = useState<
+    "idle" | "scanning" | "done" | "error"
+  >("idle");
+  const [lastEngineScanAt, setLastEngineScanAt] = useState<string | null>(null);
+  const [showCustomToolPaths, setShowCustomToolPaths] = useState(
+    () =>
+      Boolean(
+        settings.ytdlpPathOverride ||
+          settings.ffmpegPathOverride ||
+          settings.streamlinkPathOverride
+      )
+  );
+  const [savingToolOverride, setSavingToolOverride] = useState<string | null>(
+    null
+  );
   const [diagnosingNet, setDiagnosingNet] = useState(false);
   const [netReport, setNetReport] = useState<NetworkDiagnosticReport | null>(
     null
@@ -101,6 +117,15 @@ export function SettingsView({
   const lastSyncedJsonRef = useRef<string>(JSON.stringify(settings));
   const lastSettingsRef = useRef<AppSettings>(settings);
   const dirtyRef = useRef<boolean>(false);
+  const engineScanTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (engineScanTimerRef.current !== null) {
+        window.clearTimeout(engineScanTimerRef.current);
+      }
+    };
+  }, []);
 
   const updateDraft = (updater: (prev: AppSettings) => AppSettings) => {
     dirtyRef.current = true;
@@ -325,6 +350,94 @@ export function SettingsView({
       });
     } finally {
       setTogglingAutoStart(false);
+    }
+  };
+
+  const handleRefreshEngine = async () => {
+    if (checkingEngine) return;
+    if (engineScanTimerRef.current !== null) {
+      window.clearTimeout(engineScanTimerRef.current);
+      engineScanTimerRef.current = null;
+    }
+    setCheckingEngine(true);
+    setEngineScanState("scanning");
+    try {
+      await Promise.all([
+        onRefreshEngine(),
+        new Promise((resolve) => window.setTimeout(resolve, 480)),
+      ]);
+      setLastEngineScanAt(new Date().toISOString());
+      setEngineScanState("done");
+      engineScanTimerRef.current = window.setTimeout(() => {
+        setEngineScanState("idle");
+        engineScanTimerRef.current = null;
+      }, 2800);
+    } catch {
+      setEngineScanState("error");
+    } finally {
+      setCheckingEngine(false);
+    }
+  };
+
+  const handleApplyToolOverride = async (
+    key: "ytdlpPathOverride" | "ffmpegPathOverride" | "streamlinkPathOverride",
+    nextPath: string | null
+  ) => {
+    const prevDraft = draft;
+    const normalized = nextPath?.trim() ? nextPath.trim() : null;
+    const patch = { [key]: normalized };
+    setDraft((p) => ({ ...p, ...patch }));
+    setSavingToolOverride(key);
+    setNotice(null);
+
+    const payload: AppSettings = dirtyRef.current
+      ? { ...settings, ...patch }
+      : { ...draft, ...patch };
+
+    try {
+      lastSyncedJsonRef.current = JSON.stringify(payload);
+      await onSaveSettings(payload);
+      setLastEngineScanAt(new Date().toISOString());
+      setEngineScanState("done");
+      if (engineScanTimerRef.current !== null) {
+        window.clearTimeout(engineScanTimerRef.current);
+      }
+      engineScanTimerRef.current = window.setTimeout(() => {
+        setEngineScanState("idle");
+        engineScanTimerRef.current = null;
+      }, 2500);
+    } catch (err) {
+      setDraft(prevDraft);
+      lastSyncedJsonRef.current = JSON.stringify(settings);
+      setNotice({
+        type: "err",
+        text: typeof err === "string" ? err : String(err),
+      });
+    } finally {
+      setSavingToolOverride(null);
+    }
+  };
+
+  const handlePickToolBinary = async (
+    key: "ytdlpPathOverride" | "ffmpegPathOverride" | "streamlinkPathOverride",
+    label: string,
+    defaultFileName: string
+  ) => {
+    try {
+      const selected = await openDialog({
+        directory: false,
+        multiple: false,
+        filters: [{ name: `${label} Executable`, extensions: ["exe"] }],
+        title: `Chọn file ${defaultFileName}`,
+      });
+      if (typeof selected === "string") {
+        await handleApplyToolOverride(key, selected);
+      }
+    } catch (err) {
+      setNotice({
+        type: "err",
+        text: typeof err === "string" ? err : String(err),
+      });
     }
   };
 
@@ -651,11 +764,32 @@ export function SettingsView({
             </button>
             <button
               type="button"
-              onClick={onRefreshEngine}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-xs text-zinc-200 transition-colors cursor-pointer"
+              disabled={checkingEngine}
+              onClick={() => void handleRefreshEngine()}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-all duration-200 cursor-pointer disabled:cursor-wait ${
+                checkingEngine
+                  ? "bg-teal-500/15 border-teal-500/45 text-teal-200 shadow-[0_0_12px_rgba(20,184,166,0.2)]"
+                  : engineScanState === "done"
+                  ? "bg-emerald-500/15 border-emerald-500/45 text-emerald-200 shadow-[0_0_12px_rgba(16,185,129,0.18)]"
+                  : "bg-white/[0.05] hover:bg-white/[0.1] border-white/[0.08] text-zinc-200"
+              }`}
             >
-              <RefreshCw className="w-3.5 h-3.5" />
-              <span>Kiểm tra lại</span>
+              {engineScanState === "done" && !checkingEngine ? (
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 transition-transform duration-200 scale-110" />
+              ) : (
+                <RefreshCw
+                  className={`w-3.5 h-3.5 transition-transform duration-200 ${
+                    checkingEngine ? "animate-spin text-teal-400" : ""
+                  }`}
+                />
+              )}
+              <span>
+                {checkingEngine
+                  ? "Đang quét..."
+                  : engineScanState === "done"
+                  ? "Đã quét xong"
+                  : "Kiểm tra lại"}
+              </span>
             </button>
             <button
               type="button"
@@ -691,13 +825,21 @@ export function SettingsView({
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-          <div className="rounded-xl sv-well p-3.5 flex items-start gap-2.5">
+          <div
+            className={`rounded-xl sv-well p-3.5 flex items-start gap-2.5 border transition-all duration-300 ${
+              checkingEngine
+                ? "border-teal-500/35 animate-pulse"
+                : engineScanState === "done" && engineStatus.ytdlpAvailable
+                ? "border-emerald-500/35"
+                : "border-transparent"
+            }`}
+          >
             {engineStatus.ytdlpAvailable ? (
               <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
             ) : (
               <XCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
             )}
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               <div className="font-semibold text-zinc-100 flex items-center gap-1.5 flex-wrap">
                 <span>yt-dlp</span>
                 <span
@@ -707,22 +849,34 @@ export function SettingsView({
                       : "bg-rose-500/12 text-rose-300"
                   }`}
                 >
-                  {engineStatus.ytdlpVersion ?? "Chưa cài"}
+                  {engineStatus.ytdlpVersion ??
+                    (engineStatus.ytdlpPath ? "Lỗi chạy" : "Chưa nhận diện")}
                 </span>
               </div>
-              <div className="text-[11px] font-mono text-zinc-500 truncate mt-1">
-                {engineStatus.ytdlpPath ?? "Bấm 'Tải yt-dlp.exe tự động'"}
+              <div
+                title={engineStatus.ytdlpPath ?? undefined}
+                className="text-[11px] font-mono text-zinc-500 truncate mt-1"
+              >
+                {engineStatus.ytdlpPath ?? "Bấm 'Tải yt-dlp.exe' hoặc chọn đường dẫn"}
               </div>
             </div>
           </div>
 
-          <div className="rounded-xl sv-well p-3.5 flex items-start gap-2.5">
+          <div
+            className={`rounded-xl sv-well p-3.5 flex items-start gap-2.5 border transition-all duration-300 ${
+              checkingEngine
+                ? "border-teal-500/35 animate-pulse"
+                : engineScanState === "done" && engineStatus.ffmpegAvailable
+                ? "border-emerald-500/35"
+                : "border-transparent"
+            }`}
+          >
             {engineStatus.ffmpegAvailable ? (
               <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
             ) : (
               <XCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
             )}
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               <div className="font-semibold text-zinc-100 flex items-center gap-1.5">
                 <span>FFmpeg</span>
                 <span
@@ -735,32 +889,170 @@ export function SettingsView({
                   {engineStatus.ffmpegAvailable ? "Sẵn sàng" : "Thiếu"}
                 </span>
               </div>
-              <div className="text-[11px] font-mono text-zinc-500 truncate mt-1">
+              <div
+                title={engineStatus.ffmpegPath ?? undefined}
+                className="text-[11px] font-mono text-zinc-500 truncate mt-1"
+              >
                 {engineStatus.ffmpegPath ?? "Chưa tìm thấy ffmpeg.exe"}
               </div>
             </div>
           </div>
 
-          <div className="rounded-xl sv-well p-3.5 flex items-start gap-2.5">
+          <div
+            className={`rounded-xl sv-well p-3.5 flex items-start gap-2.5 border transition-all duration-300 ${
+              checkingEngine
+                ? "border-teal-500/35 animate-pulse"
+                : engineScanState === "done" && engineStatus.streamlinkAvailable
+                ? "border-emerald-500/35"
+                : "border-transparent"
+            }`}
+          >
             {engineStatus.streamlinkAvailable ? (
               <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
             ) : (
               <XCircle className="w-4 h-4 text-zinc-500 shrink-0 mt-0.5" />
             )}
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               <div className="font-semibold text-zinc-100 flex items-center gap-1.5 flex-wrap">
                 <span>Streamlink</span>
                 <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.05] text-zinc-400">
                   {engineStatus.streamlinkVersion ?? "Tùy chọn"}
                 </span>
               </div>
-              <div className="text-[11px] font-mono text-zinc-500 truncate mt-1">
+              <div
+                title={engineStatus.streamlinkPath ?? undefined}
+                className="text-[11px] font-mono text-zinc-500 truncate mt-1"
+              >
                 {engineStatus.streamlinkPath ??
                   "Dự phòng cho Trovo / Twitch"}
               </div>
             </div>
           </div>
         </div>
+
+        <div className="flex items-center justify-between gap-3 flex-wrap pt-2 border-t border-white/[0.05] text-[11px]">
+          <div className="flex items-center gap-1.5">
+            {checkingEngine ? (
+              <>
+                <RefreshCw className="w-3.5 h-3.5 animate-spin text-teal-400 shrink-0" />
+                <span className="text-teal-300">
+                  Đang quét PATH, Registry, WinGet, Python &amp; thư mục cục bộ...
+                </span>
+              </>
+            ) : engineScanState === "done" ? (
+              <>
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span
+                  className={
+                    engineStatus.ytdlpAvailable && engineStatus.ffmpegAvailable
+                      ? "text-emerald-300"
+                      : "text-amber-300"
+                  }
+                >
+                  {engineStatus.ytdlpAvailable && engineStatus.ffmpegAvailable
+                    ? `Đã quét xong: yt-dlp (${engineStatus.ytdlpVersion}) & FFmpeg sẵn sàng.`
+                    : !engineStatus.ytdlpAvailable
+                    ? "Đã quét xong nhưng chưa chạy được yt-dlp — hãy chọn đường dẫn .exe thủ công hoặc bấm Tải yt-dlp.exe tự động."
+                    : "Đã quét xong nhưng chưa thấy FFmpeg."}
+                </span>
+              </>
+            ) : (
+              <span className="text-zinc-500">
+                Tự động quét PATH, Windows Registry, WinGet, Scoop, Chocolatey &amp; Python Scripts.
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-3">
+            {lastEngineScanAt && (
+              <span className="text-zinc-500 font-mono tabular-nums">
+                Quét lúc {formatDateTime(lastEngineScanAt)}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowCustomToolPaths((v) => !v)}
+              className="text-[11px] text-teal-400 hover:text-teal-300 underline-offset-2 hover:underline cursor-pointer"
+            >
+              {showCustomToolPaths
+                ? "Ẩn đường dẫn thủ công"
+                : "Chọn đường dẫn .exe thủ công"}
+            </button>
+          </div>
+        </div>
+
+        {showCustomToolPaths && (
+          <div className="rounded-xl sv-well p-3.5 space-y-2.5 border border-white/[0.06] text-xs">
+            <div className="text-[11px] text-zinc-400">
+              Nếu bạn cài <code className="text-zinc-200">yt-dlp.exe</code> hoặc{" "}
+              <code className="text-zinc-200">ffmpeg.exe</code> trong thư mục riêng không nằm trong PATH, hãy trỏ trực tiếp tới tệp tin ở đây (để trống để tự động quét).
+            </div>
+            {(
+              [
+                {
+                  key: "ytdlpPathOverride" as const,
+                  label: "yt-dlp.exe",
+                  fileName: "yt-dlp.exe",
+                  value: draft.ytdlpPathOverride ?? "",
+                },
+                {
+                  key: "ffmpegPathOverride" as const,
+                  label: "ffmpeg.exe",
+                  fileName: "ffmpeg.exe",
+                  value: draft.ffmpegPathOverride ?? "",
+                },
+                {
+                  key: "streamlinkPathOverride" as const,
+                  label: "streamlink.exe",
+                  fileName: "streamlink.exe",
+                  value: draft.streamlinkPathOverride ?? "",
+                },
+              ] as const
+            ).map((item) => (
+              <div
+                key={item.key}
+                className="flex items-center gap-2 flex-wrap sm:flex-nowrap"
+              >
+                <span className="w-28 shrink-0 text-[11px] font-mono text-zinc-300">
+                  {item.label}
+                </span>
+                <input
+                  type="text"
+                  value={item.value}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    updateDraft((p) => ({
+                      ...p,
+                      [item.key]: val.trim() ? val : null,
+                    }));
+                  }}
+                  placeholder={`Tự động tìm ${item.fileName}`}
+                  className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg sv-input text-[11px] font-mono placeholder:text-zinc-600"
+                />
+                <button
+                  type="button"
+                  disabled={savingToolOverride === item.key}
+                  onClick={() =>
+                    void handlePickToolBinary(item.key, item.label, item.fileName)
+                  }
+                  className="px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.08] text-[11px] text-zinc-200 cursor-pointer shrink-0 disabled:opacity-50"
+                >
+                  {savingToolOverride === item.key ? "Đang lưu..." : "Chọn file"}
+                </button>
+                {item.value && (
+                  <button
+                    type="button"
+                    disabled={savingToolOverride === item.key}
+                    onClick={() => void handleApplyToolOverride(item.key, null)}
+                    className="px-2 py-1.5 rounded-lg bg-white/[0.04] hover:bg-rose-500/15 border border-white/[0.08] text-[11px] text-zinc-400 hover:text-rose-300 cursor-pointer shrink-0"
+                  >
+                    Tự động
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
       </section>
 
       {/* General Recording Settings */}

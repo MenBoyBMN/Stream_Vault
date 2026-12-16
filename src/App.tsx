@@ -1411,9 +1411,14 @@ export function App() {
               }}
               onRefreshEngine={async () => {
                 try {
-                  await api.refreshEngineStatus();
+                  const freshStatus = await api.refreshEngineStatus();
+                  setState((prev) =>
+                    prev ? { ...prev, engineStatus: freshStatus } : prev
+                  );
+                  return freshStatus;
                 } catch (err) {
                   setBannerError(formatError(err));
+                  throw err;
                 }
               }}
               onDownloadYtdlp={() => api.downloadOrUpdateYtdlp()}

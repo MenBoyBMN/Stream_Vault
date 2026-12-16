@@ -5,8 +5,10 @@ use crate::models::{
 use chrono::Utc;
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
 use std::time::Instant;
 use sysinfo::Disks;
 use tokio::io::AsyncWriteExt;
@@ -130,12 +132,418 @@ pub fn open_in_file_explorer(raw_path: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Default, Clone)]
+struct VerifiedToolCache {
+    ffmpeg: Option<(String, PathBuf, PathBuf)>,
+    ytdlp: Option<(String, PathBuf, PathBuf)>,
+    streamlink: Option<(String, PathBuf, PathBuf)>,
+}
+
+static VERIFIED_TOOL_CACHE: OnceLock<RwLock<VerifiedToolCache>> = OnceLock::new();
+
+fn verified_tool_cache() -> &'static RwLock<VerifiedToolCache> {
+    VERIFIED_TOOL_CACHE.get_or_init(|| RwLock::new(VerifiedToolCache::default()))
+}
+
+fn is_usable_binary_file(path: &Path) -> bool {
+    path.is_file()
+        && std::fs::metadata(path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false)
+}
+
+fn push_unique_dir(dirs: &mut Vec<PathBuf>, seen: &mut HashSet<String>, dir: PathBuf) {
+    let raw = dir.to_string_lossy();
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let clean = PathBuf::from(trimmed);
+    if !clean.is_dir() {
+        return;
+    }
+    #[cfg(windows)]
+    let key = clean
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase();
+    #[cfg(not(windows))]
+    let key = clean
+        .to_string_lossy()
+        .trim_end_matches('/')
+        .to_string();
+    if seen.insert(key) {
+        dirs.push(clean);
+    }
+}
+
+#[cfg(windows)]
+fn expand_windows_env_vars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '%' {
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '%') {
+                let var_name: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+                if !var_name.is_empty() {
+                    let resolved = std::env::var(&var_name).ok().or_else(|| {
+                        std::env::vars()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(&var_name))
+                            .map(|(_, v)| v)
+                    });
+                    if let Some(val) = resolved {
+                        out.push_str(&val);
+                        i = i + 1 + rel_end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+#[cfg(windows)]
+fn read_windows_registry_path_dirs() -> Vec<PathBuf> {
+    use winreg::enums::*;
+    use winreg::RegKey;
+
+    let mut dirs = Vec::new();
+    let sources: [(winreg::HKEY, &str); 2] = [
+        (HKEY_CURRENT_USER, r"Environment"),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+    ];
+
+    for (hive, subkey) in sources {
+        let root = RegKey::predef(hive);
+        let Ok(key) = root.open_subkey(subkey) else {
+            continue;
+        };
+        let Ok(raw_path): Result<String, _> = key.get_value("Path") else {
+            continue;
+        };
+        let expanded = expand_windows_env_vars(&raw_path);
+        for segment in expanded.split(';') {
+            let trimmed = segment.trim().trim_matches('"').trim();
+            if !trimmed.is_empty() {
+                dirs.push(PathBuf::from(trimmed));
+            }
+        }
+    }
+    dirs
+}
+
+#[cfg(windows)]
+fn read_windows_app_paths(exe_names: &[&str]) -> Vec<PathBuf> {
+    use winreg::enums::*;
+    use winreg::RegKey;
+
+    let mut out = Vec::new();
+    for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let root = RegKey::predef(hive);
+        for exe in exe_names {
+            let subkey = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{}", exe);
+            if let Ok(key) = root.open_subkey(&subkey) {
+                if let Ok(val) = key.get_value::<String, _>("") {
+                    let clean = expand_windows_env_vars(val.trim().trim_matches('"'));
+                    if !clean.is_empty() {
+                        out.push(PathBuf::from(clean));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn collect_python_scripts_dirs() -> Vec<PathBuf> {
+    use winreg::enums::*;
+    use winreg::RegKey;
+
+    let mut dirs = Vec::new();
+    let mut python_roots = Vec::new();
+
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        python_roots.push(PathBuf::from(&local).join("Programs").join("Python"));
+        dirs.push(PathBuf::from(&local).join("pipx").join("venvs").join("yt-dlp").join("Scripts"));
+        dirs.push(PathBuf::from(&local).join("miniconda3").join("Scripts"));
+        dirs.push(PathBuf::from(&local).join("anaconda3").join("Scripts"));
+    }
+    if let Ok(roaming) = std::env::var("APPDATA") {
+        python_roots.push(PathBuf::from(&roaming).join("Python"));
+        dirs.push(PathBuf::from(&roaming).join("uv").join("tools").join("yt-dlp").join("Scripts"));
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        dirs.push(PathBuf::from(&profile).join(".local").join("bin"));
+        dirs.push(PathBuf::from(&profile).join("miniconda3").join("Scripts"));
+        dirs.push(PathBuf::from(&profile).join("anaconda3").join("Scripts"));
+        dirs.push(PathBuf::from(&profile).join("miniforge3").join("Scripts"));
+    }
+    for env_key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramData"] {
+        if let Ok(base) = std::env::var(env_key) {
+            python_roots.push(PathBuf::from(&base));
+            dirs.push(PathBuf::from(&base).join("miniconda3").join("Scripts"));
+            dirs.push(PathBuf::from(&base).join("anaconda3").join("Scripts"));
+        }
+    }
+
+    for root in python_roots {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with("python") && entry.path().is_dir() {
+                dirs.push(entry.path().join("Scripts"));
+            }
+        }
+    }
+
+    let reg_paths: [(winreg::HKEY, &str); 3] = [
+        (HKEY_CURRENT_USER, r"SOFTWARE\Python\PythonCore"),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Python\PythonCore"),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Python\PythonCore"),
+    ];
+    for (hive, subkey) in reg_paths {
+        let root = RegKey::predef(hive);
+        let Ok(core) = root.open_subkey(subkey) else {
+            continue;
+        };
+        for ver in core.enum_keys().flatten() {
+            if let Ok(install_key) = core.open_subkey(format!(r"{}\InstallPath", ver)) {
+                if let Ok(inst_dir) = install_key.get_value::<String, _>("") {
+                    let trimmed = inst_dir.trim().trim_matches('"');
+                    if !trimmed.is_empty() {
+                        dirs.push(PathBuf::from(trimmed).join("Scripts"));
+                    }
+                }
+            }
+        }
+    }
+
+    dirs
+}
+
+#[cfg(windows)]
+fn collect_winget_package_binaries(
+    packages_dir: &Path,
+    pkg_prefixes: &[&str],
+    exe_names: &[&str],
+) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(packages_dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let pkg_dir = entry.path();
+        if !pkg_dir.is_dir() {
+            continue;
+        }
+        let dir_name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !pkg_prefixes.iter().any(|p| dir_name.contains(p)) {
+            continue;
+        }
+        // Check depth 0..=2 inside the matching WinGet package directory
+        let mut stack: Vec<(PathBuf, u8)> = vec![(pkg_dir, 0)];
+        while let Some((cur, depth)) = stack.pop() {
+            for exe in exe_names {
+                let direct = cur.join(exe);
+                if is_usable_binary_file(&direct) {
+                    found.push(direct);
+                }
+            }
+            if depth < 2 {
+                if let Ok(sub_entries) = std::fs::read_dir(&cur) {
+                    for sub in sub_entries.flatten() {
+                        let p = sub.path();
+                        if p.is_dir() {
+                            stack.push((p, depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+fn collect_common_windows_dirs(pkg_name: &str) -> Vec<PathBuf> {
+    #[cfg(not(windows))]
+    {
+        let _ = pkg_name;
+        Vec::new()
+    }
+    #[cfg(windows)]
+    {
+        let mut dirs = Vec::new();
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(&local).join("Microsoft").join("WinGet").join("Links"));
+            dirs.push(PathBuf::from(&local).join("Microsoft").join("WindowsApps"));
+            dirs.push(PathBuf::from(&local).join(pkg_name));
+            dirs.push(PathBuf::from(&local).join(pkg_name).join("bin"));
+        }
+        if let Ok(roaming) = std::env::var("APPDATA") {
+            dirs.push(PathBuf::from(&roaming).join(pkg_name));
+        }
+        if let Ok(scoop) = std::env::var("SCOOP") {
+            dirs.push(PathBuf::from(&scoop).join("shims"));
+            dirs.push(PathBuf::from(&scoop).join("apps").join(pkg_name).join("current"));
+            dirs.push(PathBuf::from(&scoop).join("apps").join(pkg_name).join("current").join("bin"));
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            dirs.push(PathBuf::from(&profile).join("scoop").join("shims"));
+            dirs.push(PathBuf::from(&profile).join("scoop").join("apps").join(pkg_name).join("current"));
+            dirs.push(PathBuf::from(&profile).join("scoop").join("apps").join(pkg_name).join("current").join("bin"));
+        }
+        if let Ok(choco) = std::env::var("ChocolateyInstall") {
+            dirs.push(PathBuf::from(&choco).join("bin"));
+        }
+        if let Ok(pdata) = std::env::var("ProgramData") {
+            dirs.push(PathBuf::from(&pdata).join("chocolatey").join("bin"));
+            dirs.push(PathBuf::from(&pdata).join("scoop").join("shims"));
+        }
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Ok(pf) = std::env::var(env_key) {
+                dirs.push(PathBuf::from(&pf).join(pkg_name));
+                dirs.push(PathBuf::from(&pf).join(pkg_name).join("bin"));
+            }
+        }
+        let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+        for root in [format!("{}\\", sys_drive), "C:\\".to_string()] {
+            let r = PathBuf::from(root);
+            dirs.push(r.join(pkg_name));
+            dirs.push(r.join(pkg_name).join("bin"));
+            dirs.push(r.join("tools"));
+            dirs.push(r.join("bin"));
+        }
+        if pkg_name.eq_ignore_ascii_case("yt-dlp") {
+            dirs.extend(collect_python_scripts_dirs());
+        }
+        dirs
+    }
+}
+
+fn push_unique_candidate(out: &mut Vec<PathBuf>, seen: &mut HashSet<String>, candidate: PathBuf) {
+    if !is_usable_binary_file(&candidate) {
+        return;
+    }
+    #[cfg(windows)]
+    let key = candidate.to_string_lossy().to_ascii_lowercase();
+    #[cfg(not(windows))]
+    let key = candidate.to_string_lossy().to_string();
+    if seen.insert(key) {
+        out.push(candidate);
+    }
+}
+
+fn collect_tool_candidates(
+    override_path: Option<&str>,
+    app_data_dir: &Path,
+    local_bin_name: &str,
+    exe_names: &[&str],
+    pkg_name: &str,
+    winget_prefixes: &[&str],
+    extra_sibling_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let mut seen_files = HashSet::new();
+
+    if let Some(ov) = override_path {
+        let trimmed = ov.trim().trim_matches('"');
+        if !trimmed.is_empty() {
+            push_unique_candidate(&mut candidates, &mut seen_files, PathBuf::from(trimmed));
+        }
+    }
+
+    push_unique_candidate(
+        &mut candidates,
+        &mut seen_files,
+        app_data_dir.join("tools").join(local_bin_name),
+    );
+
+    let mut search_dirs = Vec::new();
+    let mut seen_dirs = HashSet::new();
+
+    if let Ok(cur_exe) = std::env::current_exe() {
+        if let Some(exe_dir) = cur_exe.parent() {
+            push_unique_dir(&mut search_dirs, &mut seen_dirs, exe_dir.to_path_buf());
+            push_unique_dir(&mut search_dirs, &mut seen_dirs, exe_dir.join("tools"));
+            push_unique_dir(&mut search_dirs, &mut seen_dirs, exe_dir.join("bin"));
+        }
+    }
+
+    for dir in extra_sibling_dirs {
+        push_unique_dir(&mut search_dirs, &mut seen_dirs, dir.clone());
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            push_unique_dir(&mut search_dirs, &mut seen_dirs, dir);
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        for dir in read_windows_registry_path_dirs() {
+            push_unique_dir(&mut search_dirs, &mut seen_dirs, dir);
+        }
+    }
+
+    for dir in collect_common_windows_dirs(pkg_name) {
+        push_unique_dir(&mut search_dirs, &mut seen_dirs, dir);
+    }
+
+    for dir in &search_dirs {
+        for name in exe_names {
+            push_unique_candidate(&mut candidates, &mut seen_files, dir.join(name));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let pkg_root = PathBuf::from(local).join("Microsoft").join("WinGet").join("Packages");
+            for bin in collect_winget_package_binaries(&pkg_root, winget_prefixes, exe_names) {
+                push_unique_candidate(&mut candidates, &mut seen_files, bin);
+            }
+        }
+        for bin in read_windows_app_paths(exe_names) {
+            push_unique_candidate(&mut candidates, &mut seen_files, bin);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = winget_prefixes;
+    }
+
+    candidates
+}
+
 fn find_in_path(names: &[&str]) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            push_unique_dir(&mut dirs, &mut seen, dir);
+        }
+    }
+    #[cfg(windows)]
+    {
+        for dir in read_windows_registry_path_dirs() {
+            push_unique_dir(&mut dirs, &mut seen, dir);
+        }
+    }
+    for dir in dirs {
         for name in names {
             let candidate = dir.join(name);
-            if candidate.is_file() {
+            if is_usable_binary_file(&candidate) {
                 return Some(candidate);
             }
         }
@@ -143,55 +551,122 @@ fn find_in_path(names: &[&str]) -> Option<PathBuf> {
     None
 }
 
+fn override_key(ov: Option<&str>) -> String {
+    ov.map(str::trim).unwrap_or("").to_ascii_lowercase()
+}
+
 pub fn resolve_ffmpeg_path(settings: &AppSettings, app_data_dir: &Path) -> Option<PathBuf> {
     if let Some(ref ov) = settings.ffmpeg_path_override {
-        let trimmed = ov.trim();
+        let trimmed = ov.trim().trim_matches('"');
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
-            if p.is_file() {
+            if is_usable_binary_file(&p) {
                 return Some(p);
             }
         }
     }
-    let local_bin = app_data_dir.join("tools").join("ffmpeg.exe");
-    if local_bin.is_file() {
-        return Some(local_bin);
+    let ov_key = override_key(settings.ffmpeg_path_override.as_deref());
+    if let Ok(guard) = verified_tool_cache().read() {
+        if let Some((ref k, ref cached_app_dir, ref p)) = guard.ffmpeg {
+            if *k == ov_key && cached_app_dir == app_data_dir && is_usable_binary_file(p) {
+                return Some(p.clone());
+            }
+        }
     }
-    find_in_path(&["ffmpeg.exe", "ffmpeg"])
+    #[cfg(windows)]
+    let exe_names = ["ffmpeg.exe"];
+    #[cfg(not(windows))]
+    let exe_names = ["ffmpeg", "ffmpeg.exe"];
+
+    collect_tool_candidates(
+        settings.ffmpeg_path_override.as_deref(),
+        app_data_dir,
+        "ffmpeg.exe",
+        &exe_names,
+        "ffmpeg",
+        &["ffmpeg", "gyan.ffmpeg", "btbn.ffmpeg"],
+        &[],
+    )
+    .into_iter()
+    .next()
 }
 
 pub fn resolve_ytdlp_path(settings: &AppSettings, app_data_dir: &Path) -> Option<PathBuf> {
     if let Some(ref ov) = settings.ytdlp_path_override {
-        let trimmed = ov.trim();
+        let trimmed = ov.trim().trim_matches('"');
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
-            if p.is_file() {
+            if is_usable_binary_file(&p) {
                 return Some(p);
             }
         }
     }
-    let local_bin = app_data_dir.join("tools").join("yt-dlp.exe");
-    if local_bin.is_file() {
-        return Some(local_bin);
+    let ov_key = override_key(settings.ytdlp_path_override.as_deref());
+    if let Ok(guard) = verified_tool_cache().read() {
+        if let Some((ref k, ref cached_app_dir, ref p)) = guard.ytdlp {
+            if *k == ov_key && cached_app_dir == app_data_dir && is_usable_binary_file(p) {
+                return Some(p.clone());
+            }
+        }
     }
-    find_in_path(&["yt-dlp.exe", "yt-dlp"])
+    let mut sibling_dirs = Vec::new();
+    if let Some(ref fov) = settings.ffmpeg_path_override {
+        if let Some(parent) = Path::new(fov.trim()).parent() {
+            sibling_dirs.push(parent.to_path_buf());
+        }
+    }
+    #[cfg(windows)]
+    let exe_names = ["yt-dlp.exe", "yt-dlp_x86.exe"];
+    #[cfg(not(windows))]
+    let exe_names = ["yt-dlp", "yt-dlp.exe"];
+
+    collect_tool_candidates(
+        settings.ytdlp_path_override.as_deref(),
+        app_data_dir,
+        "yt-dlp.exe",
+        &exe_names,
+        "yt-dlp",
+        &["yt-dlp", "yt_dlp"],
+        &sibling_dirs,
+    )
+    .into_iter()
+    .next()
 }
 
 pub fn resolve_streamlink_path(settings: &AppSettings, app_data_dir: &Path) -> Option<PathBuf> {
     if let Some(ref ov) = settings.streamlink_path_override {
-        let trimmed = ov.trim();
+        let trimmed = ov.trim().trim_matches('"');
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
-            if p.is_file() {
+            if is_usable_binary_file(&p) {
                 return Some(p);
             }
         }
     }
-    let local_bin = app_data_dir.join("tools").join("streamlink.exe");
-    if local_bin.is_file() {
-        return Some(local_bin);
+    let ov_key = override_key(settings.streamlink_path_override.as_deref());
+    if let Ok(guard) = verified_tool_cache().read() {
+        if let Some((ref k, ref cached_app_dir, ref p)) = guard.streamlink {
+            if *k == ov_key && cached_app_dir == app_data_dir && is_usable_binary_file(p) {
+                return Some(p.clone());
+            }
+        }
     }
-    find_in_path(&["streamlink.exe", "streamlink"])
+    #[cfg(windows)]
+    let exe_names = ["streamlink.exe"];
+    #[cfg(not(windows))]
+    let exe_names = ["streamlink", "streamlink.exe"];
+
+    collect_tool_candidates(
+        settings.streamlink_path_override.as_deref(),
+        app_data_dir,
+        "streamlink.exe",
+        &exe_names,
+        "streamlink",
+        &["streamlink"],
+        &[],
+    )
+    .into_iter()
+    .next()
 }
 
 pub fn resolve_ffprobe_path_from_ffmpeg(ffmpeg_path: &Path) -> Option<PathBuf> {
@@ -323,11 +798,11 @@ pub fn resolve_effective_proxy(settings: &AppSettings, platform: Platform) -> Op
     None
 }
 
-async fn get_binary_first_line(bin: &Path, arg: &str) -> Option<String> {
+async fn get_binary_first_line(bin: &Path, arg: &str, timeout_secs: u64) -> Option<String> {
     let mut cmd = tokio::process::Command::new(bin);
     cmd.arg(arg).kill_on_drop(true);
     apply_no_window_tokio(&mut cmd);
-    let output = tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output())
+    let output = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), cmd.output())
         .await
         .ok()?
         .ok()?;
@@ -335,7 +810,41 @@ async fn get_binary_first_line(bin: &Path, arg: &str) -> Option<String> {
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    text.lines().next().map(|s| s.trim().to_string())
+    let line = text.lines().next().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if line.is_some() {
+        return line;
+    }
+    let err_text = String::from_utf8_lossy(&output.stderr);
+    err_text.lines().next().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+async fn resolve_and_verify_tool(
+    tool_label: &str,
+    candidates: Vec<PathBuf>,
+    arg: &str,
+    timeout_secs: u64,
+) -> (Option<PathBuf>, Option<String>) {
+    let mut first_found: Option<PathBuf> = None;
+    for candidate in candidates.into_iter().take(8) {
+        if first_found.is_none() {
+            first_found = Some(candidate.clone());
+        }
+        if let Some(ver) = get_binary_first_line(&candidate, arg, timeout_secs).await {
+            crate::logger::info(&format!(
+                "Tool '{}' ready: {} ({})",
+                tool_label,
+                candidate.display(),
+                ver
+            ));
+            return (Some(candidate), Some(ver));
+        }
+        crate::logger::warn(&format!(
+            "Tool '{}' candidate failed version check: {}",
+            tool_label,
+            candidate.display()
+        ));
+    }
+    (first_found, None)
 }
 
 pub fn query_disk_space(save_dir: &str) -> (u64, u64) {
@@ -450,33 +959,108 @@ pub fn format_bytes_gb(bytes: u64) -> String {
 }
 
 pub async fn check_engine_status(settings: &AppSettings, app_data_dir: &Path) -> EngineStatus {
-    let ffmpeg_path = resolve_ffmpeg_path(settings, app_data_dir);
-    let ytdlp_path = resolve_ytdlp_path(settings, app_data_dir);
-    let streamlink_path = resolve_streamlink_path(settings, app_data_dir);
+    #[cfg(windows)]
+    let (ffmpeg_names, ytdlp_names, streamlink_names) = (
+        ["ffmpeg.exe"].as_slice(),
+        ["yt-dlp.exe", "yt-dlp_x86.exe"].as_slice(),
+        ["streamlink.exe"].as_slice(),
+    );
+    #[cfg(not(windows))]
+    let (ffmpeg_names, ytdlp_names, streamlink_names) = (
+        ["ffmpeg", "ffmpeg.exe"].as_slice(),
+        ["yt-dlp", "yt-dlp.exe"].as_slice(),
+        ["streamlink", "streamlink.exe"].as_slice(),
+    );
 
-    let ffmpeg_version = match &ffmpeg_path {
-        Some(p) => get_binary_first_line(p, "-version").await,
-        None => None,
-    };
+    let ffmpeg_candidates = collect_tool_candidates(
+        settings.ffmpeg_path_override.as_deref(),
+        app_data_dir,
+        "ffmpeg.exe",
+        ffmpeg_names,
+        "ffmpeg",
+        &["ffmpeg", "gyan.ffmpeg", "btbn.ffmpeg"],
+        &[],
+    );
+    let mut sibling_dirs: Vec<PathBuf> = Vec::new();
+    for p in &ffmpeg_candidates {
+        if let Some(parent) = p.parent() {
+            if !sibling_dirs.iter().any(|d| d == parent) {
+                sibling_dirs.push(parent.to_path_buf());
+            }
+        }
+    }
+    let ytdlp_candidates = collect_tool_candidates(
+        settings.ytdlp_path_override.as_deref(),
+        app_data_dir,
+        "yt-dlp.exe",
+        ytdlp_names,
+        "yt-dlp",
+        &["yt-dlp", "yt_dlp"],
+        &sibling_dirs,
+    );
+    let streamlink_candidates = collect_tool_candidates(
+        settings.streamlink_path_override.as_deref(),
+        app_data_dir,
+        "streamlink.exe",
+        streamlink_names,
+        "streamlink",
+        &["streamlink"],
+        &sibling_dirs,
+    );
 
-    let ytdlp_version = match &ytdlp_path {
-        Some(p) => get_binary_first_line(p, "--version").await,
-        None => None,
-    };
+    let save_dir_owned = settings.save_dir.clone();
+    let (
+        (ffmpeg_path, ffmpeg_version),
+        (ytdlp_path, ytdlp_version),
+        (streamlink_path, streamlink_version),
+        (disk_free_bytes, disk_total_bytes),
+        save_dir_used_bytes,
+    ) = tokio::join!(
+        resolve_and_verify_tool("ffmpeg", ffmpeg_candidates, "-version", 10),
+        resolve_and_verify_tool("yt-dlp", ytdlp_candidates, "--version", 15),
+        resolve_and_verify_tool("streamlink", streamlink_candidates, "--version", 15),
+        query_disk_space_async(&save_dir_owned),
+        query_save_dir_video_bytes_async(&save_dir_owned),
+    );
 
-    let streamlink_version = match &streamlink_path {
-        Some(p) => get_binary_first_line(p, "--version").await,
-        None => None,
-    };
+    if let Ok(mut guard) = verified_tool_cache().write() {
+        let app_dir_buf = app_data_dir.to_path_buf();
+        guard.ffmpeg = ffmpeg_path
+            .as_ref()
+            .filter(|_| ffmpeg_version.is_some())
+            .map(|p| {
+                (
+                    override_key(settings.ffmpeg_path_override.as_deref()),
+                    app_dir_buf.clone(),
+                    p.clone(),
+                )
+            });
+        guard.ytdlp = ytdlp_path
+            .as_ref()
+            .filter(|_| ytdlp_version.is_some())
+            .map(|p| {
+                (
+                    override_key(settings.ytdlp_path_override.as_deref()),
+                    app_dir_buf.clone(),
+                    p.clone(),
+                )
+            });
+        guard.streamlink = streamlink_path
+            .as_ref()
+            .filter(|_| streamlink_version.is_some())
+            .map(|p| {
+                (
+                    override_key(settings.streamlink_path_override.as_deref()),
+                    app_dir_buf,
+                    p.clone(),
+                )
+            });
+    }
 
     let ffprobe_available = ffmpeg_path
         .as_ref()
         .and_then(|p| resolve_ffprobe_path_from_ffmpeg(p))
         .is_some();
-
-    let save_dir_owned = settings.save_dir.clone();
-    let (disk_free_bytes, disk_total_bytes) = query_disk_space_async(&save_dir_owned).await;
-    let save_dir_used_bytes = query_save_dir_video_bytes_async(&save_dir_owned).await;
 
     EngineStatus {
         ffmpeg_available: ffmpeg_path.is_some() && ffmpeg_version.is_some(),
@@ -641,7 +1225,7 @@ pub async fn download_or_update_ytdlp(
         let _ = tokio::fs::remove_file(&bak_exe).await;
     }
 
-    let ver = get_binary_first_line(&target_exe, "--version")
+    let ver = get_binary_first_line(&target_exe, "--version", 15)
         .await
         .ok_or_else(|| "Đã tải xong nhưng không chạy kiểm tra được yt-dlp.exe".to_string())?;
 
@@ -832,7 +1416,7 @@ pub async fn download_or_update_ffmpeg(
 
     let _ = tokio::fs::remove_dir_all(&extract_dir).await;
 
-    let ver = get_binary_first_line(&target_ffmpeg, "-version")
+    let ver = get_binary_first_line(&target_ffmpeg, "-version", 10)
         .await
         .ok_or_else(|| "Đã tải FFmpeg xong nhưng không chạy kiểm tra được ffmpeg.exe".to_string())?;
 
@@ -1265,6 +1849,56 @@ mod tests {
             Some("socks5h://127.0.0.1:1080".to_string())
         );
         assert_eq!(parse_windows_proxy_server("   "), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn expand_windows_env_vars_expands_case_insensitively() {
+        std::env::set_var("STREAMVAULT_TEST_VAR", r"C:\Tools\Ytdlp");
+        assert_eq!(
+            expand_windows_env_vars(r"%streamvault_test_var%\bin;%UNSET_SV_VAR%"),
+            r"C:\Tools\Ytdlp\bin;%UNSET_SV_VAR%"
+        );
+        std::env::remove_var("STREAMVAULT_TEST_VAR");
+    }
+
+    #[test]
+    fn collect_tool_candidates_skips_zero_byte_files_and_picks_valid_sibling() {
+        let base = std::env::temp_dir().join(format!(
+            "streamvault_tool_cand_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let app_tools = base.join("app").join("tools");
+        let sibling = base.join("sibling");
+        std::fs::create_dir_all(&app_tools).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+
+        // 0-byte corrupt stub in app/tools must be ignored
+        let empty_stub = app_tools.join("yt-dlp.exe");
+        std::fs::write(&empty_stub, b"").unwrap();
+        // Valid binary in sibling dir
+        let valid_bin = sibling.join("yt-dlp.exe");
+        std::fs::write(&valid_bin, b"MZ-dummy-exe").unwrap();
+
+        let candidates = collect_tool_candidates(
+            None,
+            &base.join("app"),
+            "yt-dlp.exe",
+            &["yt-dlp.exe"],
+            "yt-dlp",
+            &["yt-dlp"],
+            std::slice::from_ref(&sibling),
+        );
+        assert!(
+            !candidates.iter().any(|p| p == &empty_stub),
+            "0-byte file must be skipped"
+        );
+        assert!(
+            candidates.iter().any(|p| p == &valid_bin),
+            "valid sibling binary must be discovered"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
