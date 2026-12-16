@@ -64,6 +64,29 @@ import type {
   TrimSegment,
 } from "../types";
 
+const EDITOR_OUTPUT_DIR_STORAGE_KEY = "streamvault.editor.outputDir";
+
+function readSavedEditorOutputDir(): string {
+  try {
+    return (window.localStorage.getItem(EDITOR_OUTPUT_DIR_STORAGE_KEY) ?? "").trim();
+  } catch {
+    return "";
+  }
+}
+
+function writeSavedEditorOutputDir(dir: string): void {
+  try {
+    const trimmed = dir.trim();
+    if (trimmed) {
+      window.localStorage.setItem(EDITOR_OUTPUT_DIR_STORAGE_KEY, trimmed);
+    } else {
+      window.localStorage.removeItem(EDITOR_OUTPUT_DIR_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
 interface VideoEditorViewProps {
   isActive: boolean;
   recordings: RecordingEntry[];
@@ -185,9 +208,15 @@ export const VideoEditorView = memo(function VideoEditorView({
   const [logoOpacity, setLogoOpacity] = useState(0.85);
 
   // Export options & progress
-  const [frameAccurate, setFrameAccurate] = useState(false);
+  const [frameAccurate, setFrameAccurate] = useState(true);
   const [quality, setQuality] = useState<ExportQuality>("balanced");
-  const [outputDir, setOutputDir] = useState(() => defaultEditedDir(saveDir));
+  const [outputDirCustom, setOutputDirCustom] = useState<boolean>(
+    () => readSavedEditorOutputDir().length > 0
+  );
+  const [outputDir, setOutputDir] = useState(() => {
+    const saved = readSavedEditorOutputDir();
+    return saved || defaultEditedDir(saveDir);
+  });
   const [outputFileName, setOutputFileName] = useState("video_chinh_sua");
   const [outputNameTouched, setOutputNameTouched] = useState(false);
   const [addToLibrary, setAddToLibrary] = useState(true);
@@ -200,8 +229,10 @@ export const VideoEditorView = memo(function VideoEditorView({
   );
 
   useEffect(() => {
-    setOutputDir((prev) => (prev ? prev : defaultEditedDir(saveDir)));
-  }, [saveDir]);
+    if (!outputDirCustom) {
+      setOutputDir(defaultEditedDir(saveDir));
+    }
+  }, [saveDir, outputDirCustom]);
 
   useEffect(() => {
     let mounted = true;
@@ -680,8 +711,12 @@ export const VideoEditorView = memo(function VideoEditorView({
         durationSecs: info.durationSecs,
         width: info.width,
         height: info.height,
+        fps: info.fps,
         hasAudio: info.hasAudio,
         vcodec: info.vcodec,
+        acodec: info.acodec,
+        audioSampleRate: info.audioSampleRate,
+        audioChannels: info.audioChannels,
         fileSizeBytes: info.fileSizeBytes,
         segments: [{ startSecs: 0, endSecs: info.durationSecs }],
         historyPast: [],
@@ -760,7 +795,10 @@ export const VideoEditorView = memo(function VideoEditorView({
     const codec = (activeClip.vcodec ?? "").toLowerCase();
     const isH264 = codec === "h264" || codec === "avc1";
     const isHeavy = !isH264 || activeClip.width > 1920 || activeClip.height > 1080;
-    if (!isHeavy) return;
+    const isTooLongForAutoProxy =
+      activeClip.durationSecs > 1800 ||
+      activeClip.fileSizeBytes > 4 * 1024 * 1024 * 1024;
+    if (!isHeavy || isTooLongForAutoProxy) return;
 
     autoProxyTriedRef.current.add(activeClip.uid);
     void enableProxyForClip(activeClip, true);
@@ -840,6 +878,22 @@ export const VideoEditorView = memo(function VideoEditorView({
     }
   };
 
+  const applyCustomOutputDir = useCallback(
+    (rawPath: string) => {
+      const cleaned = rawPath.trim().replace(/^["']+|["']+$/g, "").trim();
+      if (!cleaned) {
+        setOutputDirCustom(false);
+        setOutputDir(defaultEditedDir(saveDir));
+        writeSavedEditorOutputDir("");
+        return;
+      }
+      setOutputDirCustom(true);
+      setOutputDir(cleaned);
+      writeSavedEditorOutputDir(cleaned);
+    },
+    [saveDir]
+  );
+
   const handlePickOutputDir = async () => {
     try {
       const selected = await openDialog({
@@ -848,8 +902,14 @@ export const VideoEditorView = memo(function VideoEditorView({
         defaultPath: outputDir || saveDir,
         title: "Chọn thư mục lưu video sau chỉnh sửa",
       });
-      if (typeof selected === "string") {
-        setOutputDir(selected);
+      const picked =
+        typeof selected === "string"
+          ? selected
+          : Array.isArray(selected) && typeof selected[0] === "string"
+            ? selected[0]
+            : null;
+      if (picked) {
+        applyCustomOutputDir(picked);
       }
     } catch (err) {
       setEditorError(typeof err === "string" ? err : String(err));
@@ -1149,7 +1209,7 @@ export const VideoEditorView = memo(function VideoEditorView({
         e.preventDefault();
         setTimelineZoom((z) => {
           const next = e.deltaY < 0 ? z * 1.25 : z / 1.25;
-          return clamp(Number(next.toFixed(1)), 1, 20);
+          return clamp(Number(next.toFixed(1)), 1, 120);
         });
       }
     };
@@ -1203,7 +1263,11 @@ export const VideoEditorView = memo(function VideoEditorView({
         c.width === f.width &&
         c.height === f.height &&
         c.vcodec === f.vcodec &&
-        c.hasAudio === f.hasAudio
+        c.hasAudio === f.hasAudio &&
+        c.acodec === f.acodec &&
+        c.audioSampleRate === f.audioSampleRate &&
+        c.audioChannels === f.audioChannels &&
+        Math.abs(c.fps - f.fps) <= 0.5
     );
   }, [clips]);
 
@@ -1211,9 +1275,19 @@ export const VideoEditorView = memo(function VideoEditorView({
   const logoActive = logoEnabled && logoInfo !== null;
   const cropActive = cropPreset !== "original";
 
+  const totalSegments = clips.reduce((sum, c) => sum + Math.max(1, c.segments.length), 0);
+  const hasMultiSegmentTrim =
+    totalSegments > 1 &&
+    clips.some((c) =>
+      c.segments.some(
+        (s) => s.startSecs > 0.05 || s.endSecs < c.durationSecs - 0.1
+      )
+    );
+
   const willUseFastCopy =
     clips.length > 0 &&
     !frameAccurate &&
+    !hasMultiSegmentTrim &&
     !cropActive &&
     rotateDeg % 360 === 0 &&
     !flipH &&
@@ -1324,7 +1398,7 @@ export const VideoEditorView = memo(function VideoEditorView({
 
   const rulerTicks = useMemo(() => {
     const dur = activeClip?.durationSecs ?? 0;
-    const count = Math.min(24, Math.max(6, Math.round(6 * timelineZoom)));
+    const count = Math.min(120, Math.max(6, Math.round(6 * timelineZoom)));
     return Array.from({ length: count + 1 }, (_, i) => {
       const pct = (i / count) * 100;
       const secs = (i / count) * dur;
@@ -1436,15 +1510,23 @@ export const VideoEditorView = memo(function VideoEditorView({
         <div className="shrink-0 rounded-xl bg-emerald-500/12 border border-emerald-500/30 px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap">
           <div className="flex items-center gap-2.5 text-xs">
             <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-            <div>
-              <span className="font-semibold text-emerald-200">
-                Xuất thành công:{" "}
-              </span>
-              <span className="text-emerald-300/90 font-mono">
-                {exportResult.fileName} • {formatDuration(exportResult.durationSecs)} •{" "}
-                {formatBytes(exportResult.fileSizeBytes)}
-                {exportResult.resolution ? ` • ${exportResult.resolution}` : ""}
-              </span>
+            <div className="min-w-0">
+              <div>
+                <span className="font-semibold text-emerald-200">
+                  Xuất thành công:{" "}
+                </span>
+                <span className="text-emerald-300/90 font-mono">
+                  {exportResult.fileName} • {formatDuration(exportResult.durationSecs)} •{" "}
+                  {formatBytes(exportResult.fileSizeBytes)}
+                  {exportResult.resolution ? ` • ${exportResult.resolution}` : ""}
+                </span>
+              </div>
+              <div
+                className="text-[11px] text-emerald-200/75 font-mono truncate max-w-[680px]"
+                title={exportResult.outputPath}
+              >
+                {exportResult.outputPath}
+              </div>
             </div>
           </div>
 
@@ -1734,8 +1816,17 @@ export const VideoEditorView = memo(function VideoEditorView({
                     ref={videoRef}
                     key={activeMediaToken ?? activeClip.token}
                     src={`http://127.0.0.1:${previewPort}/editor-media/${encodeURIComponent(activeMediaToken ?? "")}`}
-                    preload="auto"
+                    preload="metadata"
                     playsInline
+                    onLoadedMetadata={(e) => {
+                      const target = currentTimeRef.current;
+                      if (
+                        target > 0.05 &&
+                        Math.abs(e.currentTarget.currentTime - target) > 0.1
+                      ) {
+                        e.currentTarget.currentTime = target;
+                      }
+                    }}
                     onTimeUpdate={(e) => {
                       if (!scrubbingRef.current && e.currentTarget.paused) {
                         paintPlayheadDom(
@@ -2434,14 +2525,37 @@ export const VideoEditorView = memo(function VideoEditorView({
                 </div>
 
                 <div>
-                  <label className="block text-[11px] text-zinc-400 mb-1">
-                    Thư mục lưu
-                  </label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-[11px] text-zinc-400">
+                      Thư mục lưu
+                    </label>
+                    {outputDirCustom && (
+                      <button
+                        type="button"
+                        onClick={() => applyCustomOutputDir("")}
+                        className="text-[10px] text-teal-400 hover:text-teal-300 cursor-pointer"
+                        title="Quay lại thư mục mặc định theo Cài đặt"
+                      >
+                        Về mặc định
+                      </button>
+                    )}
+                  </div>
                   <div className="flex gap-1.5">
                     <input
                       type="text"
                       value={outputDir}
-                      onChange={(e) => setOutputDir(e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setOutputDir(val);
+                        const cleaned = val.trim().replace(/^["']+|["']+$/g, "").trim();
+                        if (cleaned) {
+                          setOutputDirCustom(true);
+                          writeSavedEditorOutputDir(cleaned);
+                        } else {
+                          setOutputDirCustom(false);
+                          writeSavedEditorOutputDir("");
+                        }
+                      }}
                       className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg sv-input text-[11px] font-mono"
                     />
                     <button
@@ -2481,7 +2595,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                       onChange={(e) => setFrameAccurate(e.target.checked)}
                       className="accent-teal-500"
                     />
-                    <span>Cắt chính xác từng khung hình (tắt Stream Copy)</span>
+                    <span>Cắt chính xác &amp; đồng bộ âm thanh (khuyên dùng)</span>
                   </label>
 
                   <label className="flex items-center gap-2 cursor-pointer">
@@ -2493,6 +2607,23 @@ export const VideoEditorView = memo(function VideoEditorView({
                     />
                     <span>Thêm vào Thư viện (gắn nhãn Đã chỉnh sửa)</span>
                   </label>
+                  {addToLibrary &&
+                    outputDirCustom &&
+                    saveDir &&
+                    !outputDir
+                      .trim()
+                      .replace(/[\\/]+$/, "")
+                      .toLowerCase()
+                      .startsWith(
+                        saveDir
+                          .trim()
+                          .replace(/[\\/]+$/, "")
+                          .toLowerCase()
+                      ) && (
+                      <p className="text-[10px] text-amber-300/90 pl-5 leading-snug">
+                        Thư viện chỉ tự động đồng bộ các video nằm trong thư mục lưu chính ({saveDir}). Thư mục xuất hiện tại nằm ngoài thư mục đó.
+                      </p>
+                    )}
 
                   <label className="flex items-center gap-2 cursor-pointer text-amber-200/90">
                     <input
@@ -2695,9 +2826,11 @@ export const VideoEditorView = memo(function VideoEditorView({
               </button>
               <button
                 type="button"
-                disabled={!activeClip || timelineZoom >= 20}
+                disabled={!activeClip || timelineZoom >= 120}
                 onClick={() =>
-                  setTimelineZoom((z) => Math.min(20, Number((z * 1.5).toFixed(1))))
+                  setTimelineZoom((z) =>
+                    Math.min(120, Number((z * 1.5).toFixed(1)))
+                  )
                 }
                 title="Phóng to timeline (hoặc Ctrl + Cuộn chuột)"
                 aria-label="Phóng to timeline"

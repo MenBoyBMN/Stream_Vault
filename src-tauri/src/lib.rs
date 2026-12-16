@@ -203,7 +203,8 @@ pub fn run() {
                 pending_approvals: Arc::new(Mutex::new(HashMap::new())),
                 declined_offline_streak: Arc::new(Mutex::new(HashMap::new())),
                 next_poll_at: Arc::new(Mutex::new(HashMap::new())),
-                probe_semaphore: Arc::new(Semaphore::new(4)),
+                probe_semaphore: Arc::new(Semaphore::new(8)),
+                fast_status_semaphore: Arc::new(Semaphore::new(16)),
                 platform_semaphores: Arc::new(Mutex::new(HashMap::new())),
                 preview_port,
                 engine_status: Arc::new(RwLock::new(EngineStatus {
@@ -221,7 +222,7 @@ pub fn run() {
                 consecutive_record_failures: Arc::new(Mutex::new(HashMap::new())),
                 library_sync_lock: Arc::new(Mutex::new(())),
                 recovery_lock: Arc::new(Mutex::new(())),
-                finalize_semaphore: Arc::new(Semaphore::new(1)),
+                finalize_semaphore: Arc::new(Semaphore::new(2)),
                 finalizing_sessions: Arc::new(Mutex::new(HashSet::new())),
                 relay_verify_in_flight: Arc::new(Mutex::new(HashSet::new())),
             });

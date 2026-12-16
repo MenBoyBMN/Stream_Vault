@@ -744,7 +744,7 @@ pub async fn approve_channel_recording(
                 pa.remove(&id);
             }
             core.update_channel_state(&id, |c| {
-                c.status = ChannelStatus::Monitoring;
+                c.status = ChannelStatus::Private;
                 c.status_detail = Some(reason.clone());
                 c.live_detected_at = None;
                 c.resolved_resolution = None;
@@ -871,7 +871,7 @@ pub async fn update_settings(
 ) -> Result<AppSettings, String> {
     settings.poll_interval_secs = settings.poll_interval_secs.clamp(15, 3600);
     settings.grace_period_secs = settings.grace_period_secs.clamp(30, 1800);
-    settings.max_concurrent_recordings = settings.max_concurrent_recordings.clamp(1, 20);
+    settings.max_concurrent_recordings = settings.max_concurrent_recordings.clamp(1, 60);
     settings.min_free_disk_gb = settings.min_free_disk_gb.clamp(1, 500);
     settings.max_folder_size_gb = settings.max_folder_size_gb.clamp(0, 100_000);
     settings.live_screenshot_interval_secs = settings.live_screenshot_interval_secs.clamp(4, 3600);
@@ -1100,8 +1100,12 @@ pub async fn probe_and_register_editor_media(
         duration_secs: probed.duration_secs,
         width: probed.width,
         height: probed.height,
+        fps: probed.fps,
         has_audio: probed.has_audio,
         vcodec: probed.vcodec,
+        acodec: probed.acodec,
+        audio_sample_rate: probed.audio_sample_rate,
+        audio_channels: probed.audio_channels,
         file_size_bytes: probed.file_size_bytes,
     })
 }
@@ -1661,7 +1665,8 @@ pub fn save_channel_groups(
 pub async fn get_active_work_status(
     core: State<'_, Arc<AppCore>>,
 ) -> Result<ActiveWorkStatus, String> {
-    let active_recordings = core.active_session_count().await;
+    let active_recordings =
+        core.active_session_count().await + core.finalizing_session_count().await;
     let active_editor_export = core.editor_export_cancel.lock().await.is_some();
     Ok(ActiveWorkStatus {
         active_recordings,

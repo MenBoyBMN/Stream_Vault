@@ -29,7 +29,7 @@ export type EnginePreference = "auto" | "ytDlp" | "streamlink" | "directFfmpeg";
 
 export type RecordMode = "auto" | "askApproval";
 
-export type ResolutionCap = "1080p" | "720p" | "480p" | "360p";
+export type ResolutionCap = "best" | "1080p" | "720p" | "480p" | "360p";
 
 export type ChannelStatus =
   | "idle"
@@ -113,8 +113,12 @@ export interface EditorMediaInfo {
   durationSecs: number;
   width: number;
   height: number;
+  fps: number;
   hasAudio: boolean;
   vcodec: string | null;
+  acodec: string | null;
+  audioSampleRate: number | null;
+  audioChannels: number | null;
   fileSizeBytes: number;
 }
 

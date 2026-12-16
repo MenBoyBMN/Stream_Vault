@@ -818,6 +818,7 @@ export function SettingsView({
               }
               className="w-full px-3 py-2 rounded-lg sv-input text-xs cursor-pointer"
             >
+              <option value="best">Cao nhất — Chất lượng gốc (4K/2K/1080p)</option>
               <option value="1080p">Tối đa 1080p (Full HD)</option>
               <option value="720p">Tối đa 720p (HD)</option>
               <option value="480p">Tối đa 480p</option>
@@ -865,12 +866,12 @@ export function SettingsView({
 
           <div>
             <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-              Số kênh quay song song tối đa (1–20)
+              Số kênh quay song song tối đa (1–60)
             </label>
             <input
               type="number"
               min={1}
-              max={20}
+              max={60}
               value={draft.maxConcurrentRecordings}
               onChange={(e) =>
                 updateDraft((p) => ({

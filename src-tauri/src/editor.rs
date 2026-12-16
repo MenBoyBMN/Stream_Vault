@@ -23,8 +23,12 @@ pub struct EditorMediaInfo {
     pub duration_secs: f64,
     pub width: u32,
     pub height: u32,
+    pub fps: f64,
     pub has_audio: bool,
     pub vcodec: Option<String>,
+    pub acodec: Option<String>,
+    pub audio_sample_rate: Option<u32>,
+    pub audio_channels: Option<u32>,
     pub file_size_bytes: u64,
 }
 
@@ -137,9 +141,52 @@ pub struct ProbedMedia {
     pub duration_secs: f64,
     pub width: u32,
     pub height: u32,
+    pub fps: f64,
     pub has_audio: bool,
     pub vcodec: Option<String>,
+    pub acodec: Option<String>,
+    pub audio_sample_rate: Option<u32>,
+    pub audio_channels: Option<u32>,
+    pub pix_fmt: Option<String>,
     pub file_size_bytes: u64,
+}
+
+fn parse_ffprobe_rate(raw: Option<&str>) -> Option<f64> {
+    let s = raw?.trim();
+    if s.is_empty() || s == "0/0" {
+        return None;
+    }
+    if let Some((num_s, den_s)) = s.split_once('/') {
+        let num: f64 = num_s.parse().ok()?;
+        let den: f64 = den_s.parse().ok()?;
+        if den > 0.0 && num > 0.0 {
+            let val = num / den;
+            if val.is_finite() && (5.0..=120.0).contains(&val) {
+                return Some(val);
+            }
+        }
+        return None;
+    }
+    let val: f64 = s.parse().ok()?;
+    if val.is_finite() && (5.0..=120.0).contains(&val) {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+fn normalize_target_fps(raw_fps: f64) -> f64 {
+    if !raw_fps.is_finite() || raw_fps < 10.0 {
+        return 30.0;
+    }
+    let clamped = raw_fps.clamp(15.0, 60.0);
+    // Snap near-standard broadcast rates to clean CFR values
+    for std_fps in [24.0, 25.0, 30.0, 50.0, 60.0] {
+        if (clamped - std_fps).abs() <= 0.35 {
+            return std_fps;
+        }
+    }
+    (clamped * 100.0).round() / 100.0
 }
 
 pub fn escape_ffmpeg_filter_path(path: &Path) -> String {
@@ -191,6 +238,14 @@ pub async fn probe_media_file(ffmpeg_path: &Path, file_path: &Path) -> Result<Pr
         .map(|m| m.len())
         .unwrap_or(0);
 
+    let probe_timeout_secs = if file_size_bytes > 10 * 1024 * 1024 * 1024 {
+        90
+    } else if file_size_bytes > 1024 * 1024 * 1024 {
+        45
+    } else {
+        15
+    };
+
     let ffprobe = resolve_ffprobe_path(ffmpeg_path);
     let mut probe_cmd = tokio::process::Command::new(&ffprobe);
     probe_cmd
@@ -205,7 +260,8 @@ pub async fn probe_media_file(ffmpeg_path: &Path, file_path: &Path) -> Result<Pr
     apply_no_window_tokio(&mut probe_cmd);
 
     if let Ok(Ok(out)) =
-        tokio::time::timeout(std::time::Duration::from_secs(15), probe_cmd.output()).await
+        tokio::time::timeout(std::time::Duration::from_secs(probe_timeout_secs), probe_cmd.output())
+            .await
     {
         if out.status.success() {
             if let Ok(json) = serde_json::from_slice::<Value>(&out.stdout) {
@@ -218,8 +274,13 @@ pub async fn probe_media_file(ffmpeg_path: &Path, file_path: &Path) -> Result<Pr
 
                 let mut width = 0u32;
                 let mut height = 0u32;
+                let mut fps = 30.0_f64;
                 let mut has_audio = false;
                 let mut vcodec = None;
+                let mut acodec = None;
+                let mut audio_sample_rate = None;
+                let mut audio_channels = None;
+                let mut pix_fmt = None;
 
                 if let Some(streams) = json.get("streams").and_then(|s| s.as_array()) {
                     for st in streams {
@@ -227,10 +288,22 @@ pub async fn probe_media_file(ffmpeg_path: &Path, file_path: &Path) -> Result<Pr
                         if codec_type == "video" && width == 0 {
                             width = st.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                             height = st.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                            fps = parse_ffprobe_rate(
+                                st.get("avg_frame_rate").and_then(|v| v.as_str()),
+                            )
+                            .or_else(|| {
+                                parse_ffprobe_rate(st.get("r_frame_rate").and_then(|v| v.as_str()))
+                            })
+                            .map(normalize_target_fps)
+                            .unwrap_or(30.0);
                             vcodec = st
                                 .get("codec_name")
                                 .and_then(|v| v.as_str())
-                                .map(|s| s.to_string());
+                                .map(|s| s.to_ascii_lowercase());
+                            pix_fmt = st
+                                .get("pix_fmt")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_ascii_lowercase());
                             if duration_secs <= 0.0 {
                                 if let Some(sd) = st
                                     .get("duration")
@@ -240,8 +313,20 @@ pub async fn probe_media_file(ffmpeg_path: &Path, file_path: &Path) -> Result<Pr
                                     duration_secs = sd;
                                 }
                             }
-                        } else if codec_type == "audio" {
+                        } else if codec_type == "audio" && !has_audio {
                             has_audio = true;
+                            acodec = st
+                                .get("codec_name")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_ascii_lowercase());
+                            audio_sample_rate = st
+                                .get("sample_rate")
+                                .and_then(|v| v.as_str())
+                                .and_then(|s| s.parse::<u32>().ok());
+                            audio_channels = st
+                                .get("channels")
+                                .and_then(|v| v.as_u64())
+                                .map(|c| c as u32);
                         }
                     }
                 }
@@ -251,8 +336,13 @@ pub async fn probe_media_file(ffmpeg_path: &Path, file_path: &Path) -> Result<Pr
                         duration_secs: duration_secs.max(0.1),
                         width,
                         height,
+                        fps,
                         has_audio,
                         vcodec,
+                        acodec,
+                        audio_sample_rate,
+                        audio_channels,
+                        pix_fmt,
                         file_size_bytes,
                     });
                 }
@@ -268,10 +358,13 @@ pub async fn probe_media_file(ffmpeg_path: &Path, file_path: &Path) -> Result<Pr
         .kill_on_drop(true);
     apply_no_window_tokio(&mut cmd);
 
-    let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
-        .await
-        .map_err(|_| "Quá thời gian đọc thông tin video.".to_string())?
-        .map_err(|e| format!("Không chạy được FFmpeg: {}", e))?;
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(probe_timeout_secs),
+        cmd.output(),
+    )
+    .await
+    .map_err(|_| "Quá thời gian đọc thông tin video.".to_string())?
+    .map_err(|e| format!("Không chạy được FFmpeg: {}", e))?;
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     static DUR_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
@@ -283,14 +376,20 @@ pub async fn probe_media_file(ffmpeg_path: &Path, file_path: &Path) -> Result<Pr
         Regex::new(r"Video:\s*([a-zA-Z0-9_]+).*?(\d{2,5})x(\d{2,5})").expect("valid regex")
     });
 
-    let duration_secs = dur_re
+    let duration_opt = dur_re
         .captures(&stderr)
         .and_then(|c| c.get(1))
-        .and_then(|m| parse_hms_duration(m.as_str()))
-        .unwrap_or(1.0);
+        .and_then(|m| parse_hms_duration(m.as_str()));
 
-    let (vcodec, width, height) = res_re
-        .captures(&stderr)
+    let res_caps = res_re.captures(&stderr);
+    if duration_opt.is_none() && res_caps.is_none() {
+        return Err(
+            "Không đọc được thông tin video (file có thể bị hỏng hoặc chưa hoàn tất).".to_string(),
+        );
+    }
+
+    let duration_secs = duration_opt.unwrap_or(1.0);
+    let (vcodec, width, height) = res_caps
         .map(|c| {
             let vc = c.get(1).map(|m| m.as_str().to_lowercase());
             let w = c
@@ -311,8 +410,13 @@ pub async fn probe_media_file(ffmpeg_path: &Path, file_path: &Path) -> Result<Pr
         duration_secs: duration_secs.max(0.1),
         width,
         height,
+        fps: 30.0,
         has_audio,
         vcodec,
+        acodec: None,
+        audio_sample_rate: None,
+        audio_channels: None,
+        pix_fmt: None,
         file_size_bytes,
     })
 }
@@ -368,11 +472,13 @@ fn sanitize_hex_color(raw: &str) -> String {
 
 fn build_unique_output_path(dir: &Path, raw_name: &str) -> PathBuf {
     let base_input = raw_name.trim();
-    let without_ext = if base_input.to_lowercase().ends_with(".mp4") {
-        &base_input[..base_input.len() - 4]
-    } else {
-        base_input
-    };
+    let without_ext =
+        if base_input.len() >= 4 && base_input[base_input.len() - 4..].eq_ignore_ascii_case(".mp4")
+        {
+            &base_input[..base_input.len() - 4]
+        } else {
+            base_input
+        };
     let clean_stem = sanitize_filename_segment(if without_ext.is_empty() {
         "edited_video"
     } else {
@@ -398,7 +504,14 @@ struct FlatSegment {
     file_path: PathBuf,
     start_secs: f64,
     duration_secs: f64,
+    source_duration_secs: f64,
     has_audio: bool,
+}
+
+impl FlatSegment {
+    fn is_trimmed(&self) -> bool {
+        self.start_secs > 0.05 || (self.start_secs + self.duration_secs) < (self.source_duration_secs - 0.1)
+    }
 }
 
 struct FfmpegProgressContext<'a> {
@@ -453,6 +566,21 @@ async fn run_ffmpeg_with_progress(
     let mut out_reader = stdout.map(|s| BufReader::new(s).lines());
     let mut cancelled = false;
     let total_us = (expected_secs.max(0.2) * 1_000_000.0).max(1.0);
+    let mut last_emit_at = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
+    let mut last_emit_pct = -1.0_f64;
+
+    let mut maybe_emit = |pct: f64| {
+        let now_inst = std::time::Instant::now();
+        if (pct - last_emit_pct).abs() >= 1.0
+            || now_inst.duration_since(last_emit_at) >= std::time::Duration::from_millis(200)
+        {
+            last_emit_pct = pct;
+            last_emit_at = now_inst;
+            emit_progress(app, job_id, pct, status_text, mode_label);
+        }
+    };
 
     loop {
         if let Some(ref mut rx) = cancel_rx {
@@ -475,7 +603,7 @@ async fn run_ffmpeg_with_progress(
                         match res {
                             Ok(Some(line)) => {
                                 if let Some(pct) = parse_progress_line(&line, total_us) {
-                                    emit_progress(app, job_id, pct, status_text, mode_label);
+                                    maybe_emit(pct);
                                 }
                             }
                             _ => break,
@@ -487,7 +615,7 @@ async fn run_ffmpeg_with_progress(
                 match reader.next_line().await {
                     Ok(Some(line)) => {
                         if let Some(pct) = parse_progress_line(&line, total_us) {
-                            emit_progress(app, job_id, pct, status_text, mode_label);
+                            maybe_emit(pct);
                         }
                     }
                     _ => break,
@@ -527,11 +655,6 @@ fn parse_progress_line(line: &str, total_us: f64) -> Option<f64> {
     let trimmed = line.trim();
     if let Some(val) = trimmed.strip_prefix("out_time_us=") {
         if let Ok(us) = val.parse::<f64>() {
-            return Some(((us / total_us) * 100.0).clamp(0.0, 99.0));
-        }
-    } else if let Some(val) = trimmed.strip_prefix("out_time_ms=") {
-        if let Ok(us) = val.parse::<f64>() {
-            // Note: FFmpeg's -progress `out_time_ms` is actually in microseconds
             return Some(((us / total_us) * 100.0).clamp(0.0, 99.0));
         }
     }
@@ -657,6 +780,11 @@ pub async fn create_preview_proxy_file(
         }
     }
 
+    let source_has_audio = probe_media_file(ffmpeg_path, source_path)
+        .await
+        .map(|p| p.has_audio)
+        .unwrap_or(true);
+
     let tmp_path = base_dir.join(format!("proxy_{:016x}_{}.tmp.mp4", hash, Uuid::new_v4()));
     let mut cmd = tokio::process::Command::new(ffmpeg_path);
     cmd.args([
@@ -688,17 +816,22 @@ pub async fn create_preview_proxy_file(
         "0",
         "-pix_fmt",
         "yuv420p",
-        "-af",
-        "aresample=async=1",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "128k",
-        "-movflags",
-        "+faststart",
-    ])
-    .arg(&tmp_path)
-    .kill_on_drop(true);
+    ]);
+    if source_has_audio {
+        cmd.args([
+            "-af",
+            "aresample=async=1",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+        ]);
+    } else {
+        cmd.arg("-an");
+    }
+    cmd.args(["-movflags", "+faststart"])
+        .arg(&tmp_path)
+        .kill_on_drop(true);
     apply_no_window_tokio(&mut cmd);
 
     let out = cmd
@@ -729,7 +862,7 @@ pub async fn run_editor_export(
     save_dir: &str,
     req: &EditorExportRequest,
     app: Option<&AppHandle>,
-    mut cancel_rx: Option<&mut watch::Receiver<bool>>,
+    cancel_rx: Option<&mut watch::Receiver<bool>>,
     active_write_paths: Option<&Arc<RwLock<HashSet<String>>>>,
 ) -> Result<EditorExportResult, String> {
     if req.clips.is_empty() {
@@ -774,6 +907,7 @@ pub async fn run_editor_export(
                     file_path: PathBuf::from(&clip.file_path),
                     start_secs: start,
                     duration_secs: dur,
+                    source_duration_secs: info.duration_secs,
                     has_audio: info.has_audio,
                 });
             }
@@ -791,12 +925,35 @@ pub async fn run_editor_export(
     let first_info = probed_cache
         .get(&req.clips[0].file_path)
         .ok_or_else(|| "Thiếu thông tin video đầu tiên.".to_string())?;
+    let multi_clip = probed_cache.len() > 1;
     let all_same_format = probed_cache.values().all(|m| {
         m.width == first_info.width
             && m.height == first_info.height
             && m.vcodec == first_info.vcodec
+            && m.pix_fmt == first_info.pix_fmt
             && m.has_audio == first_info.has_audio
+            && (!multi_clip
+                || !m.has_audio
+                || (m.acodec.is_some() && m.audio_sample_rate.is_some()))
+            && m.acodec == first_info.acodec
+            && m.audio_sample_rate == first_info.audio_sample_rate
+            && m.audio_channels == first_info.audio_channels
+            && (m.fps - first_info.fps).abs() <= 0.5
     });
+
+    let total_estimated_bytes: u64 = flat_segments
+        .iter()
+        .map(|seg| {
+            let src_bytes = probed_cache
+                .get(&seg.file_path.to_string_lossy().to_string())
+                .map(|p| p.file_size_bytes)
+                .unwrap_or(0);
+            let frac = (seg.duration_secs / seg.source_duration_secs.max(0.1)).clamp(0.0, 1.0);
+            ((src_bytes as f64) * frac).round() as u64
+        })
+        .sum();
+    let use_faststart =
+        expected_output_secs <= 3600.0 && total_estimated_bytes <= 2 * 1024 * 1024 * 1024;
 
     let text_active = req
         .text_overlay
@@ -809,7 +966,14 @@ pub async fn run_editor_export(
         .map(|l| l.enabled && Path::new(&l.image_path).is_file())
         .unwrap_or(false);
 
+    // Multi-segment stream-copy with non-keyframe trims causes severe A/V desync when
+    // concatenating parts (video snaps to GOP keyframes while audio cuts at exact timestamps).
+    // Only allow fast-copy on multi-segment exports when concatenating full, untrimmed clips.
+    let has_multi_segment_trim =
+        flat_segments.len() > 1 && flat_segments.iter().any(FlatSegment::is_trimmed);
+
     let can_fast_copy = !req.frame_accurate
+        && !has_multi_segment_trim
         && req.crop.is_none()
         && req.rotate_deg.is_multiple_of(360)
         && !req.flip_h
@@ -822,7 +986,11 @@ pub async fn run_editor_export(
         && all_same_format;
 
     // 3. Prepare output path & temp dir
-    let out_dir = match req.output_dir.as_deref().map(str::trim) {
+    let out_dir = match req
+        .output_dir
+        .as_deref()
+        .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'').trim())
+    {
         Some(d) if !d.is_empty() => PathBuf::from(d),
         _ => PathBuf::from(save_dir).join("Edited"),
     };
@@ -833,6 +1001,12 @@ pub async fn run_editor_export(
     let out_path = build_unique_output_path(&out_dir, &req.output_file_name);
     let _write_guard = active_write_paths.map(|set| ActiveWriteGuard::new(Arc::clone(set), &[&out_path]));
     let job_id = Uuid::new_v4().to_string();
+    let out_stem = out_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("edited");
+    let tmp_out_path = out_dir.join(format!(".{}.{}.tmp.mp4", out_stem, &job_id[..8]));
+    let _ = tokio::fs::remove_file(&tmp_out_path).await;
     let tmp_dir = PathBuf::from(save_dir).join(".tmp_editor").join(&job_id);
     tokio::fs::create_dir_all(&tmp_dir)
         .await
@@ -854,25 +1028,39 @@ pub async fn run_editor_export(
     let exec_result: Result<(), String> = if can_fast_copy {
         if flat_segments.len() == 1 {
             let seg = &flat_segments[0];
-            let args = vec![
-                "-y".to_string(),
-                "-ss".to_string(),
-                format!("{:.3}", seg.start_secs),
-                "-t".to_string(),
-                format!("{:.3}", seg.duration_secs),
-                "-i".to_string(),
-                seg.file_path.to_string_lossy().to_string(),
+            let mut args = vec!["-y".to_string()];
+            if seg.start_secs > 0.05 {
+                args.push("-ss".to_string());
+                args.push(format!("{:.3}", seg.start_secs));
+            }
+            args.push("-i".to_string());
+            args.push(seg.file_path.to_string_lossy().to_string());
+            if seg.is_trimmed() {
+                // Place -t AFTER -i as an output option so video and audio stop cleanly together.
+                args.push("-t".to_string());
+                args.push(format!("{:.3}", seg.duration_secs));
+            }
+            args.extend([
+                "-map".to_string(),
+                "0:v:0".to_string(),
+                "-map".to_string(),
+                "0:a:0?".to_string(),
                 "-c".to_string(),
                 "copy".to_string(),
                 "-avoid_negative_ts".to_string(),
                 "make_zero".to_string(),
-                "-movflags".to_string(),
-                "+faststart".to_string(),
+                "-max_muxing_queue_size".to_string(),
+                "4096".to_string(),
+            ]);
+            if use_faststart {
+                args.extend(["-movflags".to_string(), "+faststart".to_string()]);
+            }
+            args.extend([
                 "-progress".to_string(),
                 "pipe:1".to_string(),
                 "-nostats".to_string(),
-                out_path.to_string_lossy().to_string(),
-            ];
+                tmp_out_path.to_string_lossy().to_string(),
+            ]);
             run_ffmpeg_with_progress(
                 ffmpeg_path,
                 &args,
@@ -887,59 +1075,10 @@ pub async fn run_editor_export(
             )
             .await
         } else {
+            // Pure full-clip concatenation (no trimmed segments): concat source files directly.
             let mut concat_lines = Vec::new();
-            let total_parts = flat_segments.len();
-            for (idx, seg) in flat_segments.iter().enumerate() {
-                if let Some(ref rx) = cancel_rx {
-                    if *rx.borrow() {
-                        return cleanup_and_err(&tmp_dir, &out_path, "Đã hủy xuất video.".to_string()).await;
-                    }
-                }
-                let part_path = tmp_dir.join(format!("part_{:03}.mp4", idx));
-                let args = vec![
-                    "-y".to_string(),
-                    "-ss".to_string(),
-                    format!("{:.3}", seg.start_secs),
-                    "-t".to_string(),
-                    format!("{:.3}", seg.duration_secs),
-                    "-i".to_string(),
-                    seg.file_path.to_string_lossy().to_string(),
-                    "-c".to_string(),
-                    "copy".to_string(),
-                    "-avoid_negative_ts".to_string(),
-                    "make_zero".to_string(),
-                    "-progress".to_string(),
-                    "pipe:1".to_string(),
-                    "-nostats".to_string(),
-                    part_path.to_string_lossy().to_string(),
-                ];
-                let pct = ((idx as f64) / (total_parts as f64 + 1.0)) * 90.0;
-                emit_progress(
-                    app,
-                    &job_id,
-                    pct,
-                    &format!("Đang tách đoạn {}/{}...", idx + 1, total_parts),
-                    mode_label,
-                );
-                if let Err(e) = run_ffmpeg_with_progress(
-                    ffmpeg_path,
-                    &args,
-                    FfmpegProgressContext {
-                        expected_secs: seg.duration_secs,
-                        job_id: &job_id,
-                        mode_label,
-                        status_text: &format!("Đang tách đoạn {}/{}...", idx + 1, total_parts),
-                        app: None,
-                    },
-                    cancel_rx.as_deref_mut(),
-                )
-                .await
-                {
-                    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-                    let _ = tokio::fs::remove_file(&out_path).await;
-                    return Err(e);
-                }
-                let escaped = part_path.to_string_lossy().replace('\'', "'\\''");
+            for seg in &flat_segments {
+                let escaped = seg.file_path.to_string_lossy().replace('\'', "'\\''");
                 concat_lines.push(format!("file '{}'", escaped));
             }
 
@@ -949,7 +1088,7 @@ pub async fn run_editor_export(
                 return Err(format!("Không tạo được danh sách ghép: {}", e));
             }
 
-            let args = vec![
+            let mut args = vec![
                 "-y".to_string(),
                 "-f".to_string(),
                 "concat".to_string(),
@@ -957,16 +1096,27 @@ pub async fn run_editor_export(
                 "0".to_string(),
                 "-i".to_string(),
                 concat_txt.to_string_lossy().to_string(),
+                "-map".to_string(),
+                "0:v:0".to_string(),
+                "-map".to_string(),
+                "0:a:0?".to_string(),
                 "-c".to_string(),
                 "copy".to_string(),
-                "-movflags".to_string(),
-                "+faststart".to_string(),
+                "-avoid_negative_ts".to_string(),
+                "make_zero".to_string(),
+                "-max_muxing_queue_size".to_string(),
+                "4096".to_string(),
+            ];
+            if use_faststart {
+                args.extend(["-movflags".to_string(), "+faststart".to_string()]);
+            }
+            args.extend([
                 "-progress".to_string(),
                 "pipe:1".to_string(),
                 "-nostats".to_string(),
-                out_path.to_string_lossy().to_string(),
-            ];
-            emit_progress(app, &job_id, 90.0, "Đang ghép các đoạn thành MP4...", mode_label);
+                tmp_out_path.to_string_lossy().to_string(),
+            ]);
+            emit_progress(app, &job_id, 20.0, "Đang ghép các đoạn thành MP4...", mode_label);
             run_ffmpeg_with_progress(
                 ffmpeg_path,
                 &args,
@@ -982,16 +1132,22 @@ pub async fn run_editor_export(
             .await
         }
     } else {
-        // Re-encode pipeline via filter_complex
+        // Re-encode pipeline via filter_complex with CFR normalization and async audio resampling
+        // so VFR livestreams, timestamp gaps, and multi-segment cuts stay strictly A/V synced.
         let base_w = ((first_info.width.max(320) / 2) * 2).max(320);
         let base_h = ((first_info.height.max(240) / 2) * 2).max(240);
+        let target_fps = normalize_target_fps(first_info.fps);
 
         let mut args: Vec<String> = vec!["-y".to_string()];
         for seg in &flat_segments {
-            args.push("-ss".to_string());
-            args.push(format!("{:.3}", seg.start_secs));
+            if seg.start_secs > 0.0 {
+                args.push("-ss".to_string());
+                args.push(format!("{:.6}", seg.start_secs));
+            }
+            // Read slightly past the segment duration so filtergraph trim/atrim cuts both
+            // streams to the exact millisecond without demuxer interleaving truncation.
             args.push("-t".to_string());
-            args.push(format!("{:.3}", seg.duration_secs));
+            args.push(format!("{:.6}", seg.duration_secs + 0.5));
             args.push("-i".to_string());
             args.push(seg.file_path.to_string_lossy().to_string());
         }
@@ -1007,20 +1163,25 @@ pub async fn run_editor_export(
         let mut filters: Vec<String> = Vec::new();
         for (idx, seg) in flat_segments.iter().enumerate() {
             filters.push(format!(
-                "[{i}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,setpts=PTS-STARTPTS[v{i}]",
+                "[{i}:v]fps={fps:.3}:start_time=0,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,trim=start=0:duration={dur:.6},setpts=PTS-STARTPTS[v{i}]",
                 i = idx,
+                fps = target_fps,
                 w = base_w,
-                h = base_h
+                h = base_h,
+                dur = seg.duration_secs
             ));
             if !req.muted {
                 if seg.has_audio {
+                    // aresample=async=1:first_pts=0 preserves initial A/V offset and fills
+                    // livestream timestamp gaps with silence before exact duration trimming.
                     filters.push(format!(
-                        "[{i}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS[a{i}]",
-                        i = idx
+                        "[{i}:a]aresample=async=1:first_pts=0,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,apad,atrim=start=0:duration={dur:.6},asetpts=PTS-STARTPTS[a{i}]",
+                        i = idx,
+                        dur = seg.duration_secs
                     ));
                 } else {
                     filters.push(format!(
-                        "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration={dur:.3},asetpts=PTS-STARTPTS[a{i}]",
+                        "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=start=0:duration={dur:.6},asetpts=PTS-STARTPTS[a{i}]",
                         dur = seg.duration_secs,
                         i = idx
                     ));
@@ -1098,7 +1259,8 @@ pub async fn run_editor_export(
 
         // 4. Speed
         if (speed - 1.0).abs() >= 0.001 {
-            v_chain.push(format!("setpts=PTS/{:.4}", speed));
+            v_chain.push(format!("setpts=PTS/{:.6}", speed));
+            v_chain.push(format!("fps={:.3}", target_fps));
         }
 
         if !v_chain.is_empty() {
@@ -1182,8 +1344,39 @@ pub async fn run_editor_export(
             }
         }
 
-        args.push("-filter_complex".to_string());
-        args.push(filters.join(";"));
+        let filter_graph = filters.join(";");
+        if filter_graph.len() <= 8192 {
+            args.push("-filter_complex".to_string());
+            args.push(filter_graph);
+        } else {
+            let filter_script_path = tmp_dir.join("filter_complex.txt");
+            if let Err(e) = tokio::fs::write(&filter_script_path, &filter_graph).await {
+                let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+                let _ = tokio::fs::remove_file(&tmp_out_path).await;
+                return Err(format!("Không ghi được script bộ lọc video: {}", e));
+            }
+            // FFmpeg 9+ removed `-filter_complex_script` in favor of `-/filter_complex <file>`.
+            let mut help_cmd = tokio::process::Command::new(ffmpeg_path);
+            apply_no_window_tokio(&mut help_cmd);
+            help_cmd.args(["-hide_banner", "-h", "long"]);
+            let help_out = help_cmd.output().await;
+            let supports_legacy_script = help_out
+                .map(|o| {
+                    let text = format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&o.stdout),
+                        String::from_utf8_lossy(&o.stderr)
+                    );
+                    text.contains("filter_complex_script")
+                })
+                .unwrap_or(false);
+            args.push(if supports_legacy_script {
+                "-filter_complex_script".to_string()
+            } else {
+                "-/filter_complex".to_string()
+            });
+            args.push(filter_script_path.to_string_lossy().to_string());
+        }
         args.push("-map".to_string());
         args.push(format!("[{}]", v_label));
 
@@ -1211,12 +1404,17 @@ pub async fn run_editor_export(
             preset.to_string(),
             "-crf".to_string(),
             crf.to_string(),
-            "-movflags".to_string(),
-            "+faststart".to_string(),
+            "-max_muxing_queue_size".to_string(),
+            "4096".to_string(),
+        ]);
+        if use_faststart {
+            args.extend(["-movflags".to_string(), "+faststart".to_string()]);
+        }
+        args.extend([
             "-progress".to_string(),
             "pipe:1".to_string(),
             "-nostats".to_string(),
-            out_path.to_string_lossy().to_string(),
+            tmp_out_path.to_string_lossy().to_string(),
         ]);
 
         run_ffmpeg_with_progress(
@@ -1237,9 +1435,18 @@ pub async fn run_editor_export(
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 
     if let Err(err) = exec_result {
+        let _ = tokio::fs::remove_file(&tmp_out_path).await;
         let _ = tokio::fs::remove_file(&out_path).await;
         return Err(err);
     }
+
+    if !tmp_out_path.is_file() {
+        return Err("Không tìm thấy file MP4 tạm sau khi xuất.".to_string());
+    }
+
+    crate::recorder::rename_with_windows_retry(&tmp_out_path, &out_path)
+        .await
+        .map_err(|e| format!("Không thể hoàn tất lưu file MP4: {}", e))?;
 
     if !out_path.is_file() {
         return Err("Không tìm thấy file MP4 đầu ra sau khi xuất.".to_string());
@@ -1274,15 +1481,42 @@ pub async fn run_editor_export(
     })
 }
 
-async fn cleanup_and_err<T>(tmp_dir: &Path, out_path: &Path, err: String) -> Result<T, String> {
-    let _ = tokio::fs::remove_dir_all(tmp_dir).await;
-    let _ = tokio::fs::remove_file(out_path).await;
-    Err(err)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn probe_av_durations(ffmpeg: &Path, media_path: &Path) -> (f64, f64) {
+        let ffprobe = resolve_ffprobe_path(ffmpeg);
+        let mut cmd = tokio::process::Command::new(&ffprobe);
+        cmd.args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,duration",
+            "-of",
+            "json",
+        ])
+        .arg(media_path);
+        apply_no_window_tokio(&mut cmd);
+        let out = cmd.output().await.unwrap();
+        assert!(out.status.success(), "ffprobe failed");
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mut v_dur = 0.0_f64;
+        let mut a_dur = 0.0_f64;
+        for st in json["streams"].as_array().unwrap() {
+            let ct = st["codec_type"].as_str().unwrap_or("");
+            let d = st["duration"]
+                .as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            if ct == "video" {
+                v_dur = d;
+            } else if ct == "audio" {
+                a_dur = d;
+            }
+        }
+        (v_dur, a_dur)
+    }
 
     #[test]
     fn escapes_windows_paths_for_ffmpeg_filters() {
@@ -1304,22 +1538,26 @@ mod tests {
         std::fs::create_dir_all(&temp_root).unwrap();
         let src_mp4 = temp_root.join("src.mp4");
 
-        // Synthesize a 2-second 640x360 MP4 with audio
+        // Synthesize a 4-second 640x360 MP4 with B-frames and 2s GOP + audio
         let mut gen = tokio::process::Command::new(&ffmpeg);
         gen.args([
             "-y",
             "-f",
             "lavfi",
             "-i",
-            "testsrc=duration=2:size=640x360:rate=30",
+            "testsrc=duration=4:size=640x360:rate=30",
             "-f",
             "lavfi",
             "-i",
-            "sine=frequency=440:duration=2",
+            "sine=frequency=440:sample_rate=48000:duration=4",
             "-c:v",
             "libx264",
             "-preset",
             "ultrafast",
+            "-bf",
+            "2",
+            "-g",
+            "60",
             "-pix_fmt",
             "yuv420p",
             "-c:a",
@@ -1330,21 +1568,15 @@ mod tests {
         let gen_out = gen.output().await.unwrap();
         assert!(gen_out.status.success(), "failed to generate test mp4");
 
-        // 1. Fast stream copy multi-segment trim
-        let fast_req = EditorExportRequest {
+        // 1. Single-segment fast stream copy
+        let single_fast_req = EditorExportRequest {
             clips: vec![EditorClipInput {
                 file_path: src_mp4.to_string_lossy().to_string(),
                 recording_id: None,
-                segments: vec![
-                    TrimSegment {
-                        start_secs: 0.0,
-                        end_secs: 0.8,
-                    },
-                    TrimSegment {
-                        start_secs: 1.0,
-                        end_secs: 1.8,
-                    },
-                ],
+                segments: vec![TrimSegment {
+                    start_secs: 0.0,
+                    end_secs: 2.0,
+                }],
             }],
             crop: None,
             rotate_deg: 0,
@@ -1358,32 +1590,83 @@ mod tests {
             frame_accurate: false,
             quality: ExportQuality::Balanced,
             output_dir: Some(temp_root.join("out").to_string_lossy().to_string()),
-            output_file_name: "fast_out".to_string(),
+            output_file_name: "fast_single_out".to_string(),
             add_to_library: false,
             delete_sources_after: false,
         };
-        let fast_res = run_editor_export(
+        let single_fast_res = run_editor_export(
             &ffmpeg,
             &temp_root.to_string_lossy(),
-            &fast_req,
+            &single_fast_req,
             None,
             None,
             None,
         )
         .await
         .unwrap();
-        assert!(fast_res.used_fast_copy);
-        assert!(Path::new(&fast_res.output_path).is_file());
-        assert!(fast_res.file_size_bytes > 1000);
+        assert!(single_fast_res.used_fast_copy);
+        assert!(Path::new(&single_fast_res.output_path).is_file());
+        assert!(single_fast_res.file_size_bytes > 1000);
 
-        // 2. Re-encode with crop + rotate + flip + speed + volume + Vietnamese drawtext
+        // 2. Multi-segment non-keyframe trim automatically uses accurate re-encode to prevent A/V desync
+        let multi_trim_req = EditorExportRequest {
+            clips: vec![EditorClipInput {
+                file_path: src_mp4.to_string_lossy().to_string(),
+                recording_id: None,
+                segments: vec![
+                    TrimSegment {
+                        start_secs: 0.3,
+                        end_secs: 1.4,
+                    },
+                    TrimSegment {
+                        start_secs: 2.2,
+                        end_secs: 3.5,
+                    },
+                ],
+            }],
+            crop: None,
+            rotate_deg: 0,
+            flip_h: false,
+            flip_v: false,
+            speed: 1.0,
+            volume: 1.0,
+            muted: false,
+            text_overlay: None,
+            logo_overlay: None,
+            frame_accurate: false,
+            quality: ExportQuality::Light,
+            output_dir: Some(temp_root.join("out").to_string_lossy().to_string()),
+            output_file_name: "multi_trim_synced".to_string(),
+            add_to_library: false,
+            delete_sources_after: false,
+        };
+        let multi_res = run_editor_export(
+            &ffmpeg,
+            &temp_root.to_string_lossy(),
+            &multi_trim_req,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!multi_res.used_fast_copy);
+        let (v_dur, a_dur) = probe_av_durations(&ffmpeg, Path::new(&multi_res.output_path)).await;
+        assert!(
+            (v_dur - 2.4).abs() < 0.12 && (a_dur - 2.4).abs() < 0.12 && (v_dur - a_dur).abs() < 0.08,
+            "multi-segment trim A/V duration drift too large: v={:.3}s a={:.3}s",
+            v_dur,
+            a_dur
+        );
+
+        // 3. Re-encode with crop + rotate + flip + speed + volume + Vietnamese drawtext
         let re_req = EditorExportRequest {
             clips: vec![EditorClipInput {
                 file_path: src_mp4.to_string_lossy().to_string(),
                 recording_id: None,
                 segments: vec![TrimSegment {
-                    start_secs: 0.1,
-                    end_secs: 1.6,
+                    start_secs: 0.25,
+                    end_secs: 3.25,
                 }],
             }],
             crop: Some(CropConfig {
@@ -1427,6 +1710,93 @@ mod tests {
         assert!(!re_res.used_fast_copy);
         assert!(Path::new(&re_res.output_path).is_file());
         assert!(re_res.file_size_bytes > 1000);
+        let (re_v, re_a) = probe_av_durations(&ffmpeg, Path::new(&re_res.output_path)).await;
+        assert!(
+            (re_v - 2.0).abs() < 0.12 && (re_a - 2.0).abs() < 0.12 && (re_v - re_a).abs() < 0.08,
+            "re-encode speed=1.5 A/V drift too large: v={:.3}s a={:.3}s",
+            re_v,
+            re_a
+        );
+
+        // 4. Mismatched audio sample rates (48kHz vs 44.1kHz) must auto-disable fast copy & stay synced
+        let src_44k = temp_root.join("src_44k.mp4");
+        let mut gen2 = tokio::process::Command::new(&ffmpeg);
+        gen2.args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2:size=640x360:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:sample_rate=44100:duration=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&src_44k);
+        apply_no_window_tokio(&mut gen2);
+        assert!(gen2.output().await.unwrap().status.success());
+
+        let mismatch_req = EditorExportRequest {
+            clips: vec![
+                EditorClipInput {
+                    file_path: src_mp4.to_string_lossy().to_string(),
+                    recording_id: None,
+                    segments: vec![TrimSegment {
+                        start_secs: 0.0,
+                        end_secs: 4.0,
+                    }],
+                },
+                EditorClipInput {
+                    file_path: src_44k.to_string_lossy().to_string(),
+                    recording_id: None,
+                    segments: vec![TrimSegment {
+                        start_secs: 0.0,
+                        end_secs: 2.0,
+                    }],
+                },
+            ],
+            crop: None,
+            rotate_deg: 0,
+            flip_h: false,
+            flip_v: false,
+            speed: 1.0,
+            volume: 1.0,
+            muted: false,
+            text_overlay: None,
+            logo_overlay: None,
+            frame_accurate: false,
+            quality: ExportQuality::Light,
+            output_dir: Some(temp_root.join("out").to_string_lossy().to_string()),
+            output_file_name: "mixed_audio_rate_out".to_string(),
+            add_to_library: false,
+            delete_sources_after: false,
+        };
+        let mismatch_res = run_editor_export(
+            &ffmpeg,
+            &temp_root.to_string_lossy(),
+            &mismatch_req,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!mismatch_res.used_fast_copy);
+        let (mv, ma) = probe_av_durations(&ffmpeg, Path::new(&mismatch_res.output_path)).await;
+        assert!(
+            (mv - 6.0).abs() < 0.15 && (ma - 6.0).abs() < 0.15 && (mv - ma).abs() < 0.10,
+            "mismatched audio sample-rate concat A/V drift too large: v={:.3}s a={:.3}s",
+            mv,
+            ma
+        );
 
         let _ = std::fs::remove_dir_all(&temp_root);
     }

@@ -277,8 +277,12 @@ export function getMockEditorMedia(filePath: string): EditorMediaInfo {
     durationSecs: 1016,
     width: 1920,
     height: 1080,
+    fps: 30,
     hasAudio: true,
     vcodec: "h264",
+    acodec: "aac",
+    audioSampleRate: 48000,
+    audioChannels: 2,
     fileSizeBytes: 1_450_000_000,
   };
 }

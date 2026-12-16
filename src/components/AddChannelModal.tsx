@@ -283,6 +283,7 @@ export function AddChannelModal({
                 className="w-full px-3 py-2 rounded-lg sv-input text-xs cursor-pointer"
               >
                 <option value="">Theo cài đặt mặc định</option>
+                <option value="best">Cao nhất (Gốc)</option>
                 <option value="1080p">Tối đa 1080p (Full HD)</option>
                 <option value="720p">Tối đa 720p (HD)</option>
                 <option value="480p">Tối đa 480p</option>

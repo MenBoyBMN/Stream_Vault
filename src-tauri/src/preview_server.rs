@@ -21,7 +21,7 @@ use tower::ServiceExt;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::ServeFile;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RelayTlsProfile {
     NativeHttp1,
     NativeTls12Http1,
@@ -116,6 +116,35 @@ pub fn build_relay_client_with_profile(
     builder.build().map_err(|e| e.to_string())
 }
 
+pub fn get_or_build_relay_client(
+    profile: RelayTlsProfile,
+    proxy_url: Option<&str>,
+    force_ipv4: bool,
+) -> Result<reqwest::Client, String> {
+    type RelayClientPool =
+        std::sync::Mutex<HashMap<(RelayTlsProfile, Option<String>, bool), reqwest::Client>>;
+    static RELAY_CLIENTS: std::sync::OnceLock<RelayClientPool> = std::sync::OnceLock::new();
+
+    let trimmed_proxy = proxy_url.map(str::trim).filter(|s| !s.is_empty());
+    let key = (profile, trimmed_proxy.map(str::to_string), force_ipv4);
+    let pool = RELAY_CLIENTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+
+    if let Ok(guard) = pool.lock() {
+        if let Some(existing) = guard.get(&key) {
+            return Ok(existing.clone());
+        }
+    }
+
+    let client = build_relay_client_with_profile(profile, trimmed_proxy, force_ipv4)?;
+    if let Ok(mut guard) = pool.lock() {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(key, client.clone());
+    }
+    Ok(client)
+}
+
 impl HlsRelayEntry {
     pub fn from_url(
         playlist_url: &str,
@@ -129,7 +158,7 @@ impl HlsRelayEntry {
         } else {
             RelayTlsProfile::NativeDefault
         };
-        let client = build_relay_client_with_profile(tls_profile, proxy_url.as_deref(), force_ipv4)
+        let client = get_or_build_relay_client(tls_profile, proxy_url.as_deref(), force_ipv4)
             .map_err(|e| {
                 crate::logger::warn(&format!("HLS relay client build warning: {}", e));
                 e
@@ -318,7 +347,7 @@ async fn serve_live_hls(
             match read_live_hls_file_with_retry(&file_path).await {
                 Ok(b) if !b.is_empty() => {
                     let mut cache = state.live_m3u8_cache.lock().await;
-                    if cache.len() > 64 {
+                    if cache.len() > 128 {
                         cache.retain(|_, (ts, _)| now.duration_since(*ts) < std::time::Duration::from_secs(60));
                     }
                     cache.insert(session_id.clone(), (now, b.clone()));
@@ -826,7 +855,7 @@ async fn fetch_upstream_for_relay(
     let primary_client = if let Some(ref c) = entry.client {
         c.clone()
     } else if let Ok(c) =
-        build_relay_client_with_profile(entry.tls_profile, entry.proxy_url.as_deref(), entry.force_ipv4)
+        get_or_build_relay_client(entry.tls_profile, entry.proxy_url.as_deref(), entry.force_ipv4)
     {
         c
     } else {
@@ -840,6 +869,21 @@ async fn fetch_upstream_for_relay(
     let already_succeeded = entry
         .has_succeeded_once
         .load(std::sync::atomic::Ordering::Relaxed);
+
+    if already_succeeded {
+        match primary_res {
+            Ok(resp) => return Ok(resp),
+            Err(_) => {
+                // Single quick retry on transient network blip using the proven TLS profile
+                // instead of cycling through 6 fallback profiles (which triggers FFmpeg rw_timeout).
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                return send_relay_request(&primary_client, entry, parsed_target, same_origin)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string());
+            }
+        }
+    }
 
     let should_fallback = match &primary_res {
         Ok(resp) if resp.status().is_success() => {
@@ -858,7 +902,7 @@ async fn fetch_upstream_for_relay(
                     l.contains("stream_missed") || l.contains("token")
                 })
                 .unwrap_or(false);
-            !already_succeeded && !is_app_denial
+            !is_app_denial
         }
         Ok(_) => false,
         Err(_) => true,
@@ -871,14 +915,15 @@ async fn fetch_upstream_for_relay(
     let mut last_resp = primary_res;
     for alt_profile in RelayTlsProfile::fallback_order(entry.tls_profile) {
         let Ok(alt_client) =
-            build_relay_client_with_profile(alt_profile, entry.proxy_url.as_deref(), entry.force_ipv4)
+            get_or_build_relay_client(alt_profile, entry.proxy_url.as_deref(), entry.force_ipv4)
         else {
             continue;
         };
-        if let Ok(resp) =
-            send_relay_request(&alt_client, entry, parsed_target.clone(), same_origin)
-                .send()
-                .await
+        if let Ok(Ok(resp)) = tokio::time::timeout(
+            std::time::Duration::from_secs(7),
+            send_relay_request(&alt_client, entry, parsed_target.clone(), same_origin).send(),
+        )
+        .await
         {
             if resp.status().is_success() {
                 entry

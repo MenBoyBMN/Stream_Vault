@@ -155,12 +155,12 @@ impl Platform {
 
     pub fn min_poll_secs(&self) -> u64 {
         match self {
+            Platform::YouTube | Platform::Twitch => 20,
             Platform::Chaturbate
             | Platform::Stripchat
             | Platform::BongaCams
-            | Platform::Kick
-            | Platform::TikTok
-            | Platform::Douyin => 45,
+            | Platform::CamSoda => 25,
+            Platform::Kick | Platform::TikTok | Platform::Douyin => 30,
             Platform::DirectStream => 15,
             _ => 30,
         }
@@ -278,6 +278,8 @@ fn default_auto_check_updates() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ResolutionCap {
+    #[serde(rename = "best")]
+    Best,
     #[serde(rename = "1080p")]
     P1080,
     #[serde(rename = "720p")]
@@ -291,6 +293,7 @@ pub enum ResolutionCap {
 impl ResolutionCap {
     pub fn max_height(&self) -> u32 {
         match self {
+            ResolutionCap::Best => 0,
             ResolutionCap::P1080 => 1080,
             ResolutionCap::P720 => 720,
             ResolutionCap::P480 => 480,
@@ -300,6 +303,7 @@ impl ResolutionCap {
 
     pub fn as_str(&self) -> &'static str {
         match self {
+            ResolutionCap::Best => "best",
             ResolutionCap::P1080 => "1080p",
             ResolutionCap::P720 => "720p",
             ResolutionCap::P480 => "480p",
@@ -309,6 +313,7 @@ impl ResolutionCap {
 
     pub fn from_str_opt(s: Option<&str>) -> Option<Self> {
         match s {
+            Some("best") => Some(ResolutionCap::Best),
             Some("1080p") => Some(ResolutionCap::P1080),
             Some("720p") => Some(ResolutionCap::P720),
             Some("480p") => Some(ResolutionCap::P480),

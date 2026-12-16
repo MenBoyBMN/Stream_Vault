@@ -253,7 +253,7 @@ pub async fn check_cam_room_status_fast(
                 .await
             {
                 if resp.status() == reqwest::StatusCode::NOT_FOUND {
-                    return FastRoomStatus::Offline;
+                    return FastRoomStatus::Unknown;
                 }
                 if resp.status().is_success() {
                     if let Ok(text) = resp.text().await {
@@ -278,7 +278,7 @@ pub async fn check_cam_room_status_fast(
                 .await
             {
                 if resp.status() == reqwest::StatusCode::NOT_FOUND {
-                    return FastRoomStatus::Offline;
+                    return FastRoomStatus::Unknown;
                 }
                 if resp.status().is_success() {
                     if let Ok(text) = resp.text().await {
@@ -303,7 +303,7 @@ pub async fn check_cam_room_status_fast(
                 .await
             {
                 if resp.status() == reqwest::StatusCode::NOT_FOUND {
-                    return FastRoomStatus::Offline;
+                    return FastRoomStatus::Unknown;
                 }
                 if resp.status().is_success() {
                     if let Ok(text) = resp.text().await {
@@ -325,7 +325,7 @@ pub async fn check_cam_room_status_fast(
                 .await
             {
                 if resp.status() == reqwest::StatusCode::NOT_FOUND {
-                    return FastRoomStatus::Offline;
+                    return FastRoomStatus::Unknown;
                 }
                 if resp.status().is_success() {
                     if let Ok(text) = resp.text().await {
@@ -353,7 +353,7 @@ pub async fn check_cam_room_status_fast(
                 .await
             {
                 if resp.status() == reqwest::StatusCode::NOT_FOUND {
-                    return FastRoomStatus::Offline;
+                    return FastRoomStatus::Unknown;
                 }
                 if resp.status().is_success() {
                     if let Ok(text) = resp.text().await {
@@ -480,24 +480,54 @@ pub fn classify_probe_error(stderr: &str) -> ProbeResult {
     if lower.contains("offline")
         || lower.contains("not live")
         || lower.contains("is not currently live")
+        || lower.contains("this channel is not currently live")
+        || lower.contains("the channel is not currently live")
+        || lower.contains("user is currently not live")
+        || lower.contains("the live room is not live")
         || lower.contains("is not live")
         || lower.contains("not broadcasting")
+        || lower.contains("is not streaming")
+        || lower.contains("not streaming")
         || lower.contains("not online")
         || lower.contains("currently offline")
         || lower.contains("model is offline")
         || lower.contains("stream is offline")
         || lower.contains("room is offline")
         || lower.contains("channel is offline")
+        || lower.contains("room is closed")
+        || lower.contains("host is offline")
+        || lower.contains("no live stream")
         || lower.contains("no playable streams found")
         || lower.contains("this live event will begin")
+        || lower.contains("upcoming live event")
+        || lower.contains("scheduled")
         || lower.contains("premieres in")
         || lower.contains("no video formats")
         || lower.contains("live has ended")
+        || lower.contains("live video has ended")
+        || lower.contains("this live event has ended")
+        || lower.contains("live stream recording is not available")
+        || lower.contains("livestream is null")
         || lower.contains("broadcast has ended")
         || lower.contains("stream has ended")
         || (lower.contains("unable to extract") && lower.contains("offline"))
     {
         return ProbeResult::Offline;
+    }
+
+    // 6b. Channel / room genuinely not found (404 / deleted / renamed)
+    if lower.contains("http error 404")
+        || lower.contains("404 not found")
+        || lower.contains("does not exist")
+        || lower.contains("user not found")
+        || lower.contains("channel not found")
+        || lower.contains("room not found")
+        || lower.contains("account has been terminated")
+        || lower.contains("this account doesn't exist")
+    {
+        return ProbeResult::Error(
+            "Không tìm thấy kênh/phòng trên nền tảng (404 — hãy kiểm tra lại URL hoặc tên kênh đã đổi)".to_string(),
+        );
     }
 
     // 7. HTTP 403 / CDN access denied -> back off with accurate explanation
@@ -645,6 +675,7 @@ struct CandidateAudio<'a> {
     url: &'a str,
     abr: f64,
     tbr: f64,
+    is_aac: bool,
     is_high_note: bool,
     is_m3u8: bool,
     headers: HashMap<String, String>,
@@ -756,6 +787,8 @@ pub fn select_best_stream_from_json(
             if vcodec == "none" {
                 let abr = fmt.get("abr").and_then(Value::as_f64).unwrap_or(0.0);
                 let tbr = fmt.get("tbr").and_then(Value::as_f64).unwrap_or(0.0);
+                let acodec_lower = acodec_opt.unwrap_or("").to_ascii_lowercase();
+                let is_aac = acodec_lower.starts_with("mp4a") || acodec_lower.contains("aac");
                 let note = fmt
                     .get("format_note")
                     .and_then(Value::as_str)
@@ -765,6 +798,7 @@ pub fn select_best_stream_from_json(
                     url,
                     abr,
                     tbr,
+                    is_aac,
                     is_high_note: note.contains("high"),
                     is_m3u8,
                     headers,
@@ -801,8 +835,9 @@ pub fn select_best_stream_from_json(
 
     if !audio_candidates.is_empty() {
         audio_candidates.sort_by(|a, b| {
-            b.is_high_note
-                .cmp(&a.is_high_note)
+            b.is_aac
+                .cmp(&a.is_aac)
+                .then_with(|| b.is_high_note.cmp(&a.is_high_note))
                 .then_with(|| {
                     b.abr
                         .partial_cmp(&a.abr)
@@ -820,7 +855,7 @@ pub fn select_best_stream_from_json(
     if !video_candidates.is_empty() {
         let mut within_cap: Vec<&CandidateVideo<'_>> = video_candidates
             .iter()
-            .filter(|c| c.height == 0 || c.height <= max_height)
+            .filter(|c| max_height == 0 || c.height == 0 || c.height <= max_height)
             .collect();
 
         let chosen: &CandidateVideo<'_> = if within_cap.is_empty() {
@@ -920,7 +955,8 @@ pub fn select_best_stream_from_json(
 
 pub fn streamlink_quality_chain(max_height: u32) -> &'static str {
     match max_height {
-        0..=360 => "360p60,360p,240p,worst,best",
+        0 => "best",
+        1..=360 => "360p60,360p,240p,worst,best",
         361..=480 => "480p60,480p,360p60,360p,worst,best",
         481..=720 => "720p60,720p,480p60,480p,360p,best",
         _ => "1080p60,1080p,720p60,720p,480p,best",
@@ -933,15 +969,21 @@ enum YtdlpAttemptError {
 }
 
 pub fn build_ytdlp_format_spec(max_height: u32, prefer_muxed: bool) -> String {
+    if max_height == 0 {
+        if prefer_muxed {
+            return "b[vcodec^=avc]/b/best".to_string();
+        }
+        return "bv*[vcodec^=avc]+ba[acodec^=mp4a]/bv*[vcodec^=avc]+ba/bv*+ba[acodec^=mp4a]/bv*+ba/b[vcodec^=avc]/b/best".to_string();
+    }
     if prefer_muxed {
         format!(
             "b[height<={0}][vcodec^=avc]/b[height<={0}]/best[height<={0}]/best",
             max_height
         )
     } else {
-        // Prefer H.264 (avc) within cap for maximum hls.js & MP4 compatibility, falling back gracefully
+        // Prefer H.264 (avc) + AAC (mp4a) within cap for maximum hls.js & MP4 compatibility, falling back gracefully
         format!(
-            "bv*[height<={0}][vcodec^=avc]+ba/bv*[height<={0}]+ba/b[height<={0}][vcodec^=avc]/b[height<={0}]/best[height<={0}]/best",
+            "bv*[height<={0}][vcodec^=avc]+ba[acodec^=mp4a]/bv*[height<={0}][vcodec^=avc]+ba/bv*[height<={0}]+ba[acodec^=mp4a]/bv*[height<={0}]+ba/b[height<={0}][vcodec^=avc]/b[height<={0}]/best[height<={0}]/best",
             max_height
         )
     }
@@ -1629,5 +1671,44 @@ mod tests {
         assert!(len >= 2);
         assert_eq!(args[len - 2], "--");
         assert_eq!(args[len - 1], ch.url);
+    }
+
+    #[test]
+    fn best_resolution_cap_selects_highest_above_1080p_and_prefers_aac_audio() {
+        assert_eq!(streamlink_quality_chain(0), "best");
+        let spec_best = build_ytdlp_format_spec(0, false);
+        assert!(!spec_best.contains("height<="));
+        assert!(spec_best.contains("ba[acodec^=mp4a]"));
+
+        let sample = json!({
+            "is_live": true,
+            "formats": [
+                { "url": "https://cdn/1080.m3u8", "height": 1080, "fps": 60.0, "tbr": 6000.0, "protocol": "m3u8_native", "vcodec": "avc1", "acodec": "none" },
+                { "url": "https://cdn/2160.m3u8", "height": 2160, "fps": 60.0, "tbr": 15000.0, "protocol": "m3u8_native", "vcodec": "avc1", "acodec": "none" },
+                { "url": "https://cdn/audio_opus.webm", "vcodec": "none", "acodec": "opus", "abr": 160.0, "tbr": 160.0, "protocol": "https" },
+                { "url": "https://cdn/audio_aac.m3u8", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 128.0, "tbr": 128.0, "protocol": "m3u8_native" }
+            ]
+        });
+
+        let best = select_best_stream_from_json(&sample, Platform::YouTube, 0).unwrap();
+        assert_eq!(best.stream_url, "https://cdn/2160.m3u8");
+        assert_eq!(best.resolution_label.as_deref(), Some("2160p"));
+        assert_eq!(best.audio_url.as_deref(), Some("https://cdn/audio_aac.m3u8"));
+    }
+
+    #[test]
+    fn classifies_404_not_found_and_extended_offline_messages() {
+        assert!(matches!(
+            classify_probe_error("ERROR: [twitch] foo: This channel is not currently live"),
+            ProbeResult::Offline
+        ));
+        assert!(matches!(
+            classify_probe_error("ERROR: [tiktok] @foo: The live room is not live"),
+            ProbeResult::Offline
+        ));
+        assert!(matches!(
+            classify_probe_error("ERROR: HTTP Error 404: Not Found"),
+            ProbeResult::Error(ref m) if m.contains("404")
+        ));
     }
 }

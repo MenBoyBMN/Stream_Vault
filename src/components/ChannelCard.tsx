@@ -759,6 +759,7 @@ export const ChannelCard = memo(function ChannelCard({
             className="px-2 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.07] border border-white/[0.07] text-[11px] font-mono text-zinc-300 cursor-pointer focus:border-teal-500/60"
           >
             <option value="">≤ {defaultResolution} (Mặc định)</option>
+            <option value="best">Cao nhất (Gốc)</option>
             <option value="1080p">≤ 1080p</option>
             <option value="720p">≤ 720p</option>
             <option value="480p">≤ 480p</option>

@@ -12,11 +12,12 @@ use crate::models::{
 use crate::platform::sanitize_filename_segment;
 use crate::preview_server::{HlsRelayEntry, ThumbLockMap};
 use crate::recorder::{
-    capture_latest_segment_snapshot, finalize_session_to_mp4_with_guard, find_latest_segment,
+    capture_latest_segment_snapshot, finalize_session_to_mp4_with_guard, find_latest_segment_fast,
     get_session_metrics, graceful_stop_session_processes, infer_session_time_bounds,
     read_playlist_duration_secs, read_session_meta, start_or_resume_ffmpeg_monitored,
-    start_or_resume_ytdlp_pipe_monitored, summarize_session_stderr, write_session_meta,
-    ActiveSession, RecordingTransport, SessionRecoveryMeta,
+    start_or_resume_ytdlp_pipe_monitored, summarize_session_stderr,
+    update_session_metrics_incremental, write_session_meta, ActiveSession, RecordingTransport,
+    SessionMetricsTracker, SessionRecoveryMeta,
 };
 use crate::resolver::{
     check_cam_room_status_fast, probe_channel_skip_fast_precheck, supports_fast_room_status,
@@ -55,6 +56,7 @@ pub struct AppCore {
     pub declined_offline_streak: Arc<Mutex<HashMap<String, u8>>>,
     pub next_poll_at: Arc<Mutex<HashMap<String, DateTime<Utc>>>>,
     pub probe_semaphore: Arc<Semaphore>,
+    pub fast_status_semaphore: Arc<Semaphore>,
     pub platform_semaphores: Arc<Mutex<HashMap<Platform, Arc<Semaphore>>>>,
     pub preview_port: u16,
     pub engine_status: Arc<RwLock<EngineStatus>>,
@@ -343,7 +345,14 @@ impl AppCore {
         proxy_url: Option<&str>,
         force_ipv4: bool,
     ) -> (ResolvedStream, Vec<String>, bool) {
+        let is_socks_proxy = proxy_url
+            .map(|p| {
+                let l = p.trim().to_ascii_lowercase();
+                l.starts_with("socks")
+            })
+            .unwrap_or(false);
         let should_relay_platform = impersonate_browser
+            || is_socks_proxy
             || platform.is_adult()
             || matches!(
                 platform,
@@ -709,6 +718,18 @@ impl AppCore {
                     feeder_stderr,
                     relay_tokens,
                 )) => {
+                    // Guard against channel deletion/disable while FFmpeg was spawning
+                    let still_enabled = {
+                        let map = self.channels.read_unpoisoned();
+                        map.get(channel_id).map(|c| c.enabled).unwrap_or(false)
+                    };
+                    if !still_enabled {
+                        graceful_stop_session_processes(child, stdin, feeder_child).await;
+                        self.release_hls_relays(&relay_tokens);
+                        let _ = tokio::fs::remove_dir_all(&session_dir).await;
+                        return Ok(());
+                    }
+
                     let started_at = Utc::now();
                     let recovery_meta = SessionRecoveryMeta {
                         session_id: session_id.clone(),
@@ -747,7 +768,9 @@ impl AppCore {
                         grace_reason: None,
                         consecutive_zero_byte_exits: 0,
                         last_recorded_bytes: 0,
+                        last_progress_bytes: 0,
                         last_progress_at: started_at,
+                        metrics_tracker: SessionMetricsTracker::default(),
                         last_screenshot_attempt_at: None,
                         last_screenshot_segment: None,
                         last_relay_verify_at: None,
@@ -888,9 +911,10 @@ impl AppCore {
 
             let (bytes_before, est_dur, _) = get_session_metrics(&session.session_dir);
             let playlist_dur = read_playlist_duration_secs(&session.session_dir);
-            let dur_secs = playlist_dur.max(est_dur);
+            let dur_secs = if playlist_dur > 0 { playlist_dur } else { est_dur };
             let settings = core.settings.read_unpoisoned().clone();
             let ffmpeg_opt = resolve_ffmpeg_path(&settings, &core.app_data_dir);
+            let mut finalize_err_msg: Option<String> = None;
 
             if let (Some(ffmpeg), Some(ch)) = (ffmpeg_opt, channel_snap) {
                 if core.finalize_semaphore.available_permits() == 0 {
@@ -951,6 +975,7 @@ impl AppCore {
                         "Finalize failed for {}: {}",
                         channel_id_owned, err
                     ));
+                    finalize_err_msg = Some(err);
                 }
             } else {
                 let _ = tokio::fs::remove_dir_all(&session.session_dir).await;
@@ -967,11 +992,19 @@ impl AppCore {
                 eng.save_dir_used_bytes = used_after;
             }
 
+            let final_detail = match finalize_err_msg {
+                Some(err) => Some(format!(
+                    "Đóng gói MP4 lỗi (đã giữ file tạm để khôi phục): {}",
+                    err
+                )),
+                None => target_detail,
+            };
+
             let mut transitioned = false;
             core.update_channel_state(&channel_id_owned, |ch| {
                 if ch.status == ChannelStatus::Finalizing {
                     ch.status = target_status;
-                    ch.status_detail = target_detail;
+                    ch.status_detail = final_detail;
                     ch.recorded_bytes = 0;
                     ch.recorded_duration_secs = 0;
                     ch.resolved_resolution = None;
@@ -1041,40 +1074,41 @@ impl AppCore {
             &[&out_path, &mkv_fallback],
         );
 
-        let final_paths =
+        let final_items =
             finalize_session_to_mp4_with_guard(ffmpeg, session_dir, &out_path, Some(&mut write_guard))
                 .await?;
-        if final_paths.is_empty() {
+        if final_items.is_empty() {
             return Ok(Vec::new());
         }
 
-        let mut inserted = Vec::with_capacity(final_paths.len());
-        let multi = final_paths.len() > 1;
-        for (idx, final_path) in final_paths.into_iter().enumerate() {
-            let final_size = tokio::fs::metadata(&final_path)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(if idx == 0 { bytes_hint } else { 0 });
+        let mut inserted = Vec::with_capacity(final_items.len());
+        let multi = final_items.len() > 1;
+        for (idx, item) in final_items.into_iter().enumerate() {
+            let final_path = item.path;
+            let final_size = if item.file_size_bytes > 0 {
+                item.file_size_bytes
+            } else if idx == 0 {
+                bytes_hint
+            } else {
+                0
+            };
             let final_name = final_path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "recording.mp4".to_string());
 
-            let (duration_secs, resolution) =
-                if multi || dur_secs_hint == 0 || meta.resolved_resolution.is_none() {
-                    match crate::editor::probe_media_file(ffmpeg, &final_path).await {
-                        Ok(info) => (
-                            (info.duration_secs.round().max(1.0) as u64)
-                                .max(if !multi { dur_secs_hint } else { 1 }),
-                            (info.height > 0)
-                                .then(|| format!("{}p", info.height))
-                                .or_else(|| meta.resolved_resolution.clone()),
-                        ),
-                        Err(_) => (dur_secs_hint.max(1), meta.resolved_resolution.clone()),
-                    }
+            let duration_secs = if item.duration_secs > 0 {
+                if !multi && dur_secs_hint > 0 {
+                    item.duration_secs.max(dur_secs_hint)
                 } else {
-                    (dur_secs_hint.max(1), meta.resolved_resolution.clone())
-                };
+                    item.duration_secs
+                }
+            } else {
+                dur_secs_hint.max(1)
+            };
+            let resolution = (item.height > 0)
+                .then(|| format!("{}p", item.height))
+                .or_else(|| meta.resolved_resolution.clone());
 
             let entry = RecordingEntry {
                 id: Uuid::new_v4().to_string(),
@@ -1371,6 +1405,11 @@ impl AppCore {
         lock.len()
     }
 
+    pub async fn finalizing_session_count(&self) -> usize {
+        let lock = self.finalizing_sessions.lock().await;
+        lock.len()
+    }
+
     pub async fn shutdown_all_recordings(&self) {
         let drained: Vec<ActiveSession> = {
             let mut lock = self.sessions.lock().await;
@@ -1477,7 +1516,7 @@ impl AppCore {
         let ffmpeg_path = resolve_ffmpeg_path(&settings, &self.app_data_dir)
             .ok_or_else(|| "Chưa tìm thấy FFmpeg để chụp ảnh.".to_string())?;
 
-        let (session_id, session_dir, last_seg) = {
+        let (session_id, session_dir, last_seg, highest_seg_hint) = {
             let sessions = self.sessions.lock().await;
             let Some(sess) = sessions.get(channel_id) else {
                 return Err("Kênh hiện không ghi hình.".to_string());
@@ -1486,10 +1525,13 @@ impl AppCore {
                 sess.session_id.clone(),
                 sess.session_dir.clone(),
                 sess.last_screenshot_segment.clone(),
+                (sess.metrics_tracker.next_seg_num > 0)
+                    .then(|| sess.metrics_tracker.next_seg_num.saturating_sub(1)),
             )
         };
 
-        let Some((seg_name, seg_path)) = find_latest_segment(&session_dir) else {
+        let Some((seg_name, seg_path)) = find_latest_segment_fast(&session_dir, highest_seg_hint)
+        else {
             if force {
                 return Err("Đang chờ hoàn thành phân đoạn video đầu tiên (4 giây)...".to_string());
             }
@@ -1542,7 +1584,7 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
             tick_counter = tick_counter.wrapping_add(1);
 
             // 1. Check active sessions: process exit, stall watchdog, real-time relay 403/404 & live metrics
-            const RECORDING_STALL_TIMEOUT_SECS: i64 = 25;
+            const RECORDING_STALL_TIMEOUT_SECS: i64 = 40;
             const RELAY_DENIED_TRIGGER_THRESHOLD: u32 = 3;
             let mut unexpected_exits: Vec<(String, Option<String>)> = Vec::new();
             let mut fatal_zero_byte_exits: Vec<(String, Option<String>)> = Vec::new();
@@ -1586,35 +1628,52 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
             let mut due_screenshots: Vec<String> = Vec::new();
             let now = Utc::now();
 
-            let session_dirs: Vec<(String, PathBuf)> = {
+            let session_snapshots: Vec<(String, PathBuf, SessionMetricsTracker)> = {
                 let sessions = core.sessions.lock().await;
                 sessions
                     .iter()
-                    .map(|(cid, sess)| (cid.clone(), sess.session_dir.clone()))
+                    .map(|(cid, sess)| {
+                        (
+                            cid.clone(),
+                            sess.session_dir.clone(),
+                            sess.metrics_tracker.clone(),
+                        )
+                    })
                     .collect()
             };
-            let metrics_map: HashMap<String, (u64, u64, u32)> = if session_dirs.is_empty() {
-                HashMap::new()
-            } else {
-                tokio::task::spawn_blocking(move || {
-                    session_dirs
-                        .into_iter()
-                        .map(|(cid, dir)| (cid, get_session_metrics(&dir)))
-                        .collect()
-                })
-                .await
-                .unwrap_or_default()
-            };
+            let active_count = session_snapshots.len();
+            let metrics_map: HashMap<String, (u64, u64, u32, u64, SessionMetricsTracker)> =
+                if session_snapshots.is_empty() {
+                    HashMap::new()
+                } else {
+                    tokio::task::spawn_blocking(move || {
+                        session_snapshots
+                            .into_iter()
+                            .map(|(cid, dir, mut tracker)| {
+                                let (bytes, dur, seg_cnt, progress_bytes) =
+                                    update_session_metrics_incremental(&dir, &mut tracker);
+                                (cid, (bytes, dur, seg_cnt, progress_bytes, tracker))
+                            })
+                            .collect()
+                    })
+                    .await
+                    .unwrap_or_default()
+                };
 
             {
                 let mut sessions = core.sessions.lock().await;
                 for (cid, sess) in sessions.iter_mut() {
-                    let (bytes, dur, _) = metrics_map
-                        .get(cid)
-                        .copied()
-                        .unwrap_or((sess.last_recorded_bytes, 0, 0));
-                    if bytes > sess.last_recorded_bytes {
-                        sess.last_recorded_bytes = bytes;
+                    let (bytes, dur, _, progress_bytes) = match metrics_map.get(cid) {
+                        Some((b, d, cnt, pb, updated_tracker)) => {
+                            sess.metrics_tracker = updated_tracker.clone();
+                            (*b, *d, *cnt, *pb)
+                        }
+                        None => (sess.last_recorded_bytes, 0, 0, sess.last_progress_bytes),
+                    };
+                    if bytes > sess.last_recorded_bytes || progress_bytes > sess.last_progress_bytes
+                    {
+                        sess.last_recorded_bytes = sess.last_recorded_bytes.max(bytes);
+                        sess.last_progress_bytes = sess.last_progress_bytes.max(progress_bytes);
                         sess.last_progress_at = now;
                         sess.consecutive_zero_byte_exits = 0;
                         sess.offline_or_private_streak = 0;
@@ -1673,20 +1732,32 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                                             sess.consecutive_zero_byte_exits =
                                                 sess.consecutive_zero_byte_exits.saturating_add(1);
                                         }
-                                        if sess.grace_deadline.is_none() {
-                                            sess.grace_deadline =
-                                                Some(now + Duration::seconds(grace_secs as i64));
+                                        if bytes == 0 && sess.consecutive_zero_byte_exits >= 3 {
+                                            fatal_zero_byte_exits.push((cid.clone(), ff_err));
+                                            tauri::async_runtime::spawn(async move {
+                                                graceful_stop_session_processes(
+                                                    hung_child,
+                                                    hung_stdin,
+                                                    hung_feeder,
+                                                )
+                                                .await;
+                                            });
+                                        } else {
+                                            if sess.grace_deadline.is_none() {
+                                                sess.grace_deadline =
+                                                    Some(now + Duration::seconds(grace_secs as i64));
+                                            }
+                                            sess.grace_reason = ff_err
+                                                .clone()
+                                                .or_else(|| Some("Luồng bị đứng".to_string()));
+                                            stalled_sessions.push((
+                                                cid.clone(),
+                                                hung_child,
+                                                hung_stdin,
+                                                hung_feeder,
+                                                ff_err,
+                                            ));
                                         }
-                                        sess.grace_reason = ff_err
-                                            .clone()
-                                            .or_else(|| Some("Luồng bị đứng".to_string()));
-                                        stalled_sessions.push((
-                                            cid.clone(),
-                                            hung_child,
-                                            hung_stdin,
-                                            hung_feeder,
-                                            ff_err,
-                                        ));
                                     }
                                 } else if !sess.stop_requested_by_user {
                                     // Real-time HLS relay 403/404 signal -> fast room-status check (~3-4s)
@@ -1707,10 +1778,17 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                                         channel_ss_prefs.get(cid)
                                     {
                                         if ss_enabled {
+                                            let adaptive_interval = if active_count > 25 {
+                                                ss_interval.max(45)
+                                            } else if active_count > 12 {
+                                                ss_interval.max(30)
+                                            } else {
+                                                ss_interval
+                                            };
                                             let wait_secs = if sess.last_screenshot_segment.is_none() {
                                                 4
                                             } else {
-                                                ss_interval as i64
+                                                adaptive_interval as i64
                                             };
                                             let is_due = match sess.last_screenshot_attempt_at {
                                                 None => true,
@@ -1943,21 +2021,39 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                         eng.disk_total_bytes = total_bytes;
                         eng.save_dir_used_bytes = used_bytes;
                     }
-                    if !active_ids.is_empty() {
-                        let min_bytes = settings.min_free_disk_gb.saturating_mul(1024 * 1024 * 1024);
-                        if free_bytes > 0 && free_bytes < min_bytes {
-                            for cid in active_ids {
-                                core.enqueue_finalize_session(
-                                    Some(app.clone()),
-                                    &cid,
-                                    ChannelStatus::DiskFull,
-                                    Some(format!(
-                                        "Ổ cứng còn dưới {} GB, đã tự dừng an toàn",
-                                        settings.min_free_disk_gb
-                                    )),
-                                )
-                                .await;
+                    let min_bytes = settings.min_free_disk_gb.saturating_mul(1024 * 1024 * 1024);
+                    if !active_ids.is_empty() && free_bytes > 0 && free_bytes < min_bytes {
+                        for cid in active_ids {
+                            core.enqueue_finalize_session(
+                                Some(app.clone()),
+                                &cid,
+                                ChannelStatus::DiskFull,
+                                Some(format!(
+                                    "Ổ cứng còn dưới {} GB, đã tự dừng an toàn",
+                                    settings.min_free_disk_gb
+                                )),
+                            )
+                            .await;
+                        }
+                        changed = true;
+                    } else if free_bytes >= min_bytes.saturating_add(512 * 1024 * 1024) {
+                        let disk_full_ids: Vec<String> = {
+                            let map = core.channels.read_unpoisoned();
+                            map.values()
+                                .filter(|c| c.enabled && c.status == ChannelStatus::DiskFull)
+                                .map(|c| c.id.clone())
+                                .collect()
+                        };
+                        if !disk_full_ids.is_empty() {
+                            for cid in &disk_full_ids {
+                                core.update_channel_state(cid, |c| {
+                                    c.status = ChannelStatus::Monitoring;
+                                    c.status_detail = Some(
+                                        "Dung lượng ổ cứng đã đủ, tiếp tục theo dõi...".to_string(),
+                                    );
+                                });
                             }
+                            core.schedule_immediate_polls(&disk_full_ids).await;
                             changed = true;
                         }
                     }
@@ -1984,10 +2080,17 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                 core.emit_state(&app);
             }
 
-            // Periodically keep Library synced with files in `save_dir` (~4s)
-            if tick_counter.is_multiple_of(2) {
-                if let Err(e) = core.sync_library_with_save_dir(Some(&app), false).await {
-                    crate::logger::warn(&format!("Periodic library sync error: {}", e));
+            // Periodically keep Library synced with files in `save_dir` (~10s) without blocking the 2s monitor loop
+            if tick_counter.is_multiple_of(5) {
+                if let Ok(_probe_guard) = core.library_sync_lock.try_lock() {
+                    drop(_probe_guard);
+                    let core_sync = Arc::clone(&core);
+                    let app_sync = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(e) = core_sync.sync_library_with_save_dir(Some(&app_sync), false).await {
+                            crate::logger::warn(&format!("Periodic library sync error: {}", e));
+                        }
+                    });
                 }
             }
 
@@ -2290,10 +2393,6 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
         c
     };
 
-    let Ok(_global_permit) = core.probe_semaphore.acquire().await else {
-        return;
-    };
-
     if !ch.enabled
         || matches!(
             ch.status,
@@ -2351,12 +2450,15 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
     let platform_cfg = settings.platforms.get(&ch.platform).cloned();
     let effective_proxy = resolve_effective_proxy(&settings, ch.platform);
 
-    // Fast (~300ms) cam pre-check BEFORE acquiring heavy per-platform yt-dlp semaphore
-    // so offline/private cam rooms don't queue behind yt-dlp processes.
+    // Fast (~300ms) cam pre-check BEFORE acquiring heavy yt-dlp `probe_semaphore`
+    // so 40 offline/private cam rooms resolve quickly without queuing behind yt-dlp processes.
     let pref = ch.engine_override.unwrap_or(EnginePreference::Auto);
     let fast_early_result = if matches!(pref, EnginePreference::Auto | EnginePreference::YtDlp)
         && supports_fast_room_status(ch.platform)
     {
+        let Ok(_fast_permit) = core.fast_status_semaphore.acquire().await else {
+            return;
+        };
         match check_cam_room_status_fast(&ch, effective_proxy.as_deref(), settings.force_ipv4).await
         {
             FastRoomStatus::Offline => Some(ProbeResult::Offline),
@@ -2370,6 +2472,9 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
     let probe = if let Some(early) = fast_early_result {
         early
     } else {
+        let Ok(_global_permit) = core.probe_semaphore.acquire().await else {
+            return;
+        };
         // Channels in GraceWait get priority (bypass per-platform offline queue) so reconnect is fast
         let _plat_permit = if was_grace {
             None
@@ -2377,7 +2482,7 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
             let platform_sem = {
                 let mut lock = core.platform_semaphores.lock().await;
                 Arc::clone(lock.entry(ch.platform).or_insert_with(|| {
-                    let permits = if ch.platform.default_impersonate() { 1 } else { 2 };
+                    let permits = if ch.platform.default_impersonate() { 2 } else { 3 };
                     Arc::new(Semaphore::new(permits))
                 }))
             };
@@ -2498,7 +2603,7 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                             feeder_stderr,
                             new_relay_tokens,
                         )) => {
-                            let old_tokens = {
+                            let attach_res = {
                                 let mut lock = core.sessions.lock().await;
                                 if let Some(sess) = lock.get_mut(&channel_id) {
                                     let prev = std::mem::replace(
@@ -2515,11 +2620,10 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                                     sess.grace_reason = None;
                                     sess.offline_or_private_streak = 0;
                                     sess.last_relay_verify_at = None;
+                                    sess.metrics_tracker.last_full_scan_at = None;
                                     let (cur_bytes, _, _) = get_session_metrics(&sess.session_dir);
-                                    if cur_bytes > 0 {
-                                        sess.grace_deadline = None;
-                                    }
                                     sess.last_recorded_bytes = cur_bytes;
+                                    sess.last_progress_bytes = cur_bytes;
                                     sess.last_progress_at = Utc::now();
                                     if sess.resolved_resolution.is_none() {
                                         sess.resolved_resolution = stream.resolution_label.clone();
@@ -2536,17 +2640,25 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                                     };
                                     Ok((prev, sess.session_dir.clone(), updated_meta))
                                 } else {
-                                    Err(new_relay_tokens)
+                                    Err((new_relay_tokens, child, stdin, feeder_child))
                                 }
                             };
-                            let old_tokens = match old_tokens {
-                                Ok((prev, dir, meta)) => {
+                            match attach_res {
+                                Ok((prev_tokens, dir, meta)) => {
                                     let _ = write_session_meta(&dir, &meta).await;
-                                    prev
+                                    core.release_hls_relays(&prev_tokens);
                                 }
-                                Err(unused_tokens) => unused_tokens,
-                            };
-                            core.release_hls_relays(&old_tokens);
+                                Err((unused_tokens, orphan_child, orphan_stdin, orphan_feeder)) => {
+                                    core.release_hls_relays(&unused_tokens);
+                                    graceful_stop_session_processes(
+                                        orphan_child,
+                                        orphan_stdin,
+                                        orphan_feeder,
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            }
                             core.update_channel_state(&channel_id, |c| {
                                 c.status = ChannelStatus::Recording;
                                 c.status_detail = Some(if new_transport == RecordingTransport::YtDlpPipe {

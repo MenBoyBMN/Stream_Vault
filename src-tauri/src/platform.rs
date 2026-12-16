@@ -197,10 +197,25 @@ pub fn parse_channel_url(raw_url: &str) -> Result<ParsedChannel, String> {
         || host_matches(&host, "chaturbate.eu")
         || host_matches(&host, "chaturbate.org")
     {
-        let username = match segments.as_slice() {
-            ["p", user, ..] | ["b", user, ..] => *user,
-            [user, ..] => *user,
-            [] => return Err("URL Chaturbate thiếu tên phòng/streamer.".to_string()),
+        let query_broadcaster = if segments
+            .first()
+            .map(|s| s.eq_ignore_ascii_case("fullvideo"))
+            .unwrap_or(false)
+        {
+            Regex::new(r"[?&]b=([A-Za-z0-9._-]+)")
+                .ok()
+                .and_then(|re| re.captures(&with_scheme))
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let username = match (query_broadcaster, segments.as_slice()) {
+            (Some(user), _) => user,
+            (None, ["p", user, ..]) | (None, ["b", user, ..]) => *user,
+            (None, [user, ..]) => *user,
+            (None, []) => return Err("URL Chaturbate thiếu tên phòng/streamer.".to_string()),
         };
         let reserved = [
             "accounts",
@@ -211,6 +226,13 @@ pub fn parse_channel_url(raw_url: &str) -> Result<ParsedChannel, String> {
             "male-cams",
             "couple-cams",
             "trans-cams",
+            "followed-cams",
+            "new-cams",
+            "north-american-cams",
+            "euro-russian-cams",
+            "asian-cams",
+            "south-american-cams",
+            "fullvideo",
         ];
         if reserved.contains(&username.to_lowercase().as_str()) {
             return Err("Đây là trang danh mục, hãy dán link phòng của streamer Chaturbate.".to_string());
@@ -231,10 +253,27 @@ pub fn parse_channel_url(raw_url: &str) -> Result<ParsedChannel, String> {
         || host_matches(&host, "stripchat.live")
         || host_matches(&host, "xhamsterlive.com")
     {
-        let user = segments
-            .first()
-            .copied()
-            .ok_or_else(|| "URL Stripchat thiếu tên phòng.".to_string())?;
+        let user = match segments.as_slice() {
+            [prefix, u, ..]
+                if matches!(
+                    prefix.to_ascii_lowercase().as_str(),
+                    "cams" | "girls" | "couples" | "men" | "trans" | "user"
+                ) =>
+            {
+                *u
+            }
+            [u, ..] => {
+                let lower = u.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "cams" | "girls" | "couples" | "men" | "trans" | "user" | "tags" | "category"
+                ) {
+                    return Err("Đây là trang danh mục, hãy dán link phòng của streamer Stripchat.".to_string());
+                }
+                *u
+            }
+            [] => return Err("URL Stripchat thiếu tên phòng.".to_string()),
+        };
         let slug = sanitize_filename_segment(&user.to_lowercase());
         return Ok(ParsedChannel {
             normalized_url: format!("https://stripchat.com/{}", slug),
@@ -246,10 +285,16 @@ pub fn parse_channel_url(raw_url: &str) -> Result<ParsedChannel, String> {
 
     // 3. BongaCams (including regional & numbered mirrors)
     if is_bongacams_mirror(&host) {
-        let user = segments
-            .first()
-            .copied()
-            .ok_or_else(|| "URL BongaCams thiếu tên phòng.".to_string())?;
+        let user = match segments.as_slice() {
+            [prefix, u, ..] if prefix.eq_ignore_ascii_case("profile") => *u,
+            [u, ..] => {
+                if u.eq_ignore_ascii_case("profile") {
+                    return Err("URL BongaCams thiếu tên phòng.".to_string());
+                }
+                *u
+            }
+            [] => return Err("URL BongaCams thiếu tên phòng.".to_string()),
+        };
         let slug = sanitize_filename_segment(&user.to_lowercase());
         return Ok(ParsedChannel {
             normalized_url: format!("https://bongacams.com/{}", slug),
@@ -354,11 +399,20 @@ pub fn parse_channel_url(raw_url: &str) -> Result<ParsedChannel, String> {
 
     // 7. Twitch
     if host_matches(&host, "twitch.tv") {
-        let user = segments
-            .first()
-            .copied()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "URL Twitch thiếu tên kênh.".to_string())?;
+        let user = match segments.as_slice() {
+            [prefix, u, ..] if prefix.eq_ignore_ascii_case("popout") => *u,
+            [u, ..] => {
+                let lower = u.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "directory" | "videos" | "settings" | "downloads" | "subscriptions" | "popout"
+                ) {
+                    return Err("Đây là trang danh mục/hệ thống, hãy dán link kênh Twitch của streamer.".to_string());
+                }
+                *u
+            }
+            [] => return Err("URL Twitch thiếu tên kênh.".to_string()),
+        };
         let slug = sanitize_filename_segment(&user.to_lowercase());
         return Ok(ParsedChannel {
             normalized_url: format!("https://www.twitch.tv/{}", slug),
@@ -375,6 +429,12 @@ pub fn parse_channel_url(raw_url: &str) -> Result<ParsedChannel, String> {
             .copied()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "URL Kick thiếu tên kênh.".to_string())?;
+        if matches!(
+            user.to_ascii_lowercase().as_str(),
+            "categories" | "browse" | "following"
+        ) {
+            return Err("Đây là trang danh mục, hãy dán link kênh Kick của streamer.".to_string());
+        }
         let slug = sanitize_filename_segment(&user.to_lowercase());
         return Ok(ParsedChannel {
             normalized_url: format!("https://kick.com/{}", slug),
@@ -386,12 +446,13 @@ pub fn parse_channel_url(raw_url: &str) -> Result<ParsedChannel, String> {
 
     // 9. TikTok Live
     if host_matches(&host, "tiktok.com") {
-        let user = segments
-            .first()
-            .copied()
-            .ok_or_else(|| "URL TikTok thiếu @username.".to_string())?;
+        let user = match segments.as_slice() {
+            [prefix, u, ..] if prefix.eq_ignore_ascii_case("live") => *u,
+            [u, ..] => *u,
+            [] => return Err("URL TikTok thiếu @username.".to_string()),
+        };
         let clean_handle = user.trim_start_matches('@');
-        if clean_handle.is_empty() {
+        if clean_handle.is_empty() || clean_handle.eq_ignore_ascii_case("live") {
             return Err("URL TikTok thiếu tên kênh.".to_string());
         }
         let slug = sanitize_filename_segment(&clean_handle.to_lowercase());
@@ -795,5 +856,37 @@ mod tests {
         assert!(!s.contains(':'));
         assert!(!s.contains('*'));
         assert!(!s.contains('?'));
+    }
+
+    #[test]
+    fn parses_extended_channel_url_variants_and_rejects_categories() {
+        let sc_cat = parse_channel_url("https://stripchat.com/girls/LunaStar").unwrap();
+        assert_eq!(sc_cat.platform, Platform::Stripchat);
+        assert_eq!(sc_cat.streamer_slug, "lunastar");
+        assert_eq!(sc_cat.normalized_url, "https://stripchat.com/lunastar");
+
+        let sc_user = parse_channel_url("https://stripchat.com/user/LunaStar").unwrap();
+        assert_eq!(sc_user.streamer_slug, "lunastar");
+        assert!(parse_channel_url("https://stripchat.com/girls").is_err());
+
+        let bc_prof = parse_channel_url("https://bongacams.com/profile/Mia_Cam").unwrap();
+        assert_eq!(bc_prof.platform, Platform::BongaCams);
+        assert_eq!(bc_prof.streamer_slug, "mia_cam");
+
+        let cb_fv = parse_channel_url("https://chaturbate.com/fullvideo/?b=Alice_Live").unwrap();
+        assert_eq!(cb_fv.platform, Platform::Chaturbate);
+        assert_eq!(cb_fv.streamer_slug, "alice_live");
+        assert!(parse_channel_url("https://chaturbate.com/followed-cams/").is_err());
+
+        let tw_pop = parse_channel_url("https://www.twitch.tv/popout/Shroud/chat").unwrap();
+        assert_eq!(tw_pop.platform, Platform::Twitch);
+        assert_eq!(tw_pop.streamer_slug, "shroud");
+        assert!(parse_channel_url("https://www.twitch.tv/directory").is_err());
+
+        assert!(parse_channel_url("https://kick.com/browse").is_err());
+
+        let tt_live = parse_channel_url("https://www.tiktok.com/live/@MixiGaming").unwrap();
+        assert_eq!(tt_live.platform, Platform::TikTok);
+        assert_eq!(tt_live.normalized_url, "https://www.tiktok.com/@mixigaming/live");
     }
 }

@@ -10,8 +10,12 @@ export interface EditorClipState {
   durationSecs: number;
   width: number;
   height: number;
+  fps: number;
   hasAudio: boolean;
   vcodec: string | null;
+  acodec: string | null;
+  audioSampleRate: number | null;
+  audioChannels: number | null;
   fileSizeBytes: number;
   segments: TrimSegment[];
   historyPast: TrimSegment[][];
