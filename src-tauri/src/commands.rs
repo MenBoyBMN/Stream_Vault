@@ -8,9 +8,9 @@ use crate::editor::{
     EditorExportRequest, EditorExportResult, EditorImageInfo, EditorMediaInfo,
 };
 use crate::models::{
-    AppSettings, AppStateSnapshot, BulkAddResult, Channel, ChannelStatus, EnginePreference,
-    EngineStatus, NetworkDiagnosticReport, Platform, PlatformSpec, RecordMode, RecordingEntry,
-    RefreshAllResult, ResolutionCap,
+    AppSettings, AppStateSnapshot, BulkAddResult, Channel, ChannelGroup, ChannelStatus,
+    EnginePreference, EngineStatus, NetworkDiagnosticReport, Platform, PlatformSpec, RecordMode,
+    RecordingEntry, RefreshAllResult, ResolutionCap,
 };
 use crate::monitor::AppCore;
 use crate::platform::{parse_channel_url, supported_platform_specs};
@@ -1618,4 +1618,41 @@ pub async fn import_channels_bundle(
         skipped_count,
         errors,
     })
+}
+
+#[tauri::command]
+pub fn get_channel_groups(core: State<'_, Arc<AppCore>>) -> Result<Vec<ChannelGroup>, String> {
+    core.db.load_channel_groups()
+}
+
+#[tauri::command]
+pub fn save_channel_groups(
+    core: State<'_, Arc<AppCore>>,
+    groups: Vec<ChannelGroup>,
+) -> Result<Vec<ChannelGroup>, String> {
+    let mut seen_group_ids = HashSet::new();
+    let mut seen_channel_ids = HashSet::new();
+    let mut cleaned = Vec::with_capacity(groups.len());
+
+    for mut g in groups {
+        let id = g.id.trim().to_string();
+        if id.is_empty() || !seen_group_ids.insert(id.clone()) {
+            continue;
+        }
+        let name = g.name.trim().to_string();
+        g.id = id;
+        g.name = if name.is_empty() {
+            "Nhóm mới".to_string()
+        } else {
+            name
+        };
+        g.channel_ids.retain(|cid| {
+            let trimmed = cid.trim();
+            !trimmed.is_empty() && seen_channel_ids.insert(trimmed.to_string())
+        });
+        cleaned.push(g);
+    }
+
+    core.db.save_channel_groups(&cleaned)?;
+    Ok(cleaned)
 }

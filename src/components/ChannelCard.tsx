@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useState, type DragEvent } from "react";
 import {
   Camera,
   CameraOff,
@@ -6,6 +6,8 @@ import {
   Clock,
   Cpu,
   Eye,
+  FolderMinus,
+  GripVertical,
   HardDrive,
   ImagePlus,
   Maximize2,
@@ -20,6 +22,7 @@ import {
   Video,
   X,
 } from "lucide-react";
+import { CHANNEL_DRAG_MIME } from "./ChannelGroupBar";
 import { api } from "../lib/api";
 import {
   engineLabel,
@@ -66,6 +69,10 @@ interface ChannelCardProps {
   onAddImages: (channel: Channel) => void;
   onRemoveImage: (channelId: string, imageName: string) => void;
   onPreviewImage: (channel: Channel, index: number) => void;
+  inGroup?: boolean;
+  onRemoveFromGroup?: (channelId: string) => void;
+  onDragStartChannel?: (channelId: string) => void;
+  onDragEndChannel?: () => void;
 }
 
 const SCREENSHOT_INTERVAL_PRESETS = [5, 10, 15, 30, 60, 120] as const;
@@ -108,6 +115,10 @@ export const ChannelCard = memo(function ChannelCard({
   onAddImages,
   onRemoveImage,
   onPreviewImage,
+  inGroup = false,
+  onRemoveFromGroup,
+  onDragStartChannel,
+  onDragEndChannel,
 }: ChannelCardProps) {
   const [editingName, setEditingName] = useState(false);
   const [draftName, setDraftName] = useState(channel.displayName);
@@ -201,8 +212,27 @@ export const ChannelCard = memo(function ChannelCard({
     setEditingName(false);
   };
 
+  const handleCardDragStart = (e: DragEvent<HTMLElement>) => {
+    if (editingName || customIntervalMode) {
+      e.preventDefault();
+      return;
+    }
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("input, select, textarea, button")) {
+      e.preventDefault();
+      return;
+    }
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData(CHANNEL_DRAG_MIME, channel.id);
+    e.dataTransfer.setData("text/plain", channel.id);
+    onDragStartChannel?.(channel.id);
+  };
+
   return (
     <article
+      draggable={!editingName && !customIntervalMode}
+      onDragStart={handleCardDragStart}
+      onDragEnd={() => onDragEndChannel?.()}
       className={`group relative rounded-xl sv-card sv-card-interactive overflow-hidden transition-all ${
         isPendingApproval
           ? "border-amber-400/50 ring-1 ring-amber-400/20"
@@ -222,6 +252,14 @@ export const ChannelCard = memo(function ChannelCard({
         {/* Left: Channel Info & Telemetry */}
         <div className="min-w-[220px] flex-1 space-y-1.5">
           <div className="flex items-center gap-2 flex-wrap">
+            {onDragStartChannel && (
+              <span
+                title="Kéo thẻ kênh vào nhóm để sắp xếp"
+                className="text-zinc-600 group-hover:text-zinc-400 transition-colors cursor-grab active:cursor-grabbing shrink-0 -ml-1.5"
+              >
+                <GripVertical className="w-3.5 h-3.5" aria-hidden="true" />
+              </span>
+            )}
             <span
               className={`text-[10px] font-mono font-bold tracking-wider px-2 py-0.5 rounded-md border ${pMeta.badgeClass}`}
             >
@@ -639,6 +677,18 @@ export const ChannelCard = memo(function ChannelCard({
             >
               <Power className="w-3.5 h-3.5" />
             </button>
+
+            {inGroup && onRemoveFromGroup && (
+              <button
+                type="button"
+                onClick={() => onRemoveFromGroup(channel.id)}
+                title="Rời nhóm (đưa kênh ra danh sách tự do)"
+                aria-label="Rời nhóm"
+                className="p-1.5 rounded-lg bg-white/[0.04] border border-white/[0.06] hover:bg-amber-500/15 hover:border-amber-500/30 hover:text-amber-300 text-zinc-400 transition-colors cursor-pointer"
+              >
+                <FolderMinus className="w-3.5 h-3.5" />
+              </button>
+            )}
 
             <button
               type="button"

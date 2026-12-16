@@ -3,6 +3,7 @@ import type {
   AppSettings,
   AppStateSnapshot,
   Channel,
+  ChannelGroup,
   ChannelImportPreview,
   ChannelImportResult,
   CleanJunkRequest,
@@ -499,4 +500,28 @@ export function getMockNetworkDiagnostics(): Promise<NetworkDiagnosticReport> {
       },
     ],
   });
+}
+
+const MOCK_GROUPS_STORAGE_KEY = "sv:mock:channelGroups";
+
+export function getMockChannelGroups(): Promise<ChannelGroup[]> {
+  try {
+    const raw = window.localStorage.getItem(MOCK_GROUPS_STORAGE_KEY);
+    if (!raw) return Promise.resolve([]);
+    const parsed: unknown = JSON.parse(raw);
+    return Promise.resolve(Array.isArray(parsed) ? (parsed as ChannelGroup[]) : []);
+  } catch {
+    return Promise.resolve([]);
+  }
+}
+
+export function saveMockChannelGroups(
+  groups: ChannelGroup[]
+): Promise<ChannelGroup[]> {
+  try {
+    window.localStorage.setItem(MOCK_GROUPS_STORAGE_KEY, JSON.stringify(groups));
+  } catch {
+    // Ignore storage quota restrictions in mock mode
+  }
+  return Promise.resolve(groups);
 }

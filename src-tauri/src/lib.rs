@@ -435,6 +435,8 @@ pub fn run() {
             commands::export_channels_to_file,
             commands::preview_channels_import,
             commands::import_channels_bundle,
+            commands::get_channel_groups,
+            commands::save_channel_groups,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

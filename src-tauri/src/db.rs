@@ -1,6 +1,6 @@
 use crate::models::{
-    AppSettings, Channel, ChannelStatus, EnginePreference, Platform, RecordMode, RecordingEntry,
-    ResolutionCap,
+    AppSettings, Channel, ChannelGroup, ChannelStatus, EnginePreference, Platform, RecordMode,
+    RecordingEntry, ResolutionCap,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
@@ -250,6 +250,52 @@ impl Database {
         Ok(())
     }
 
+    fn load_channel_groups_with_conn(conn: &Connection) -> Result<Vec<ChannelGroup>, String> {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM kv_settings WHERE key = 'channel_groups'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        match raw {
+            Some(json_str) => match serde_json::from_str::<Vec<ChannelGroup>>(&json_str) {
+                Ok(groups) => Ok(groups),
+                Err(e) => {
+                    crate::logger::warn(&format!("Failed to parse channel_groups JSON: {}", e));
+                    Ok(Vec::new())
+                }
+            },
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn save_channel_groups_with_conn(
+        conn: &Connection,
+        groups: &[ChannelGroup],
+    ) -> Result<(), String> {
+        let json_str = serde_json::to_string(groups).map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO kv_settings (key, value) VALUES ('channel_groups', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![json_str],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn load_channel_groups(&self) -> Result<Vec<ChannelGroup>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        Self::load_channel_groups_with_conn(&conn)
+    }
+
+    pub fn save_channel_groups(&self, groups: &[ChannelGroup]) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        Self::save_channel_groups_with_conn(&conn, groups)
+    }
+
     pub fn list_channels(&self) -> Result<Vec<Channel>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
@@ -390,6 +436,19 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM channels WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
+        if let Ok(mut groups) = Self::load_channel_groups_with_conn(&conn) {
+            let mut changed = false;
+            for g in &mut groups {
+                let before = g.channel_ids.len();
+                g.channel_ids.retain(|cid| cid != id);
+                if g.channel_ids.len() != before {
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = Self::save_channel_groups_with_conn(&conn, &groups);
+            }
+        }
         Ok(())
     }
 
@@ -795,5 +854,34 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn channel_groups_round_trip_and_prune_on_delete() {
+        let db = Database::open_in_memory().unwrap();
+        assert!(db.load_channel_groups().unwrap().is_empty());
+
+        let groups = vec![
+            ChannelGroup {
+                id: "g1".into(),
+                name: "Ưu tiên".into(),
+                collapsed: false,
+                channel_ids: vec!["ch-a".into(), "ch-b".into()],
+            },
+            ChannelGroup {
+                id: "g2".into(),
+                name: "Khuya".into(),
+                collapsed: true,
+                channel_ids: vec![],
+            },
+        ];
+        db.save_channel_groups(&groups).unwrap();
+        let loaded = db.load_channel_groups().unwrap();
+        assert_eq!(loaded, groups);
+
+        db.delete_channel("ch-a").unwrap();
+        let after_delete = db.load_channel_groups().unwrap();
+        assert_eq!(after_delete[0].channel_ids, vec!["ch-b".to_string()]);
+        assert!(after_delete[1].collapsed);
     }
 }

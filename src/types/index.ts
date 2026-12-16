@@ -378,6 +378,13 @@ export interface ChannelImportPreview {
   items: ImportPreviewItem[];
 }
 
+export interface ChannelGroup {
+  id: string;
+  name: string;
+  collapsed: boolean;
+  channelIds: string[];
+}
+
 export interface ChannelImportResult {
   addedCount: number;
   updatedCount: number;

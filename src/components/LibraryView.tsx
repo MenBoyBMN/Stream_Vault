@@ -12,12 +12,15 @@ import {
   X,
 } from "lucide-react";
 import { useEscapeKey } from "../hooks/useEscapeKey";
+import { useDateGroupCollapse } from "../hooks/useDateGroupCollapse";
+import { groupByRecordingDate } from "../lib/dateGroups";
 import {
   formatBytes,
   formatDateTime,
   formatDuration,
   platformMeta,
 } from "../lib/format";
+import { DateGroupSection, DateGroupToggleAllButton } from "./DateGroupSection";
 import { VideoThumbnail } from "./VideoThumbnail";
 import type { Platform, RecordingEntry } from "../types";
 
@@ -98,6 +101,31 @@ export function LibraryView({
     }
     return { duration, bytes };
   }, [filtered]);
+
+  const allDateGroups = useMemo(
+    () => groupByRecordingDate(recordings, (r) => r.startedAt),
+    [recordings]
+  );
+
+  const dateGroups = useMemo(
+    () => groupByRecordingDate(filtered, (r) => r.startedAt),
+    [filtered]
+  );
+
+  const isFiltering =
+    query.trim().length > 0 ||
+    platformFilter !== "all" ||
+    sourceFilter !== "all";
+  const filterSignature = `${sourceFilter}|${platformFilter}|${query.trim().toLowerCase()}`;
+
+  const { isExpanded, toggleGroup, allExpanded, toggleAll } =
+    useDateGroupCollapse({
+      storageKey: "sv:library:dateGroups",
+      groups: dateGroups,
+      defaultExpandedKey: allDateGroups[0]?.key ?? null,
+      isFiltering,
+      filterSignature,
+    });
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -240,6 +268,13 @@ export function LibraryView({
                 </option>
               ))}
             </select>
+
+            {dateGroups.length >= 2 && (
+              <DateGroupToggleAllButton
+                allExpanded={allExpanded}
+                onToggle={toggleAll}
+              />
+            )}
           </div>
         </div>
       )}
@@ -262,141 +297,151 @@ export function LibraryView({
           </div>
         </div>
       ) : (
-        <div className="space-y-2.5">
-          {filtered.map((entry) => {
-            const pMeta = platformMeta(entry.platform);
-            const cornerTag = entry.isExternal ? "NGOÀI" : pMeta.tag;
-            const cornerClass = entry.isExternal
-              ? "bg-amber-500/20 text-amber-300 border-amber-500/35"
-              : pMeta.badgeClass;
-            return (
-              <article
-                key={entry.id}
-                className="group rounded-xl sv-card sv-card-interactive p-3.5 flex items-center justify-between gap-4 flex-wrap"
-              >
-                <div className="flex items-center gap-3.5 min-w-0 flex-1">
-                  {/* 16:9 Video Poster Tile */}
-                  <button
-                    type="button"
-                    onClick={() => setPlayingEntry(entry)}
-                    title={`Phát lại ${entry.fileName}`}
-                    className="relative w-36 aspect-video rounded-lg border border-white/[0.08] overflow-hidden shrink-0 cursor-pointer group/thumb"
+        <div className="space-y-3">
+          {dateGroups.map((group) => (
+            <DateGroupSection
+              key={group.key}
+              label={group.label}
+              count={group.items.length}
+              expanded={isExpanded(group.key)}
+              onToggle={() => toggleGroup(group.key)}
+            >
+              {group.items.map((entry) => {
+                const pMeta = platformMeta(entry.platform);
+                const cornerTag = entry.isExternal ? "NGOÀI" : pMeta.tag;
+                const cornerClass = entry.isExternal
+                  ? "bg-amber-500/20 text-amber-300 border-amber-500/35"
+                  : pMeta.badgeClass;
+                return (
+                  <article
+                    key={entry.id}
+                    className="group rounded-xl sv-card sv-card-interactive p-3.5 flex items-center justify-between gap-4 flex-wrap"
                   >
-                    <VideoThumbnail
-                      recordingId={entry.id}
-                      previewPort={previewPort}
-                      alt={`${entry.channelName} — ${entry.fileName}`}
-                      className="w-full h-full flex items-center justify-center"
-                    >
-                      {(hasImage) => (
-                        <>
-                          <span
-                            className={`relative z-10 inline-flex items-center justify-center w-8 h-8 rounded-full transition-all duration-150 shadow-sm ${
-                              hasImage
-                                ? "bg-black/50 backdrop-blur-[2px] text-white/90 opacity-80 group-hover/thumb:opacity-100 group-hover/thumb:bg-teal-500"
-                                : "bg-white/[0.08] group-hover/thumb:bg-teal-500 text-zinc-200 group-hover/thumb:text-white"
-                            }`}
-                          >
-                            <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
-                          </span>
-                          <span
-                            className={`absolute top-1.5 left-1.5 z-10 text-[9px] font-mono font-bold px-1.5 py-0.5 rounded border ${
-                              hasImage ? "backdrop-blur-sm bg-black/55 " : ""
-                            }${cornerClass}`}
-                          >
-                            {cornerTag}
-                          </span>
-                          <span className="absolute bottom-1 right-1.5 z-10 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-mono tabular-nums text-zinc-200">
-                            {formatDuration(entry.durationSecs)}
-                          </span>
-                        </>
-                      )}
-                    </VideoThumbnail>
-                  </button>
+                    <div className="flex items-center gap-3.5 min-w-0 flex-1">
+                      {/* 16:9 Video Poster Tile */}
+                      <button
+                        type="button"
+                        onClick={() => setPlayingEntry(entry)}
+                        title={`Phát lại ${entry.fileName}`}
+                        className="relative w-36 aspect-video rounded-lg border border-white/[0.08] overflow-hidden shrink-0 cursor-pointer group/thumb"
+                      >
+                        <VideoThumbnail
+                          recordingId={entry.id}
+                          previewPort={previewPort}
+                          alt={`${entry.channelName} — ${entry.fileName}`}
+                          className="w-full h-full flex items-center justify-center"
+                        >
+                          {(hasImage) => (
+                            <>
+                              <span
+                                className={`relative z-10 inline-flex items-center justify-center w-8 h-8 rounded-full transition-all duration-150 shadow-sm ${
+                                  hasImage
+                                    ? "bg-black/50 backdrop-blur-[2px] text-white/90 opacity-80 group-hover/thumb:opacity-100 group-hover/thumb:bg-teal-500"
+                                    : "bg-white/[0.08] group-hover/thumb:bg-teal-500 text-zinc-200 group-hover/thumb:text-white"
+                                }`}
+                              >
+                                <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                              </span>
+                              <span
+                                className={`absolute top-1.5 left-1.5 z-10 text-[9px] font-mono font-bold px-1.5 py-0.5 rounded border ${
+                                  hasImage ? "backdrop-blur-sm bg-black/55 " : ""
+                                }${cornerClass}`}
+                              >
+                                {cornerTag}
+                              </span>
+                              <span className="absolute bottom-1 right-1.5 z-10 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-mono tabular-nums text-zinc-200">
+                                {formatDuration(entry.durationSecs)}
+                              </span>
+                            </>
+                          )}
+                        </VideoThumbnail>
+                      </button>
 
-                  {/* Metadata */}
-                  <div className="min-w-[220px] flex-1 space-y-1">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-[15px] font-semibold text-zinc-100 truncate tracking-tight">
-                        {entry.channelName}
-                      </span>
-                      {entry.isExternal ? (
-                        <span className="text-[11px] px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/30 font-medium">
-                          Bên Ngoài
-                        </span>
-                      ) : entry.isEdited ? (
-                        <span className="text-[11px] px-2 py-0.5 rounded-md bg-violet-500/15 text-violet-300 border border-violet-500/25 font-medium">
-                          Đã chỉnh sửa
-                        </span>
-                      ) : (
-                        <span className="text-[11px] px-2 py-0.5 rounded-md bg-white/[0.05] text-zinc-300 border border-white/[0.07] font-mono">
-                          Part #{entry.partNumber}
-                        </span>
-                      )}
-                      {entry.resolution && (
-                        <span className="text-[11px] px-2 py-0.5 rounded-md bg-teal-500/10 text-teal-300 border border-teal-500/20 font-mono">
-                          {entry.resolution}
-                        </span>
-                      )}
+                      {/* Metadata */}
+                      <div className="min-w-[220px] flex-1 space-y-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-[15px] font-semibold text-zinc-100 truncate tracking-tight">
+                            {entry.channelName}
+                          </span>
+                          {entry.isExternal ? (
+                            <span className="text-[11px] px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/30 font-medium">
+                              Bên Ngoài
+                            </span>
+                          ) : entry.isEdited ? (
+                            <span className="text-[11px] px-2 py-0.5 rounded-md bg-violet-500/15 text-violet-300 border border-violet-500/25 font-medium">
+                              Đã chỉnh sửa
+                            </span>
+                          ) : (
+                            <span className="text-[11px] px-2 py-0.5 rounded-md bg-white/[0.05] text-zinc-300 border border-white/[0.07] font-mono">
+                              Part #{entry.partNumber}
+                            </span>
+                          )}
+                          {entry.resolution && (
+                            <span className="text-[11px] px-2 py-0.5 rounded-md bg-teal-500/10 text-teal-300 border border-teal-500/20 font-mono">
+                              {entry.resolution}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-3 text-xs text-zinc-400 flex-wrap font-mono tabular-nums">
+                          <span>{formatBytes(entry.fileSizeBytes)}</span>
+                          <span className="text-zinc-600">•</span>
+                          <span>{formatDateTime(entry.startedAt)}</span>
+                          <span className="text-zinc-600">•</span>
+                          <span className="font-sans text-zinc-500">
+                            {entry.isExternal ? "Video bên ngoài" : pMeta.label}
+                          </span>
+                        </div>
+
+                        <div className="text-[11px] font-mono text-zinc-500 truncate max-w-2xl">
+                          {entry.filePath}
+                        </div>
+                      </div>
                     </div>
 
-                    <div className="flex items-center gap-3 text-xs text-zinc-400 flex-wrap font-mono tabular-nums">
-                      <span>{formatBytes(entry.fileSizeBytes)}</span>
-                      <span className="text-zinc-600">•</span>
-                      <span>{formatDateTime(entry.startedAt)}</span>
-                      <span className="text-zinc-600">•</span>
-                      <span className="font-sans text-zinc-500">
-                        {entry.isExternal ? "Video bên ngoài" : pMeta.label}
-                      </span>
+                    {/* Actions */}
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setPlayingEntry(entry)}
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-xs font-medium text-white transition-colors cursor-pointer"
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                        <span>Phát lại</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onEdit(entry)}
+                        title="Đưa vào trình chỉnh sửa để cắt, ghép, xoay, chèn chữ"
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-xs font-medium text-zinc-200 transition-colors cursor-pointer"
+                      >
+                        <Scissors className="w-3.5 h-3.5 text-teal-400" />
+                        <span>Chỉnh sửa</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onOpenFolder(entry.id)}
+                        title="Mở thư mục chứa file"
+                        aria-label="Mở thư mục chứa file"
+                        className="p-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-zinc-300 transition-colors cursor-pointer"
+                      >
+                        <FolderOpen className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDelete(entry, true)}
+                        title="Xóa thẻ và xóa file video trên đĩa"
+                        aria-label="Xóa thẻ và xóa file video trên đĩa"
+                        className="p-1.5 rounded-lg bg-white/[0.04] border border-white/[0.07] hover:bg-rose-500/15 hover:border-rose-500/30 hover:text-rose-300 text-zinc-500 transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
                     </div>
-
-                    <div className="text-[11px] font-mono text-zinc-500 truncate max-w-2xl">
-                      {entry.filePath}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Actions */}
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setPlayingEntry(entry)}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-xs font-medium text-white transition-colors cursor-pointer"
-                  >
-                    <Play className="w-3.5 h-3.5 fill-current" />
-                    <span>Phát lại</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onEdit(entry)}
-                    title="Đưa vào trình chỉnh sửa để cắt, ghép, xoay, chèn chữ"
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-xs font-medium text-zinc-200 transition-colors cursor-pointer"
-                  >
-                    <Scissors className="w-3.5 h-3.5 text-teal-400" />
-                    <span>Chỉnh sửa</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onOpenFolder(entry.id)}
-                    title="Mở thư mục chứa file"
-                    aria-label="Mở thư mục chứa file"
-                    className="p-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-zinc-300 transition-colors cursor-pointer"
-                  >
-                    <FolderOpen className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onDelete(entry, true)}
-                    title="Xóa thẻ và xóa file video trên đĩa"
-                    aria-label="Xóa thẻ và xóa file video trên đĩa"
-                    className="p-1.5 rounded-lg bg-white/[0.04] border border-white/[0.07] hover:bg-rose-500/15 hover:border-rose-500/30 hover:text-rose-300 text-zinc-500 transition-colors cursor-pointer"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-              </article>
-            );
-          })}
+                  </article>
+                );
+              })}
+            </DateGroupSection>
+          ))}
         </div>
       )}
 

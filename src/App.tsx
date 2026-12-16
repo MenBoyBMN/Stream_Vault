@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
@@ -9,6 +9,7 @@ import {
   ChevronRight,
   Download,
   Eye,
+  FolderPlus,
   Pause,
   PauseCircle,
   Play,
@@ -22,6 +23,10 @@ import {
 } from "lucide-react";
 import { api } from "./lib/api";
 import {
+  assignChannelToGroup,
+  setAllChannelGroupsCollapsed,
+} from "./lib/channelGroups";
+import {
   formatDateTime,
   formatDuration,
   formatError,
@@ -29,6 +34,8 @@ import {
 } from "./lib/format";
 import { Sidebar, type NavTab } from "./components/Sidebar";
 import { ChannelCard } from "./components/ChannelCard";
+import { ChannelMonitorList } from "./components/ChannelMonitorList";
+import { DateGroupToggleAllButton } from "./components/DateGroupSection";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { AddChannelModal } from "./components/AddChannelModal";
 import {
@@ -43,6 +50,7 @@ import type {
   AppSettings,
   AppStateSnapshot,
   Channel,
+  ChannelGroup,
   EnginePreference,
   Platform,
   PlatformSpec,
@@ -110,10 +118,25 @@ export function App() {
     {}
   );
 
-  // Multi-channel filters
+  // Multi-channel filters & custom channel groups
   const [searchQuery, setSearchQuery] = useState("");
   const [platformFilter, setPlatformFilter] = useState<Platform | "all">("all");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [channelGroups, setChannelGroups] = useState<ChannelGroup[]>([]);
+  const channelGroupsRef = useRef<ChannelGroup[]>([]);
+  const [creatingGroup, setCreatingGroup] = useState(false);
+
+  const updateChannelGroups = useCallback(
+    (updater: (prev: ChannelGroup[]) => ChannelGroup[]) => {
+      const next = updater(channelGroupsRef.current);
+      channelGroupsRef.current = next;
+      setChannelGroups(next);
+      api.saveChannelGroups(next).catch((err) => {
+        setBannerError(formatError(err));
+      });
+    },
+    []
+  );
 
   const loadInitialData = useCallback(() => {
     let active = true;
@@ -138,6 +161,17 @@ export function App() {
       .listRecordings()
       .then((list) => {
         if (active) setRecordings(list);
+      })
+      .catch((err) => {
+        if (active) setBannerError(formatError(err));
+      });
+    api
+      .getChannelGroups()
+      .then((groups) => {
+        if (active) {
+          channelGroupsRef.current = groups;
+          setChannelGroups(groups);
+        }
       })
       .catch((err) => {
         if (active) setBannerError(formatError(err));
@@ -647,10 +681,18 @@ export function App() {
 
   const confirmDeleteChannel = async () => {
     if (!pendingDeleteChannel) return;
+    const deletedId = pendingDeleteChannel.id;
     setConfirmDeleteBusy(true);
     try {
-      await api.deleteChannel(pendingDeleteChannel.id);
-      if (previewChannelId === pendingDeleteChannel.id) {
+      await api.deleteChannel(deletedId);
+      const prunedGroups = assignChannelToGroup(
+        channelGroupsRef.current,
+        deletedId,
+        null
+      );
+      channelGroupsRef.current = prunedGroups;
+      setChannelGroups(prunedGroups);
+      if (previewChannelId === deletedId) {
         setPreviewChannelId(null);
       }
       setPendingDeleteChannel(null);
@@ -1167,6 +1209,37 @@ export function App() {
                         </option>
                       ))}
                     </select>
+
+                    <button
+                      type="button"
+                      onClick={() => setCreatingGroup((prev) => !prev)}
+                      title="Tạo thanh gom nhóm kênh mới"
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors shrink-0 cursor-pointer ${
+                        creatingGroup
+                          ? "bg-teal-500/15 border-teal-500/40 text-teal-200"
+                          : "bg-white/[0.04] hover:bg-white/[0.09] border-white/[0.08] text-zinc-200"
+                      }`}
+                    >
+                      <FolderPlus className="w-3.5 h-3.5 text-teal-400" />
+                      <span>Tạo nhóm</span>
+                    </button>
+
+                    {channelGroups.length >= 2 &&
+                      !searchQuery.trim() &&
+                      platformFilter === "all" &&
+                      statusFilter === "all" && (
+                        <DateGroupToggleAllButton
+                          allExpanded={channelGroups.every((g) => !g.collapsed)}
+                          onToggle={() => {
+                            const allOpen = channelGroups.every(
+                              (g) => !g.collapsed
+                            );
+                            updateChannelGroups((prev) =>
+                              setAllChannelGroupsCollapsed(prev, allOpen)
+                            );
+                          }}
+                        />
+                      )}
                   </div>
                 </div>
               )}
@@ -1191,26 +1264,25 @@ export function App() {
                     <span>Thêm kênh đầu tiên</span>
                   </button>
                 </div>
-              ) : filteredChannels.length === 0 ? (
-                <div className="rounded-xl sv-card p-10 text-center space-y-2.5">
-                  <div className="text-sm font-medium text-zinc-300">
-                    Không có kênh nào khớp với bộ lọc hiện tại
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSearchQuery("");
-                      setPlatformFilter("all");
-                      setStatusFilter("all");
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.1] text-xs text-teal-300 font-medium cursor-pointer"
-                  >
-                    Xóa bộ lọc
-                  </button>
-                </div>
               ) : (
-                <div className="space-y-3">
-                  {filteredChannels.map((ch) => (
+                <ChannelMonitorList
+                  channels={state.channels}
+                  filteredChannels={filteredChannels}
+                  isFiltering={
+                    searchQuery.trim().length > 0 ||
+                    platformFilter !== "all" ||
+                    statusFilter !== "all"
+                  }
+                  groups={channelGroups}
+                  creatingGroup={creatingGroup}
+                  onCloseCreateGroup={() => setCreatingGroup(false)}
+                  onUpdateGroups={updateChannelGroups}
+                  onResetFilters={() => {
+                    setSearchQuery("");
+                    setPlatformFilter("all");
+                    setStatusFilter("all");
+                  }}
+                  renderChannelCard={(ch, options) => (
                     <ChannelCard
                       key={ch.id}
                       channel={ch}
@@ -1224,6 +1296,10 @@ export function App() {
                         state.settings.liveScreenshotIntervalSecs
                       }
                       approvalBusy={Boolean(approvalBusyIds[ch.id])}
+                      inGroup={options.inGroup}
+                      onRemoveFromGroup={options.onRemoveFromGroup}
+                      onDragStartChannel={options.onDragStartChannel}
+                      onDragEndChannel={options.onDragEndChannel}
                       onWatch={handleWatchChannel}
                       onStop={handleStopChannel}
                       onResume={handleResumeChannel}
@@ -1243,8 +1319,8 @@ export function App() {
                       onRemoveImage={handleRemoveChannelImage}
                       onPreviewImage={handlePreviewImage}
                     />
-                  ))}
-                </div>
+                  )}
+                />
               )}
             </div>
           )}

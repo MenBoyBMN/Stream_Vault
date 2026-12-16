@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import {
   createMockChannel,
+  getMockChannelGroups,
   getMockEditorMedia,
   getMockJunkReport,
   getMockNetworkDiagnostics,
@@ -13,12 +14,14 @@ import {
   mockExportChannelsBundle,
   mockImportChannelsBundle,
   mockPreviewChannelsImport,
+  saveMockChannelGroups,
 } from "./devMock";
 import type {
   AppSettings,
   AppStateSnapshot,
   BulkAddResult,
   Channel,
+  ChannelGroup,
   ChannelImportPreview,
   ChannelImportResult,
   CleanJunkRequest,
@@ -275,6 +278,16 @@ export const api = {
           items,
           overwriteDuplicates,
         }),
+
+  getChannelGroups: async () =>
+    isBrowserDevPreview()
+      ? getMockChannelGroups()
+      : invoke<ChannelGroup[]>("get_channel_groups"),
+
+  saveChannelGroups: async (groups: ChannelGroup[]) =>
+    isBrowserDevPreview()
+      ? saveMockChannelGroups(groups)
+      : invoke<ChannelGroup[]>("save_channel_groups", { groups }),
 
   onStateUpdated: (cb: (snap: AppStateSnapshot) => void): Promise<UnlistenFn> =>
     isBrowserDevPreview()

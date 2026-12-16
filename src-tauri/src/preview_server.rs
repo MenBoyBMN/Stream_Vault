@@ -23,6 +23,9 @@ use tower_http::services::ServeFile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayTlsProfile {
+    NativeHttp1,
+    NativeTls12Http1,
+    RustlsHttp1,
     NativeTls12,
     NativeDefault,
     RustlsTls12,
@@ -32,6 +35,9 @@ pub enum RelayTlsProfile {
 impl RelayTlsProfile {
     fn fallback_order(current: Self) -> Vec<Self> {
         let all = [
+            Self::NativeHttp1,
+            Self::NativeTls12Http1,
+            Self::RustlsHttp1,
             Self::NativeTls12,
             Self::NativeDefault,
             Self::RustlsTls12,
@@ -79,6 +85,12 @@ pub fn build_relay_client_with_profile(
         .pool_idle_timeout(std::time::Duration::from_secs(60));
 
     builder = match profile {
+        RelayTlsProfile::NativeHttp1 => builder.use_native_tls().http1_only(),
+        RelayTlsProfile::NativeTls12Http1 => builder
+            .use_native_tls()
+            .max_tls_version(reqwest::tls::Version::TLS_1_2)
+            .http1_only(),
+        RelayTlsProfile::RustlsHttp1 => builder.use_rustls_tls().http1_only(),
         RelayTlsProfile::NativeTls12 => builder
             .use_native_tls()
             .max_tls_version(reqwest::tls::Version::TLS_1_2),
@@ -110,9 +122,13 @@ impl HlsRelayEntry {
         headers: HashMap<String, String>,
         proxy_url: Option<String>,
         force_ipv4: bool,
-        _prefer_tls12: bool,
+        prefer_http1: bool,
     ) -> Option<Self> {
-        let tls_profile = RelayTlsProfile::NativeDefault;
+        let tls_profile = if prefer_http1 {
+            RelayTlsProfile::NativeHttp1
+        } else {
+            RelayTlsProfile::NativeDefault
+        };
         let client = build_relay_client_with_profile(tls_profile, proxy_url.as_deref(), force_ipv4)
             .map_err(|e| {
                 crate::logger::warn(&format!("HLS relay client build warning: {}", e));
@@ -839,7 +855,7 @@ async fn fetch_upstream_for_relay(
                 .and_then(|v| v.to_str().ok())
                 .map(|s| {
                     let l = s.to_ascii_lowercase();
-                    l.contains("forbidden") || l.contains("stream_missed") || l.contains("token")
+                    l.contains("stream_missed") || l.contains("token")
                 })
                 .unwrap_or(false);
             !already_succeeded && !is_app_denial
