@@ -236,6 +236,8 @@ export interface AppSettings {
   liveScreenshotEnabled: boolean;
   liveScreenshotIntervalSecs: number;
   autoCleanupJunk: boolean;
+  autoCheckUpdates: boolean;
+  skippedUpdateVersion: string | null;
   ffmpegPathOverride: string | null;
   ytdlpPathOverride: string | null;
   streamlinkPathOverride: string | null;
@@ -303,6 +305,11 @@ export interface AppStateSnapshot {
   settings: AppSettings;
   previewPort: number;
   engineStatus: EngineStatus;
+}
+
+export interface ActiveWorkStatus {
+  activeRecordings: number;
+  activeEditorExport: boolean;
 }
 
 export type JunkCategoryId =

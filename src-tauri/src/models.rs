@@ -271,6 +271,10 @@ fn default_use_system_proxy() -> bool {
     true
 }
 
+fn default_auto_check_updates() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ResolutionCap {
@@ -503,6 +507,10 @@ pub struct AppSettings {
     pub live_screenshot_interval_secs: u64,
     #[serde(default = "default_auto_cleanup_junk")]
     pub auto_cleanup_junk: bool,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
     pub ffmpeg_path_override: Option<String>,
     pub ytdlp_path_override: Option<String>,
     #[serde(default)]
@@ -546,6 +554,8 @@ impl AppSettings {
             live_screenshot_enabled: true,
             live_screenshot_interval_secs: 15,
             auto_cleanup_junk: true,
+            auto_check_updates: true,
+            skipped_update_version: None,
             ffmpeg_path_override: None,
             ytdlp_path_override: None,
             streamlink_path_override: None,
@@ -652,4 +662,11 @@ pub struct AppStateSnapshot {
     pub settings: AppSettings,
     pub preview_port: u16,
     pub engine_status: EngineStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveWorkStatus {
+    pub active_recordings: usize,
+    pub active_editor_export: bool,
 }

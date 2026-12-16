@@ -1366,6 +1366,11 @@ impl AppCore {
         !lock.is_empty()
     }
 
+    pub async fn active_session_count(&self) -> usize {
+        let lock = self.sessions.lock().await;
+        lock.len()
+    }
+
     pub async fn shutdown_all_recordings(&self) {
         let drained: Vec<ActiveSession> = {
             let mut lock = self.sessions.lock().await;

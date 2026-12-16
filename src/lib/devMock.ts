@@ -67,6 +67,8 @@ const MOCK_STATE: AppStateSnapshot = {
     liveScreenshotEnabled: true,
     liveScreenshotIntervalSecs: 15,
     autoCleanupJunk: true,
+    autoCheckUpdates: true,
+    skippedUpdateVersion: null,
     ffmpegPathOverride: null,
     ytdlpPathOverride: null,
     streamlinkPathOverride: null,

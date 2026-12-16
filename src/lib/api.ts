@@ -17,6 +17,7 @@ import {
   saveMockChannelGroups,
 } from "./devMock";
 import type {
+  ActiveWorkStatus,
   AppSettings,
   AppStateSnapshot,
   BulkAddResult,
@@ -319,4 +320,19 @@ export const api = {
       : listen<EditorExportProgress>("editor-export-progress", (e) =>
           cb(e.payload)
         ),
+
+  onMainWindowShown: (cb: () => void): Promise<UnlistenFn> =>
+    isBrowserDevPreview()
+      ? Promise.resolve(() => {})
+      : listen<void>("main-window-shown", () => cb()),
+
+  getActiveWorkStatus: async (): Promise<ActiveWorkStatus> =>
+    isBrowserDevPreview()
+      ? { activeRecordings: 0, activeEditorExport: false }
+      : invoke<ActiveWorkStatus>("get_active_work_status"),
+
+  prepareForUpdate: async (): Promise<void> =>
+    isBrowserDevPreview()
+      ? Promise.resolve()
+      : invoke<void>("prepare_for_update"),
 };

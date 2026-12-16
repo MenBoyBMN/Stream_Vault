@@ -1,5 +1,6 @@
 import {
   BellRing,
+  Download,
   Film,
   HardDrive,
   PauseCircle,
@@ -27,6 +28,8 @@ interface SidebarProps {
   engineStatus: EngineStatus;
   maxFolderSizeGb: number;
   discreetMode: boolean;
+  availableUpdateVersion?: string | null;
+  onOpenUpdateModal?: () => void;
 }
 
 export function Sidebar({
@@ -42,6 +45,8 @@ export function Sidebar({
   engineStatus,
   maxFolderSizeGb,
   discreetMode,
+  availableUpdateVersion,
+  onOpenUpdateModal,
 }: SidebarProps) {
   const navItems: {
     id: NavTab;
@@ -72,6 +77,7 @@ export function Sidebar({
       id: "settings",
       label: "Cài đặt",
       icon: Settings,
+      badge: availableUpdateVersion ? "Mới" : undefined,
     },
   ];
 
@@ -220,6 +226,20 @@ export function Sidebar({
       </div>
 
       <div className="space-y-2.5 pt-3.5 border-t border-white/[0.06]">
+        {availableUpdateVersion && onOpenUpdateModal && (
+          <button
+            type="button"
+            onClick={onOpenUpdateModal}
+            className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-teal-500/12 hover:bg-teal-500/20 border border-teal-500/30 text-teal-200 transition-colors cursor-pointer"
+          >
+            <span className="flex items-center gap-2 text-xs font-medium min-w-0">
+              <Download className="w-3.5 h-3.5 text-teal-400 shrink-0" />
+              <span className="truncate">Cập nhật v{availableUpdateVersion}</span>
+            </span>
+            <span className="w-2 h-2 rounded-full bg-teal-400 animate-pulse shrink-0" />
+          </button>
+        )}
+
         <div className="rounded-xl bg-[#0A0D13] border border-white/[0.07] p-3 space-y-2.5">
           <div className="flex items-center justify-between text-xs">
             <span className="text-zinc-400 flex items-center gap-1.5">

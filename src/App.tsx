@@ -46,6 +46,8 @@ import { PreviewModal } from "./components/PreviewModal";
 import { LibraryView } from "./components/LibraryView";
 import { SettingsView } from "./components/SettingsView";
 import { VideoEditorView } from "./components/VideoEditorView";
+import { UpdateModal } from "./components/UpdateModal";
+import { useAppUpdater } from "./hooks/useAppUpdater";
 import type {
   AppSettings,
   AppStateSnapshot,
@@ -199,6 +201,29 @@ export function App() {
       unlistenRecsPromise.then((u) => u()).catch(() => {});
     };
   }, [loadInitialData]);
+
+  const handleSkipUpdateVersion = useCallback(
+    async (version: string) => {
+      if (!state) return;
+      try {
+        await api.updateSettings({
+          ...state.settings,
+          skippedUpdateVersion: version,
+        });
+      } catch (err) {
+        setBannerError(formatError(err));
+      }
+    },
+    [state]
+  );
+
+  const updater = useAppUpdater({
+    autoCheckUpdates: state?.settings.autoCheckUpdates ?? false,
+    skippedUpdateVersion: state?.settings.skippedUpdateVersion ?? null,
+    ghostMode: state?.settings.ghostMode ?? false,
+    ready: state !== null,
+    onSkipVersion: handleSkipUpdateVersion,
+  });
 
   const presentPlatforms = useMemo(() => {
     if (!state) return [];
@@ -774,6 +799,8 @@ export function App() {
         engineStatus={state.engineStatus}
         maxFolderSizeGb={state.settings.maxFolderSizeGb}
         discreetMode={state.settings.discreetMode || state.settings.ghostMode}
+        availableUpdateVersion={updater.availableUpdate?.version ?? null}
+        onOpenUpdateModal={updater.openUpdateModal}
       />
 
       <main
@@ -1374,6 +1401,7 @@ export function App() {
               engineStatus={state.engineStatus}
               supportedPlatforms={supportedPlatforms}
               onSaveSettings={handleSaveSettings}
+              updater={updater}
               onToggleAutoStart={async (enabled) => {
                 try {
                   await api.setAutoStart(enabled);
@@ -1714,6 +1742,20 @@ export function App() {
             </div>
           </div>
         )}
+
+      <UpdateModal
+        open={updater.modalOpen}
+        status={updater.status}
+        update={updater.availableUpdate}
+        progress={updater.downloadProgress}
+        activeWorkWarning={updater.activeWorkWarning}
+        errorMessage={updater.errorMessage}
+        onInstallNow={() => void updater.startUpdate(false)}
+        onForceStopAndInstall={() => void updater.startUpdate(true)}
+        onDismissActiveWorkWarning={updater.dismissActiveWorkWarning}
+        onDefer={updater.deferUpdate}
+        onSkipVersion={() => void updater.skipCurrentUpdate()}
+      />
     </div>
   );
 }

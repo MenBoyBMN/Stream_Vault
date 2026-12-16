@@ -8,9 +8,9 @@ use crate::editor::{
     EditorExportRequest, EditorExportResult, EditorImageInfo, EditorMediaInfo,
 };
 use crate::models::{
-    AppSettings, AppStateSnapshot, BulkAddResult, Channel, ChannelGroup, ChannelStatus,
-    EnginePreference, EngineStatus, NetworkDiagnosticReport, Platform, PlatformSpec, RecordMode,
-    RecordingEntry, RefreshAllResult, ResolutionCap,
+    ActiveWorkStatus, AppSettings, AppStateSnapshot, BulkAddResult, Channel, ChannelGroup,
+    ChannelStatus, EnginePreference, EngineStatus, NetworkDiagnosticReport, Platform, PlatformSpec,
+    RecordMode, RecordingEntry, RefreshAllResult, ResolutionCap,
 };
 use crate::monitor::AppCore;
 use crate::platform::{parse_channel_url, supported_platform_specs};
@@ -1655,4 +1655,44 @@ pub fn save_channel_groups(
 
     core.db.save_channel_groups(&cleaned)?;
     Ok(cleaned)
+}
+
+#[tauri::command]
+pub async fn get_active_work_status(
+    core: State<'_, Arc<AppCore>>,
+) -> Result<ActiveWorkStatus, String> {
+    let active_recordings = core.active_session_count().await;
+    let active_editor_export = core.editor_export_cancel.lock().await.is_some();
+    Ok(ActiveWorkStatus {
+        active_recordings,
+        active_editor_export,
+    })
+}
+
+#[tauri::command]
+pub async fn prepare_for_update(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+) -> Result<(), String> {
+    crate::logger::info("Preparing app for update: pausing monitor and stopping active work");
+    {
+        // Pause monitoring in memory only (not saved to DB) so no new recordings start mid-update
+        let mut settings = core.settings.write_unpoisoned();
+        settings.global_monitoring_paused = true;
+    }
+    {
+        let slot = core.editor_export_cancel.lock().await;
+        if let Some(ref tx) = *slot {
+            let _ = tx.send(true);
+        }
+    }
+    if core.has_active_sessions().await {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            core.shutdown_all_recordings(),
+        )
+        .await;
+    }
+    core.emit_state(&app);
+    Ok(())
 }

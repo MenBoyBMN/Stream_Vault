@@ -37,6 +37,7 @@ pub(crate) fn show_main_window(app: &tauri::AppHandle) {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        let _ = app.emit("main-window-shown", ());
     }
 }
 
@@ -114,6 +115,8 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             let app_data_dir = app
                 .path()
@@ -437,6 +440,8 @@ pub fn run() {
             commands::import_channels_bundle,
             commands::get_channel_groups,
             commands::save_channel_groups,
+            commands::get_active_work_status,
+            commands::prepare_for_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
