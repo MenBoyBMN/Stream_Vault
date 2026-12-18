@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   BellRing,
   Camera,
+  CheckSquare,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -17,6 +18,7 @@ import {
   Radio,
   RefreshCw,
   Search,
+  Trash2,
   Upload,
   Video,
   X,
@@ -44,11 +46,14 @@ import {
 } from "./components/ChannelShareModals";
 import { PreviewModal } from "./components/PreviewModal";
 import { LibraryView } from "./components/LibraryView";
+import { ActivityLogView } from "./components/ActivityLogView";
+import { NotesDrawer } from "./components/NotesDrawer";
 import { SettingsView } from "./components/SettingsView";
 import { VideoEditorView } from "./components/VideoEditorView";
 import { UpdateModal } from "./components/UpdateModal";
 import { useAppUpdater } from "./hooks/useAppUpdater";
 import type {
+  ActivityLogNavigationTarget,
   AppSettings,
   AppStateSnapshot,
   Channel,
@@ -88,6 +93,13 @@ export function App() {
   const [recordings, setRecordings] = useState<RecordingEntry[]>([]);
   const [exportQueue, setExportQueue] = useState<EditorExportQueueJob[]>([]);
   const [activeTab, setActiveTab] = useState<NavTab>("channels");
+  const [unreadLogErrorCount, setUnreadLogErrorCount] = useState(0);
+  const [logNavigationTarget, setLogNavigationTarget] =
+    useState<ActivityLogNavigationTarget | null>(null);
+  const activeTabRef = useRef<NavTab>(activeTab);
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
   const [editorHandoff, setEditorHandoff] = useState<{
     recording: RecordingEntry;
     seq: number;
@@ -129,6 +141,16 @@ export function App() {
   const [channelGroups, setChannelGroups] = useState<ChannelGroup[]>([]);
   const channelGroupsRef = useRef<ChannelGroup[]>([]);
   const [creatingGroup, setCreatingGroup] = useState(false);
+
+  // Bulk channel deletion & Quick Notes drawer
+  const [channelSelectionMode, setChannelSelectionMode] = useState(false);
+  const [selectedChannelIds, setSelectedChannelIds] = useState<Set<string>>(
+    new Set()
+  );
+  const [bulkDeleteChannelsOpen, setBulkDeleteChannelsOpen] = useState(false);
+  const [bulkDeleteChannelsBusy, setBulkDeleteChannelsBusy] = useState(false);
+  const [notesOpen, setNotesOpen] = useState(false);
+  const [notesCount, setNotesCount] = useState(0);
 
   const updateChannelGroups = useCallback(
     (updater: (prev: ChannelGroup[]) => ChannelGroup[]) => {
@@ -186,6 +208,12 @@ export function App() {
       .catch((err) => {
         if (active) setBannerError(formatError(err));
       });
+    api
+      .listNotes()
+      .then((list) => {
+        if (active) setNotesCount(list.length);
+      })
+      .catch(() => {});
     return () => {
       active = false;
     };
@@ -219,6 +247,34 @@ export function App() {
         )
       );
     });
+    const unlistenChannelGroupsPromise = api.onChannelGroupsUpdated((groups) => {
+      if (!mounted) return;
+      channelGroupsRef.current = groups;
+      setChannelGroups(groups);
+    });
+    const unlistenActivityLogPromise = api.onActivityLogBatch((batch) => {
+      if (!mounted || activeTabRef.current === "logs") return;
+      const errBatch = batch.filter((e) => e.level === "error");
+      if (errBatch.length > 0) {
+        setUnreadLogErrorCount((c) => c + errBatch.length);
+      }
+    });
+
+    api
+      .getActivityLogSummary(24)
+      .then((summary) => {
+        if (!mounted) return;
+        try {
+          const seenRaw = window.localStorage.getItem("streamvault.lastSeenLogErrorId");
+          const seenId = seenRaw ? Number(seenRaw) : 0;
+          if (summary.latestErrorId > seenId && activeTabRef.current !== "logs") {
+            setUnreadLogErrorCount((c) => (c > 0 ? c : Math.min(summary.errorCount24h || 1, 99)));
+          }
+        } catch {
+          // Ignore storage restrictions
+        }
+      })
+      .catch(() => {});
 
     return () => {
       mounted = false;
@@ -227,6 +283,8 @@ export function App() {
       unlistenRecsPromise.then((u) => u()).catch(() => {});
       unlistenExportQueuePromise.then((u) => u()).catch(() => {});
       unlistenExportProgressPromise.then((u) => u()).catch(() => {});
+      unlistenChannelGroupsPromise.then((u) => u()).catch(() => {});
+      unlistenActivityLogPromise.then((u) => u()).catch(() => {});
     };
   }, [loadInitialData]);
 
@@ -610,8 +668,119 @@ export function App() {
   useEffect(() => {
     if (activeTab === "library") {
       api.listRecordings().then((list) => setRecordings(list)).catch(() => {});
+    } else if (activeTab === "logs") {
+      setUnreadLogErrorCount(0);
+      api
+        .getActivityLogSummary(24)
+        .then((summary) => {
+          try {
+            window.localStorage.setItem(
+              "streamvault.lastSeenLogErrorId",
+              String(summary.latestErrorId)
+            );
+          } catch {
+            // Ignore storage restrictions
+          }
+        })
+        .catch(() => {});
     }
   }, [activeTab]);
+
+  const handleOpenLogsFor = useCallback(
+    (target: Omit<ActivityLogNavigationTarget, "seq">) => {
+      setLogNavigationTarget((prev) => ({
+        ...target,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+      setActiveTab("logs");
+    },
+    []
+  );
+
+  const handleConsumeLogNavigation = useCallback(() => {
+    setLogNavigationTarget(null);
+  }, []);
+
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        setNotesOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onGlobalKey);
+    return () => window.removeEventListener("keydown", onGlobalKey);
+  }, []);
+
+  useEffect(() => {
+    if (!state) return;
+    const valid = new Set(state.channels.map((c) => c.id));
+    setSelectedChannelIds((prev) => {
+      if (prev.size === 0) return prev;
+      const next = new Set(Array.from(prev).filter((id) => valid.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [state]);
+
+  const toggleChannelSelect = useCallback((channelId: string) => {
+    setSelectedChannelIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(channelId)) next.delete(channelId);
+      else next.add(channelId);
+      return next;
+    });
+  }, []);
+
+  const exitChannelSelectionMode = useCallback(() => {
+    setChannelSelectionMode(false);
+    setSelectedChannelIds(new Set());
+  }, []);
+
+  const confirmBulkDeleteChannels = async () => {
+    const ids = Array.from(selectedChannelIds);
+    if (ids.length === 0) return;
+    setBulkDeleteChannelsBusy(true);
+    try {
+      const res = await api.deleteChannelsBulk(ids);
+      if (res.errors.length > 0) {
+        setBannerError(res.errors.join(" | "));
+      }
+      const removedSet = new Set(ids);
+      const nextGroups = channelGroupsRef.current.map((g) => ({
+        ...g,
+        channelIds: g.channelIds.filter((cid) => !removedSet.has(cid)),
+      }));
+      channelGroupsRef.current = nextGroups;
+      setChannelGroups(nextGroups);
+      if (previewChannelId && removedSet.has(previewChannelId)) {
+        setPreviewChannelId(null);
+      }
+      setBulkDeleteChannelsOpen(false);
+      exitChannelSelectionMode();
+    } catch (err) {
+      setBannerError(formatError(err));
+    } finally {
+      setBulkDeleteChannelsBusy(false);
+    }
+  };
+
+  const handleBulkDeleteRecordings = useCallback(
+    async (entries: RecordingEntry[], deleteFile: boolean) => {
+      try {
+        const res = await api.deleteRecordingsBulk(
+          entries.map((e) => e.id),
+          deleteFile
+        );
+        if (res.errors.length > 0) {
+          setBannerError(res.errors.join(" | "));
+        }
+      } catch (err) {
+        setBannerError(formatError(err));
+        throw err;
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     if (!imageLightbox && !screenshotLightboxChannelId) return;
@@ -827,6 +996,9 @@ export function App() {
         channelCount={state.channels.length}
         recordingLibraryCount={recordings.length}
         exportQueueCount={activeExportCount}
+        unreadLogErrorCount={unreadLogErrorCount}
+        notesCount={notesCount}
+        onOpenNotes={() => setNotesOpen(true)}
         globalPaused={state.settings.globalMonitoringPaused}
         onToggleGlobalPause={handleToggleGlobalPause}
         engineStatus={state.engineStatus}
@@ -838,7 +1010,7 @@ export function App() {
 
       <main
         className={`flex-1 bg-[radial-gradient(ellipse_at_top,_rgba(20,184,166,0.055),_transparent_55%)] ${
-          activeTab === "editor"
+          activeTab === "editor" || activeTab === "logs"
             ? "overflow-y-auto md:overflow-hidden flex flex-col"
             : "overflow-y-auto"
         }`}
@@ -847,6 +1019,8 @@ export function App() {
           className={
             activeTab === "editor"
               ? "flex-1 min-h-0 flex flex-col p-3 gap-2.5"
+              : activeTab === "logs"
+              ? "flex-1 min-h-0 flex flex-col px-6 py-5 gap-4"
               : "w-full px-6 py-5 space-y-5"
           }
         >
@@ -1284,6 +1458,50 @@ export function App() {
                       <span>Tạo nhóm</span>
                     </button>
 
+                    <button
+                      type="button"
+                      onClick={() =>
+                        channelSelectionMode
+                          ? exitChannelSelectionMode()
+                          : setChannelSelectionMode(true)
+                      }
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors shrink-0 cursor-pointer ${
+                        channelSelectionMode
+                          ? "bg-teal-500/15 border-teal-500/40 text-teal-200"
+                          : "bg-white/[0.04] hover:bg-white/[0.09] border-white/[0.08] text-zinc-200"
+                      }`}
+                    >
+                      <CheckSquare className="w-3.5 h-3.5 text-teal-400" />
+                      <span>{channelSelectionMode ? "Xong" : "Chọn nhiều"}</span>
+                    </button>
+
+                    {channelSelectionMode && filteredChannels.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const allSelected = filteredChannels.every((c) =>
+                            selectedChannelIds.has(c.id)
+                          );
+                          if (allSelected) {
+                            setSelectedChannelIds(new Set());
+                          } else {
+                            setSelectedChannelIds(
+                              new Set(filteredChannels.map((c) => c.id))
+                            );
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.1] text-xs font-medium text-zinc-200 shrink-0 cursor-pointer"
+                      >
+                        <span>
+                          {filteredChannels.every((c) =>
+                            selectedChannelIds.has(c.id)
+                          )
+                            ? "Bỏ chọn tất cả"
+                            : `Chọn tất cả (${filteredChannels.length})`}
+                        </span>
+                      </button>
+                    )}
+
                     {channelGroups.length >= 2 &&
                       !searchQuery.trim() &&
                       platformFilter === "all" &&
@@ -1378,9 +1596,49 @@ export function App() {
                       onAddImages={handleAddChannelImages}
                       onRemoveImage={handleRemoveChannelImage}
                       onPreviewImage={handlePreviewImage}
+                      onViewLogs={(channel) =>
+                        handleOpenLogsFor({
+                          channelId: channel.id,
+                          sessionId: channel.activeSessionId,
+                          level: "all",
+                        })
+                      }
+                      selectionMode={channelSelectionMode}
+                      selected={selectedChannelIds.has(ch.id)}
+                      onToggleSelect={toggleChannelSelect}
                     />
                   )}
                 />
+              )}
+
+              {channelSelectionMode && (
+                <div className="sticky bottom-4 z-30 rounded-2xl bg-[#111520]/95 backdrop-blur-md border border-white/[0.12] shadow-2xl px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
+                  <div className="text-xs text-zinc-200">
+                    Đã chọn{" "}
+                    <strong className="font-mono text-teal-300">
+                      {selectedChannelIds.size}
+                    </strong>{" "}
+                    kênh
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={exitChannelSelectionMode}
+                      className="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-xs font-medium text-zinc-300 cursor-pointer"
+                    >
+                      Hủy chọn
+                    </button>
+                    <button
+                      type="button"
+                      disabled={selectedChannelIds.size === 0 || bulkDeleteChannelsBusy}
+                      onClick={() => setBulkDeleteChannelsOpen(true)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-45 text-xs font-semibold text-white cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Xóa đã chọn ({selectedChannelIds.size})</span>
+                    </button>
+                  </div>
+                </div>
               )}
             </div>
           )}
@@ -1405,6 +1663,7 @@ export function App() {
                 setActiveTab("editor");
               }}
               onDelete={handleDeleteRecording}
+              onBulkDelete={handleBulkDeleteRecordings}
             />
           )}
 
@@ -1427,8 +1686,23 @@ export function App() {
               onGoToLibrary={handleGoToLibrary}
               exportQueue={exportQueue}
               onQueueUpdated={setExportQueue}
+              onViewJobLogs={(jobId) =>
+                handleOpenLogsFor({
+                  category: "editor",
+                  jobId,
+                  level: "all",
+                })
+              }
             />
           </div>
+
+          {activeTab === "logs" && (
+            <ActivityLogView
+              channels={state.channels}
+              navigationTarget={logNavigationTarget}
+              onConsumeNavigationTarget={handleConsumeLogNavigation}
+            />
+          )}
 
           {activeTab === "settings" && (
             <SettingsView
@@ -1475,6 +1749,7 @@ export function App() {
       <ExportChannelsModal
         open={exportModalOpen}
         channels={state.channels}
+        groups={channelGroups}
         onClose={() => setExportModalOpen(false)}
       />
 
@@ -1512,6 +1787,22 @@ export function App() {
         busy={confirmDeleteBusy}
         onConfirm={confirmDeleteChannel}
         onCancel={() => setPendingDeleteChannel(null)}
+      />
+
+      <ConfirmDialog
+        open={bulkDeleteChannelsOpen}
+        title="Xác nhận xóa hàng loạt kênh"
+        description={`Bạn có chắc muốn xóa ${selectedChannelIds.size} kênh đã chọn khỏi danh sách theo dõi?\nNếu có kênh đang quay dở, hệ thống sẽ tự đóng gói MP4 an toàn và giữ lại toàn bộ video trong Thư viện.`}
+        confirmLabel={`Xóa ${selectedChannelIds.size} kênh`}
+        busy={bulkDeleteChannelsBusy}
+        onConfirm={confirmBulkDeleteChannels}
+        onCancel={() => setBulkDeleteChannelsOpen(false)}
+      />
+
+      <NotesDrawer
+        open={notesOpen}
+        onClose={() => setNotesOpen(false)}
+        onNotesCountChange={setNotesCount}
       />
 
       <ConfirmDialog

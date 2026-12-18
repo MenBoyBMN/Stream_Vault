@@ -7,6 +7,7 @@ import {
   Layers,
   Loader2,
   RotateCw,
+  ScrollText,
   Trash2,
   X,
 } from "lucide-react";
@@ -22,6 +23,7 @@ interface ExportQueueDrawerProps {
   onClearFinished: () => void;
   onOpenFolder: (filePath: string) => void;
   onGoToLibrary: () => void;
+  onViewJobLogs?: (jobId: string) => void;
 }
 
 function formatEncoderShortLabel(encoderUsed?: string): string | null {
@@ -88,6 +90,7 @@ export function ExportQueueDrawer({
   onClearFinished,
   onOpenFolder,
   onGoToLibrary,
+  onViewJobLogs,
 }: ExportQueueDrawerProps) {
   useEffect(() => {
     if (!open) return;
@@ -338,6 +341,16 @@ export function ExportQueueDrawer({
 
                     {(job.status === "failed" || job.status === "cancelled") && (
                       <>
+                        {job.status === "failed" && onViewJobLogs && (
+                          <button
+                            type="button"
+                            onClick={() => onViewJobLogs(job.id)}
+                            className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/[0.06] hover:bg-teal-500/20 border border-white/[0.08] hover:border-teal-500/35 text-[11px] font-medium text-zinc-200 hover:text-teal-200 cursor-pointer"
+                          >
+                            <ScrollText className="w-3 h-3 text-teal-400" />
+                            <span>Xem log</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => onRetry(job.id)}

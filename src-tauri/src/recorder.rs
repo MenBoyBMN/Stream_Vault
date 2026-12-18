@@ -706,6 +706,10 @@ pub async fn start_or_resume_ffmpeg_monitored(
 
     let next_seg = count_existing_segments(session_dir);
     let args = build_ffmpeg_hls_args(stream, session_dir, next_seg, proxy_url);
+    let cmd_preview = crate::activity_log::format_command_preview(
+        &ffmpeg_path.to_string_lossy(),
+        &args,
+    );
 
     let mut cmd = tokio::process::Command::new(ffmpeg_path);
     cmd.args(&args)
@@ -717,7 +721,29 @@ pub async fn start_or_resume_ffmpeg_monitored(
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Không khởi chạy được FFmpeg: {}", e))?;
+        .map_err(|e| {
+            let msg = format!("Không khởi chạy được FFmpeg: {}", e);
+            crate::activity_log::record(
+                crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Error,
+                    crate::activity_log::LogCategory::Recording,
+                    "spawn_ffmpeg",
+                    msg.clone(),
+                )
+                .error_code("FFMPEG_SPAWN_FAIL")
+                .command(cmd_preview.clone()),
+            );
+            msg
+        })?;
+    crate::activity_log::record(
+        crate::activity_log::ActivityLogInput::new(
+            crate::activity_log::LogLevel::Debug,
+            crate::activity_log::LogCategory::Recording,
+            "spawn_ffmpeg",
+            format!("Đã chạy FFmpeg HLS (từ segment #{})", next_seg),
+        )
+        .command(cmd_preview),
+    );
     let stdin = child.stdin.take();
     let recent_stderr = spawn_stderr_collector(child.stderr.take(), "ffmpeg-hls");
 
@@ -788,6 +814,11 @@ pub async fn start_or_resume_ytdlp_pipe_monitored(
     yt_args.push("--".to_string());
     yt_args.push(channel_url.to_string());
 
+    let yt_cmd_preview = crate::activity_log::format_command_preview(
+        &ytdlp_path.to_string_lossy(),
+        &yt_args,
+    );
+
     let mut yt_cmd = tokio::process::Command::new(ytdlp_path);
     yt_cmd
         .args(&yt_args)
@@ -799,7 +830,20 @@ pub async fn start_or_resume_ytdlp_pipe_monitored(
 
     let mut ytdlp_child = yt_cmd
         .spawn()
-        .map_err(|e| format!("Không khởi chạy được yt-dlp pipe: {}", e))?;
+        .map_err(|e| {
+            let msg = format!("Không khởi chạy được yt-dlp pipe: {}", e);
+            crate::activity_log::record(
+                crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Error,
+                    crate::activity_log::LogCategory::Recording,
+                    "spawn_ytdlp_pipe",
+                    msg.clone(),
+                )
+                .error_code("YTDLP_PIPE_SPAWN_FAIL")
+                .command(yt_cmd_preview.clone()),
+            );
+            msg
+        })?;
     let mut ytdlp_stdout = ytdlp_child
         .stdout
         .take()
@@ -808,6 +852,10 @@ pub async fn start_or_resume_ytdlp_pipe_monitored(
 
     let next_seg = count_existing_segments(session_dir);
     let ff_args = build_ffmpeg_pipe_hls_args(session_dir, next_seg);
+    let ff_cmd_preview = crate::activity_log::format_command_preview(
+        &ffmpeg_path.to_string_lossy(),
+        &ff_args,
+    );
     let mut ff_cmd = tokio::process::Command::new(ffmpeg_path);
     ff_cmd
         .args(&ff_args)
@@ -822,9 +870,29 @@ pub async fn start_or_resume_ytdlp_pipe_monitored(
         Err(e) => {
             let _ = ytdlp_child.kill().await;
             let _ = ytdlp_child.wait().await;
-            return Err(format!("Không khởi chạy được FFmpeg pipe: {}", e));
+            let msg = format!("Không khởi chạy được FFmpeg pipe: {}", e);
+            crate::activity_log::record(
+                crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Error,
+                    crate::activity_log::LogCategory::Recording,
+                    "spawn_ffmpeg_pipe",
+                    msg.clone(),
+                )
+                .error_code("FFMPEG_PIPE_SPAWN_FAIL")
+                .command(ff_cmd_preview),
+            );
+            return Err(msg);
         }
     };
+    crate::activity_log::record(
+        crate::activity_log::ActivityLogInput::new(
+            crate::activity_log::LogLevel::Debug,
+            crate::activity_log::LogCategory::Recording,
+            "spawn_ytdlp_pipe",
+            format!("Đã chạy yt-dlp -> FFmpeg pipe (từ segment #{})", next_seg),
+        )
+        .command(format!("{} | {}", yt_cmd_preview, ff_cmd_preview)),
+    );
     let mut ffmpeg_stdin = ffmpeg_child
         .stdin
         .take()
@@ -1636,6 +1704,29 @@ async fn run_ffmpeg_remux_input(
 
     if !exit_status.success() {
         let _ = tokio::fs::remove_file(output_path).await;
+        crate::activity_log::record(
+            crate::activity_log::ActivityLogInput::new(
+                crate::activity_log::LogLevel::Warn,
+                crate::activity_log::LogCategory::Finalize,
+                "remux_ffmpeg_attempt_fail",
+                format!(
+                    "FFmpeg remux thử nghiệm thất bại (exit {:?}): {}",
+                    exit_status.code(),
+                    stderr_tail
+                ),
+            )
+            .error_code("REMUX_ATTEMPT_FAIL")
+            .exit_code_opt(exit_status.code())
+            .duration_ms(started_at.elapsed().as_millis() as i64)
+            .details(format!(
+                "Input: {} | Output: {} | Mode: {:?} (hls_demuxer={}) | stderr:\n{}",
+                input_manifest_path.display(),
+                output_path.display(),
+                audio_mode,
+                use_hls_demuxer,
+                stderr_tail
+            )),
+        );
         return Ok((
             false,
             format!("ffmpeg exit {:?}{}", exit_status.code(), stderr_suffix),
@@ -1781,17 +1872,27 @@ pub async fn finalize_session_to_mp4_with_guard(
             .sum();
         let use_faststart = group_input_bytes <= FASTSTART_MAX_INPUT_BYTES;
         let max_cap_secs = compute_remux_max_timeout_secs(group_input_bytes);
-        crate::logger::info(&format!(
-            "Starting remux group {}/{}: {} segments ({} runs, {:.1} MB), faststart={}, cap={}s -> {}",
-            idx + 1,
-            group_total,
-            group.segment_count(),
-            group.runs.len(),
-            group_input_bytes as f64 / (1024.0 * 1024.0),
-            use_faststart,
-            max_cap_secs,
-            target_mp4.display()
-        ));
+        crate::activity_log::record(
+            crate::activity_log::ActivityLogInput::new(
+                crate::activity_log::LogLevel::Info,
+                crate::activity_log::LogCategory::Finalize,
+                "remux_start",
+                format!(
+                    "Bắt đầu đóng gói nhóm {}/{}: {} segment ({} runs, {:.1} MB, faststart={})",
+                    idx + 1,
+                    group_total,
+                    group.segment_count(),
+                    group.runs.len(),
+                    group_input_bytes as f64 / (1024.0 * 1024.0),
+                    use_faststart
+                ),
+            )
+            .details(format!(
+                "Đích: {}\nTimeout trần: {}s",
+                target_mp4.display(),
+                max_cap_secs
+            )),
+        );
 
         // Primary: native HLS demuxer + video stream copy + audio gap resync (prevents MP4 stts drift)
         let primary_audio_mode = if group.has_audio {
@@ -1900,13 +2001,23 @@ pub async fn finalize_session_to_mp4_with_guard(
                 pix_fmt: None,
                 file_size_bytes: group_input_bytes,
             });
-            crate::logger::info(&format!(
-                "Finalized verified MP4 ({} segments, {:.1} MB, faststart={}): {}",
-                group.segment_count(),
-                group_input_bytes as f64 / (1024.0 * 1024.0),
-                use_faststart,
-                target_mp4.display()
-            ));
+            crate::activity_log::record(
+                crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Info,
+                    crate::activity_log::LogCategory::Finalize,
+                    "remux_mp4_ok",
+                    format!(
+                        "Đóng gói MP4 hoàn tất ({} segment, {:.1} MB): {}",
+                        group.segment_count(),
+                        probed.file_size_bytes as f64 / (1024.0 * 1024.0),
+                        target_mp4
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("recording.mp4")
+                    ),
+                )
+                .details(format!("Đường dẫn: {}", target_mp4.display())),
+            );
             finalized_items.push(FinalizedMedia {
                 path: target_mp4,
                 duration_secs: probed.duration_secs.round().max(1.0) as u64,
@@ -1972,12 +2083,24 @@ pub async fn finalize_session_to_mp4_with_guard(
                 pix_fmt: None,
                 file_size_bytes: group_input_bytes,
             });
-            crate::logger::warn(&format!(
-                "Finalized MKV fallback ({} segments, {:.1} MB): {}",
-                group.segment_count(),
-                group_input_bytes as f64 / (1024.0 * 1024.0),
-                target_mkv.display()
-            ));
+            crate::activity_log::record(
+                crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Warn,
+                    crate::activity_log::LogCategory::Finalize,
+                    "remux_mkv_fallback",
+                    format!(
+                        "Đóng gói MP4 thất bại, chuyển sang MKV dự phòng ({} segment, {:.1} MB)",
+                        group.segment_count(),
+                        probed.file_size_bytes as f64 / (1024.0 * 1024.0)
+                    ),
+                )
+                .error_code("MP4_REMUX_FALLBACK_MKV")
+                .details(format!(
+                    "Đích MKV: {}\nLý do MP4 thất bại:\n{}",
+                    target_mkv.display(),
+                    mp4_errors.join("\n")
+                )),
+            );
             finalized_items.push(FinalizedMedia {
                 path: target_mkv,
                 duration_secs: probed.duration_secs.round().max(1.0) as u64,

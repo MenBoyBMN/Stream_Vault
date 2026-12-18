@@ -16,6 +16,7 @@ import {
   Play,
   Power,
   RefreshCw,
+  ScrollText,
   SlidersHorizontal,
   Square,
   Trash2,
@@ -69,10 +70,14 @@ interface ChannelCardProps {
   onAddImages: (channel: Channel) => void;
   onRemoveImage: (channelId: string, imageName: string) => void;
   onPreviewImage: (channel: Channel, index: number) => void;
+  onViewLogs?: (channel: Channel) => void;
   inGroup?: boolean;
   onRemoveFromGroup?: (channelId: string) => void;
   onDragStartChannel?: (channelId: string) => void;
   onDragEndChannel?: () => void;
+  selectionMode?: boolean;
+  selected?: boolean;
+  onToggleSelect?: (channelId: string) => void;
 }
 
 const SCREENSHOT_INTERVAL_PRESETS = [5, 10, 15, 30, 60, 120] as const;
@@ -115,10 +120,14 @@ export const ChannelCard = memo(function ChannelCard({
   onAddImages,
   onRemoveImage,
   onPreviewImage,
+  onViewLogs,
   inGroup = false,
   onRemoveFromGroup,
   onDragStartChannel,
   onDragEndChannel,
+  selectionMode = false,
+  selected = false,
+  onToggleSelect,
 }: ChannelCardProps) {
   const [editingName, setEditingName] = useState(false);
   const [draftName, setDraftName] = useState(channel.displayName);
@@ -213,7 +222,7 @@ export const ChannelCard = memo(function ChannelCard({
   };
 
   const handleCardDragStart = (e: DragEvent<HTMLElement>) => {
-    if (editingName || customIntervalMode) {
+    if (selectionMode || editingName || customIntervalMode) {
       e.preventDefault();
       return;
     }
@@ -230,11 +239,21 @@ export const ChannelCard = memo(function ChannelCard({
 
   return (
     <article
-      draggable={!editingName && !customIntervalMode}
+      draggable={!selectionMode && !editingName && !customIntervalMode}
       onDragStart={handleCardDragStart}
       onDragEnd={() => onDragEndChannel?.()}
+      onClick={(e) => {
+        if (!selectionMode || !onToggleSelect) return;
+        const target = e.target as HTMLElement | null;
+        if (target?.closest("button, input, select, textarea, a")) return;
+        onToggleSelect(channel.id);
+      }}
       className={`group relative rounded-xl sv-card sv-card-interactive overflow-hidden transition-all ${
-        isPendingApproval
+        selectionMode ? "cursor-pointer" : ""
+      } ${
+        selectionMode && selected
+          ? "border-teal-400/70 ring-1 ring-teal-400/40 bg-teal-500/[0.06]"
+          : isPendingApproval
           ? "border-amber-400/50 ring-1 ring-amber-400/20"
           : channel.status === "recording"
           ? "border-rose-500/35"
@@ -252,13 +271,33 @@ export const ChannelCard = memo(function ChannelCard({
         {/* Left: Channel Info & Telemetry */}
         <div className="min-w-[220px] flex-1 space-y-1.5">
           <div className="flex items-center gap-2 flex-wrap">
-            {onDragStartChannel && (
-              <span
-                title="Kéo thẻ kênh vào nhóm để sắp xếp"
-                className="text-zinc-600 group-hover:text-zinc-400 transition-colors cursor-grab active:cursor-grabbing shrink-0 -ml-1.5"
+            {selectionMode ? (
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={selected}
+                aria-label={`Chọn kênh ${channel.displayName}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleSelect?.(channel.id);
+                }}
+                className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 transition-colors cursor-pointer -ml-1.5 ${
+                  selected
+                    ? "bg-teal-500 border-teal-400 text-zinc-950"
+                    : "bg-white/[0.04] border-white/[0.25] hover:border-teal-400/70"
+                }`}
               >
-                <GripVertical className="w-3.5 h-3.5" aria-hidden="true" />
-              </span>
+                {selected && <Check className="w-3 h-3 stroke-[3]" />}
+              </button>
+            ) : (
+              onDragStartChannel && (
+                <span
+                  title="Kéo thẻ kênh vào nhóm để sắp xếp"
+                  className="text-zinc-600 group-hover:text-zinc-400 transition-colors cursor-grab active:cursor-grabbing shrink-0 -ml-1.5"
+                >
+                  <GripVertical className="w-3.5 h-3.5" aria-hidden="true" />
+                </span>
+              )
             )}
             <span
               className={`text-[10px] font-mono font-bold tracking-wider px-2 py-0.5 rounded-md border ${pMeta.badgeClass}`}
@@ -352,6 +391,17 @@ export const ChannelCard = memo(function ChannelCard({
                 {channel.statusDetail}
               </span>
             )}
+            {channel.statusDetail && isErrorLike && onViewLogs && (
+              <button
+                type="button"
+                onClick={() => onViewLogs(channel)}
+                title="Mở nhật ký hoạt động lọc theo kênh này"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.05] hover:bg-teal-500/15 border border-white/[0.08] hover:border-teal-500/35 text-[11px] text-zinc-300 hover:text-teal-200 transition-colors cursor-pointer"
+              >
+                <ScrollText className="w-3 h-3 text-teal-400" />
+                <span>Xem log</span>
+              </button>
+            )}
           </div>
 
           {isRecordingOrGrace || channel.status === "finalizing" ? (
@@ -405,6 +455,7 @@ export const ChannelCard = memo(function ChannelCard({
                 <img
                   src={snapshotUrl}
                   alt={`Screenshot ${channel.displayName}`}
+                  draggable={false}
                   className={`w-full h-full object-cover transition-all duration-200 ${
                     effectiveScreenshotEnabled
                       ? "group-hover/snap:scale-[1.03]"
@@ -535,6 +586,7 @@ export const ChannelCard = memo(function ChannelCard({
                   src={api.channelImageUrl(previewPort, channel.id, imgName)}
                   alt={`${channel.displayName} #${idx + 1}`}
                   loading="lazy"
+                  draggable={false}
                   className="w-full h-full object-cover transition-transform duration-200 group-hover/img:scale-105"
                 />
               </button>

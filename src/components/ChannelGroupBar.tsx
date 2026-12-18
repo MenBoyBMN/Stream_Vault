@@ -161,6 +161,12 @@ export function ChannelGroupBar({
   };
 
   const handleBarDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (hasChannelPayload(e)) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      if (!isChannelDragOver) setIsChannelDragOver(true);
+      return;
+    }
     if (hasGroupPayload(e)) {
       e.preventDefault();
       e.stopPropagation();
@@ -177,6 +183,14 @@ export function ChannelGroupBar({
   };
 
   const handleBarDrop = (e: DragEvent<HTMLDivElement>) => {
+    const channelId = extractChannelId(e);
+    if (channelId) {
+      e.preventDefault();
+      e.stopPropagation();
+      setIsChannelDragOver(false);
+      onDropChannel(group.id, channelId);
+      return;
+    }
     const sourceGroupId = extractGroupId(e);
     if (sourceGroupId && sourceGroupId !== group.id) {
       e.preventDefault();

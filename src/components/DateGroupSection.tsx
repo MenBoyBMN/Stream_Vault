@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { ChevronRight, ChevronsDownUp, ChevronsUpDown } from "lucide-react";
+import { Check, ChevronRight, ChevronsDownUp, ChevronsUpDown, Minus } from "lucide-react";
 
 interface DateGroupSectionProps {
   label: string;
@@ -7,6 +7,10 @@ interface DateGroupSectionProps {
   expanded: boolean;
   onToggle: () => void;
   compact?: boolean;
+  selectionMode?: boolean;
+  allSelected?: boolean;
+  someSelected?: boolean;
+  onToggleSelectAll?: () => void;
   children: ReactNode;
 }
 
@@ -19,50 +23,79 @@ export function DateGroupSection({
   expanded,
   onToggle,
   compact = false,
+  selectionMode = false,
+  allSelected = false,
+  someSelected = false,
+  onToggleSelectAll,
   children,
 }: DateGroupSectionProps) {
   return (
     <section aria-label={label}>
-      <button
-        type="button"
-        aria-expanded={expanded}
-        onClick={onToggle}
-        className="w-full h-7 px-1.5 rounded-md flex items-center gap-2 text-left select-none cursor-pointer group/datebar transition-colors hover:bg-white/[0.035]"
-      >
-        <ChevronRight
-          className={`w-3.5 h-3.5 shrink-0 transition-transform duration-150 ${
-            expanded
-              ? "rotate-90 text-teal-400"
-              : "text-zinc-500 group-hover/datebar:text-zinc-300"
-          }`}
-        />
-        <span
-          className={`text-xs font-medium tracking-tight shrink-0 transition-colors ${
-            expanded
-              ? "text-zinc-100"
-              : "text-zinc-400 group-hover/datebar:text-zinc-200"
-          }`}
+      <div className="w-full h-7 px-1.5 rounded-md flex items-center gap-2 select-none group/datebar transition-colors hover:bg-white/[0.035]">
+        {selectionMode && onToggleSelectAll && (
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={allSelected ? true : someSelected ? "mixed" : false}
+            aria-label={`Chọn tất cả trong ${label}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleSelectAll();
+            }}
+            className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+              allSelected || someSelected
+                ? "bg-teal-500 border-teal-400 text-zinc-950"
+                : "bg-white/[0.04] border-white/[0.25] hover:border-teal-400/70"
+            }`}
+          >
+            {allSelected ? (
+              <Check className="w-3 h-3 stroke-[3]" />
+            ) : someSelected ? (
+              <Minus className="w-3 h-3 stroke-[3]" />
+            ) : null}
+          </button>
+        )}
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={onToggle}
+          className="flex-1 h-full flex items-center gap-2 text-left cursor-pointer min-w-0"
         >
-          {label}
-        </span>
-        <span
-          className={`text-[10px] font-mono tabular-nums px-1.5 py-px rounded border shrink-0 transition-colors ${
-            expanded
-              ? "bg-teal-500/12 text-teal-300 border-teal-500/25"
-              : "bg-white/[0.04] text-zinc-500 border-white/[0.07] group-hover/datebar:text-zinc-300 group-hover/datebar:border-white/[0.12]"
-          }`}
-        >
-          {count}
-        </span>
-        <span
-          aria-hidden="true"
-          className={`h-px flex-1 transition-colors ${
-            expanded
-              ? "bg-teal-500/20 group-hover/datebar:bg-teal-500/35"
-              : "bg-white/[0.07] group-hover/datebar:bg-white/[0.14]"
-          }`}
-        />
-      </button>
+          <ChevronRight
+            className={`w-3.5 h-3.5 shrink-0 transition-transform duration-150 ${
+              expanded
+                ? "rotate-90 text-teal-400"
+                : "text-zinc-500 group-hover/datebar:text-zinc-300"
+            }`}
+          />
+          <span
+            className={`text-xs font-medium tracking-tight shrink-0 transition-colors ${
+              expanded
+                ? "text-zinc-100"
+                : "text-zinc-400 group-hover/datebar:text-zinc-200"
+            }`}
+          >
+            {label}
+          </span>
+          <span
+            className={`text-[10px] font-mono tabular-nums px-1.5 py-px rounded border shrink-0 transition-colors ${
+              expanded
+                ? "bg-teal-500/12 text-teal-300 border-teal-500/25"
+                : "bg-white/[0.04] text-zinc-500 border-white/[0.07] group-hover/datebar:text-zinc-300 group-hover/datebar:border-white/[0.12]"
+            }`}
+          >
+            {count}
+          </span>
+          <span
+            aria-hidden="true"
+            className={`h-px flex-1 transition-colors ${
+              expanded
+                ? "bg-teal-500/20 group-hover/datebar:bg-teal-500/35"
+                : "bg-white/[0.07] group-hover/datebar:bg-white/[0.14]"
+            }`}
+          />
+        </button>
+      </div>
 
       {expanded && (
         <div className={compact ? "mt-1.5 space-y-1.5" : "mt-2 space-y-2.5"}>

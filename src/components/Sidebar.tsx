@@ -7,13 +7,15 @@ import {
   PlayCircle,
   Radio,
   Scissors,
+  ScrollText,
   Settings,
   Shield,
+  StickyNote,
 } from "lucide-react";
 import { formatBytes } from "../lib/format";
 import type { EngineStatus } from "../types";
 
-export type NavTab = "channels" | "library" | "editor" | "settings";
+export type NavTab = "channels" | "library" | "editor" | "logs" | "settings";
 
 interface SidebarProps {
   activeTab: NavTab;
@@ -24,6 +26,9 @@ interface SidebarProps {
   channelCount: number;
   recordingLibraryCount: number;
   exportQueueCount?: number;
+  unreadLogErrorCount?: number;
+  notesCount?: number;
+  onOpenNotes?: () => void;
   globalPaused: boolean;
   onToggleGlobalPause: () => void;
   engineStatus: EngineStatus;
@@ -42,6 +47,9 @@ export function Sidebar({
   channelCount,
   recordingLibraryCount,
   exportQueueCount = 0,
+  unreadLogErrorCount = 0,
+  notesCount = 0,
+  onOpenNotes,
   globalPaused,
   onToggleGlobalPause,
   engineStatus,
@@ -82,6 +90,20 @@ export function Sidebar({
       liveDot: exportQueueCount > 0,
       liveDotTitle: "Đang xuất video trong hàng đợi",
       liveDotTone: "teal",
+    },
+    {
+      id: "logs",
+      label: "Nhật ký",
+      icon: ScrollText,
+      badge:
+        unreadLogErrorCount > 0
+          ? unreadLogErrorCount > 99
+            ? "99+"
+            : `${unreadLogErrorCount}`
+          : undefined,
+      liveDot: unreadLogErrorCount > 0,
+      liveDotTitle: "Có lỗi mới trong nhật ký hoạt động",
+      liveDotTone: "rose",
     },
     {
       id: "settings",
@@ -223,7 +245,9 @@ export function Sidebar({
                 {item.badge !== undefined && (
                   <span
                     className={`text-[11px] font-mono tabular-nums px-1.5 py-0.5 rounded-md ${
-                      active
+                      item.id === "logs" && !active && unreadLogErrorCount > 0
+                        ? "bg-rose-500/20 text-rose-300 border border-rose-500/35"
+                        : active
                         ? "bg-teal-500/15 text-teal-300 border border-teal-500/25"
                         : "bg-white/[0.05] text-zinc-400"
                     }`}
@@ -238,6 +262,30 @@ export function Sidebar({
       </div>
 
       <div className="space-y-2.5 pt-3.5 border-t border-white/[0.06]">
+        {onOpenNotes && (
+          <button
+            type="button"
+            onClick={onOpenNotes}
+            title="Mở nhanh Ghi chú & Ý tưởng (Ctrl+Shift+N)"
+            className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white/[0.04] hover:bg-teal-500/12 border border-white/[0.07] hover:border-teal-500/35 text-zinc-200 hover:text-teal-100 transition-colors cursor-pointer"
+          >
+            <span className="flex items-center gap-2 text-xs font-medium min-w-0">
+              <StickyNote className="w-3.5 h-3.5 text-teal-400 shrink-0" />
+              <span className="truncate">Ghi chú nhanh</span>
+            </span>
+            <span className="flex items-center gap-1.5 shrink-0">
+              {notesCount > 0 && (
+                <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-white/[0.06] text-zinc-300">
+                  {notesCount}
+                </span>
+              )}
+              <span className="text-[9px] font-mono text-zinc-500 hidden sm:inline">
+                Ctrl+Shift+N
+              </span>
+            </span>
+          </button>
+        )}
+
         {availableUpdateVersion && onOpenUpdateModal && (
           <button
             type="button"

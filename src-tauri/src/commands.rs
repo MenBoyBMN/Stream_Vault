@@ -1,6 +1,12 @@
+use crate::activity_log::{
+    build_env_snapshot, clear_logs, export_logs_to_file, get_db_summary, get_trace,
+    is_debug_enabled, query_logs, set_debug_enabled, ActivityLogEntry, ActivityLogPage,
+    ActivityLogQuery, ActivityLogSummary, ExportActivityLogsRequest, ExportActivityLogsResult,
+    LogCategory,
+};
 use crate::channel_share::{
-    build_share_bundle, parse_import_source, save_avatars_for_channel, ChannelImportPreview,
-    ChannelImportResult, ImportPreviewItem,
+    build_share_bundle, merge_imported_groups, parse_import_source, save_avatars_for_channel,
+    ChannelImportPreview, ChannelImportResult, ImportPreviewItem, SharedChannelGroup,
 };
 use crate::cleaner::{CleanJunkRequest, CleanJunkResult, JunkScanReport};
 use crate::editor::{
@@ -10,9 +16,10 @@ use crate::editor::{
     EditorExportResult, EditorImageInfo, EditorMediaInfo, ExportEncoder,
 };
 use crate::models::{
-    ActiveWorkStatus, AppSettings, AppStateSnapshot, BulkAddResult, Channel, ChannelGroup,
-    ChannelStatus, EnginePreference, EngineStatus, NetworkDiagnosticReport, Platform, PlatformSpec,
-    RecordMode, RecordingEntry, RefreshAllResult, ResolutionCap,
+    ActiveWorkStatus, AppSettings, AppStateSnapshot, BulkAddResult, BulkDeleteChannelsResult,
+    BulkDeleteRecordingsResult, Channel, ChannelGroup, ChannelStatus, EnginePreference,
+    EngineStatus, NetworkDiagnosticReport, Platform, PlatformSpec, QuickNote, RecordMode,
+    RecordingEntry, RefreshAllResult, ResolutionCap, SaveQuickNoteRequest,
 };
 use crate::monitor::AppCore;
 use crate::platform::{parse_channel_url, supported_platform_specs};
@@ -1088,7 +1095,19 @@ pub async fn probe_and_register_editor_media(
     let ffmpeg_path = resolve_ffmpeg_path(&settings, &core.app_data_dir)
         .ok_or_else(|| "Chưa tìm thấy FFmpeg trên hệ thống.".to_string())?;
 
-    let probed = probe_media_file(&ffmpeg_path, &path).await?;
+    let probed = probe_media_file(&ffmpeg_path, &path).await.map_err(|err| {
+        crate::activity_log::record(
+            crate::activity_log::ActivityLogInput::new(
+                crate::activity_log::LogLevel::Error,
+                crate::activity_log::LogCategory::Editor,
+                "editor_probe_fail",
+                format!("Không đọc được thông tin media '{}': {}", trimmed, err),
+            )
+            .error_code("EDITOR_PROBE_FAIL")
+            .details(err.clone()),
+        );
+        err
+    })?;
     let token = register_media_token(&core, &path);
     let file_name = path
         .file_name()
@@ -1167,7 +1186,21 @@ pub async fn create_editor_preview_proxy(
     let ffmpeg_path = resolve_ffmpeg_path(&settings, &core.app_data_dir)
         .ok_or_else(|| "Chưa tìm thấy FFmpeg trên hệ thống.".to_string())?;
 
-    let proxy_path = create_preview_proxy_file(&ffmpeg_path, &settings.save_dir, &path).await?;
+    let proxy_path = create_preview_proxy_file(&ffmpeg_path, &settings.save_dir, &path)
+        .await
+        .map_err(|err| {
+            crate::activity_log::record(
+                crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Error,
+                    crate::activity_log::LogCategory::Editor,
+                    "editor_proxy_fail",
+                    format!("Tạo proxy xem trước thất bại: {}", err),
+                )
+                .error_code("EDITOR_PROXY_FAIL")
+                .details(format!("File: {}\nLỗi: {}", trimmed, err)),
+            );
+            err
+        })?;
     let token = register_media_token(&core, &proxy_path);
 
     Ok(EditorProxyInfo {
@@ -1331,6 +1364,21 @@ fn spawn_export_queue_worker(app: AppHandle, core: Arc<AppCore>) {
             core.editor_export_queue.take_next_queued().await
         {
             emit_export_queue(&app, &running_snap);
+            let export_started = std::time::Instant::now();
+            crate::activity_log::record(
+                crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Info,
+                    crate::activity_log::LogCategory::Editor,
+                    "export_job_started",
+                    format!(
+                        "Bắt đầu xuất video '{}' ({} clip, encoder={:?})",
+                        request.output_file_name,
+                        request.clips.len(),
+                        request.encoder
+                    ),
+                )
+                .job(job_id.clone()),
+            );
 
             let settings = core.settings.read_unpoisoned().clone();
             let outcome: Result<EditorExportResult, (bool, String)> =
@@ -1366,6 +1414,56 @@ fn spawn_export_queue_worker(app: AppHandle, core: Arc<AppCore>) {
                         }
                     }
                 };
+
+            let elapsed_ms = export_started.elapsed().as_millis() as i64;
+            match &outcome {
+                Ok(res) => {
+                    crate::activity_log::record(
+                        crate::activity_log::ActivityLogInput::new(
+                            crate::activity_log::LogLevel::Info,
+                            crate::activity_log::LogCategory::Editor,
+                            "export_job_done",
+                            format!(
+                                "Xuất video hoàn tất '{}' ({:.1} MB, encoder={})",
+                                res.file_name,
+                                res.file_size_bytes as f64 / (1024.0 * 1024.0),
+                                res.encoder_used
+                            ),
+                        )
+                        .job(job_id.clone())
+                        .duration_ms(elapsed_ms),
+                    );
+                }
+                Err((true, _)) => {
+                    crate::activity_log::record(
+                        crate::activity_log::ActivityLogInput::new(
+                            crate::activity_log::LogLevel::Warn,
+                            crate::activity_log::LogCategory::Editor,
+                            "export_job_cancelled",
+                            format!("Đã hủy tác vụ xuất '{}'", request.output_file_name),
+                        )
+                        .job(job_id.clone())
+                        .duration_ms(elapsed_ms),
+                    );
+                }
+                Err((false, err)) => {
+                    crate::activity_log::record(
+                        crate::activity_log::ActivityLogInput::new(
+                            crate::activity_log::LogLevel::Error,
+                            crate::activity_log::LogCategory::Editor,
+                            "export_job_failed",
+                            format!(
+                                "Xuất video '{}' thất bại: {}",
+                                request.output_file_name, err
+                            ),
+                        )
+                        .job(job_id.clone())
+                        .error_code("EDITOR_EXPORT_FAIL")
+                        .duration_ms(elapsed_ms)
+                        .details(err.clone()),
+                    );
+                }
+            }
 
             let (ready_deletes, mut finished_snap) = core
                 .editor_export_queue
@@ -1405,6 +1503,15 @@ pub async fn enqueue_editor_export(
         .editor_export_queue
         .enqueue(request, &settings.save_dir)
         .await?;
+    crate::activity_log::record(
+        crate::activity_log::ActivityLogInput::new(
+            crate::activity_log::LogLevel::Info,
+            crate::activity_log::LogCategory::Editor,
+            "export_job_queued",
+            format!("Đã xếp hàng xuất video '{}'", job.output_file_name),
+        )
+        .job(job.id.clone()),
+    );
     emit_export_queue(&app, &snapshot);
 
     if should_spawn {
@@ -1564,14 +1671,28 @@ pub async fn export_channels_bundle(
     core: State<'_, Arc<AppCore>>,
     channel_ids: Vec<String>,
     include_avatars: bool,
+    include_groups: Option<bool>,
 ) -> Result<String, String> {
     let channels: Vec<Channel> = {
         let map = core.channels.read_unpoisoned();
         map.values().cloned().collect()
     };
+    let include_groups = include_groups.unwrap_or(true);
+    let groups = if include_groups {
+        core.db.load_channel_groups().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let app_data_dir = core.app_data_dir.clone();
     tokio::task::spawn_blocking(move || {
-        let bundle = build_share_bundle(&channels, &channel_ids, include_avatars, &app_data_dir);
+        let bundle = build_share_bundle(
+            &channels,
+            &groups,
+            &channel_ids,
+            include_avatars,
+            include_groups,
+            &app_data_dir,
+        );
         serde_json::to_string_pretty(&bundle)
             .map_err(|e| format!("Không tạo được dữ liệu JSON: {}", e))
     })
@@ -1585,6 +1706,7 @@ pub async fn export_channels_to_file(
     file_path: String,
     channel_ids: Vec<String>,
     include_avatars: bool,
+    include_groups: Option<bool>,
 ) -> Result<usize, String> {
     let trimmed = file_path.trim();
     if trimmed.is_empty() {
@@ -1594,9 +1716,22 @@ pub async fn export_channels_to_file(
         let map = core.channels.read_unpoisoned();
         map.values().cloned().collect()
     };
+    let include_groups = include_groups.unwrap_or(true);
+    let groups = if include_groups {
+        core.db.load_channel_groups().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let app_data_dir = core.app_data_dir.clone();
     let (count, json) = tokio::task::spawn_blocking(move || {
-        let bundle = build_share_bundle(&channels, &channel_ids, include_avatars, &app_data_dir);
+        let bundle = build_share_bundle(
+            &channels,
+            &groups,
+            &channel_ids,
+            include_avatars,
+            include_groups,
+            &app_data_dir,
+        );
         let count = bundle.channels.len();
         let json = serde_json::to_string_pretty(&bundle)
             .map_err(|e| format!("Không tạo được dữ liệu JSON: {}", e))?;
@@ -1666,6 +1801,7 @@ pub async fn import_channels_bundle(
     core: State<'_, Arc<AppCore>>,
     items: Vec<ImportPreviewItem>,
     overwrite_duplicates: bool,
+    groups: Option<Vec<SharedChannelGroup>>,
 ) -> Result<ChannelImportResult, String> {
     let mut enabled_added_ids: Vec<String> = Vec::new();
     let mut added_count = 0usize;
@@ -1673,6 +1809,18 @@ pub async fn import_channels_bundle(
     let mut skipped_count = 0usize;
     let mut errors: Vec<String> = Vec::new();
     let mut changed = false;
+
+    let incoming_groups = groups.unwrap_or_default();
+    let existing_groups = if !incoming_groups.is_empty() {
+        core.db.load_channel_groups().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let already_grouped_ids: HashSet<String> = existing_groups
+        .iter()
+        .flat_map(|g| g.channel_ids.iter().cloned())
+        .collect();
+    let mut eligible_url_to_id: HashMap<String, String> = HashMap::new();
 
     for item in items {
         if !item.valid {
@@ -1706,6 +1854,9 @@ pub async fn import_channels_bundle(
 
         if let Some((existing_id, no_avatars)) = existing_match {
             if !overwrite_duplicates {
+                if !already_grouped_ids.contains(&existing_id) {
+                    eligible_url_to_id.insert(norm_url.to_ascii_lowercase(), existing_id);
+                }
                 skipped_count += 1;
                 continue;
             }
@@ -1736,6 +1887,7 @@ pub async fn import_channels_bundle(
                     ch.status_detail = Some("Sẵn sàng kiểm tra".to_string());
                 }
             });
+            eligible_url_to_id.insert(norm_url.to_ascii_lowercase(), existing_id);
             updated_count += 1;
             changed = true;
             continue;
@@ -1756,7 +1908,7 @@ pub async fn import_channels_bundle(
 
         let channel = Channel {
             id: new_id.clone(),
-            url: norm_url,
+            url: norm_url.clone(),
             platform,
             streamer_slug,
             display_name,
@@ -1799,11 +1951,27 @@ pub async fn import_channels_bundle(
             let mut map = core.channels.write_unpoisoned();
             map.insert(channel.id.clone(), channel.clone());
         }
+        eligible_url_to_id.insert(norm_url.to_ascii_lowercase(), new_id);
         added_count += 1;
         if channel.enabled {
             enabled_added_ids.push(channel.id);
         }
         changed = true;
+    }
+
+    let mut groups_added_count = 0usize;
+    let mut groups_updated_count = 0usize;
+    if !incoming_groups.is_empty() {
+        let merged = merge_imported_groups(&existing_groups, &incoming_groups, &eligible_url_to_id);
+        if merged.changed {
+            if let Err(err) = core.db.save_channel_groups(&merged.groups) {
+                errors.push(format!("Không lưu được nhóm kênh: {}", err));
+            } else {
+                groups_added_count = merged.groups_added_count;
+                groups_updated_count = merged.groups_updated_count;
+                let _ = app.emit("channel-groups-updated", &merged.groups);
+            }
+        }
     }
 
     if changed {
@@ -1817,6 +1985,8 @@ pub async fn import_channels_bundle(
         added_count,
         updated_count,
         skipped_count,
+        groups_added_count,
+        groups_updated_count,
         errors,
     })
 }
@@ -1892,4 +2062,410 @@ pub async fn prepare_for_update(
     }
     core.emit_state(&app);
     Ok(())
+}
+
+#[tauri::command]
+pub async fn query_activity_logs(
+    filter: Option<ActivityLogQuery>,
+) -> Result<ActivityLogPage, String> {
+    let q = filter.unwrap_or_default();
+    tokio::task::spawn_blocking(move || query_logs(&q))
+        .await
+        .map_err(|e| format!("Lỗi tác vụ đọc nhật ký: {}", e))?
+}
+
+#[tauri::command]
+pub async fn get_activity_log_summary(
+    core: State<'_, Arc<AppCore>>,
+    since_hours: Option<u32>,
+) -> Result<ActivityLogSummary, String> {
+    let hours = since_hours.unwrap_or(24).clamp(1, 24 * 30);
+    let (total_entries, error_count_24h, warn_count_24h, latest_error_id, category_counts, issue_clusters) =
+        tokio::task::spawn_blocking(move || get_db_summary(hours))
+            .await
+            .map_err(|e| format!("Lỗi tác vụ tổng hợp nhật ký: {}", e))??;
+
+    let active_recordings = core.active_session_count().await;
+    let finalizing_sessions = core.finalizing_session_count().await;
+    let pending_approvals = core.count_pending_approvals();
+    let active_export_jobs = core
+        .editor_export_queue
+        .list_jobs()
+        .await
+        .into_iter()
+        .filter(|j| {
+            matches!(
+                j.status,
+                crate::editor::EditorExportJobStatus::Running
+                    | crate::editor::EditorExportJobStatus::Queued
+            )
+        })
+        .count();
+    let global_monitoring_paused = core.settings.read_unpoisoned().global_monitoring_paused;
+
+    Ok(ActivityLogSummary {
+        total_entries,
+        error_count_24h,
+        warn_count_24h,
+        latest_error_id,
+        debug_mode: is_debug_enabled(),
+        category_counts,
+        issue_clusters,
+        active_recordings,
+        finalizing_sessions,
+        pending_approvals,
+        active_export_jobs,
+        global_monitoring_paused,
+    })
+}
+
+#[tauri::command]
+pub async fn get_activity_log_trace(
+    session_id: Option<String>,
+    job_id: Option<String>,
+) -> Result<Vec<ActivityLogEntry>, String> {
+    tokio::task::spawn_blocking(move || get_trace(session_id.as_deref(), job_id.as_deref()))
+        .await
+        .map_err(|e| format!("Lỗi truy vết chuỗi phiên: {}", e))?
+}
+
+#[tauri::command]
+pub fn set_activity_log_debug_mode(enabled: bool) -> Result<bool, String> {
+    let val = set_debug_enabled(enabled);
+    crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+        crate::activity_log::LogLevel::Info,
+        LogCategory::System,
+        "debug_mode_toggle",
+        if val {
+            "Đã bật chế độ Debug chi tiết cho nhật ký".to_string()
+        } else {
+            "Đã tắt chế độ Debug chi tiết".to_string()
+        },
+    ));
+    Ok(val)
+}
+
+#[tauri::command]
+pub async fn clear_activity_logs(category: Option<LogCategory>) -> Result<u64, String> {
+    tokio::task::spawn_blocking(move || clear_logs(category))
+        .await
+        .map_err(|e| format!("Lỗi xóa nhật ký: {}", e))?
+}
+
+#[tauri::command]
+pub async fn export_activity_logs_to_file(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+    request: ExportActivityLogsRequest,
+) -> Result<ExportActivityLogsResult, String> {
+    let trimmed_path = request.file_path.trim();
+    if trimmed_path.is_empty() {
+        return Err("Đường dẫn file xuất log không hợp lệ.".to_string());
+    }
+
+    let engine = core.refresh_engine_status().await;
+    let settings = core.settings.read_unpoisoned().clone();
+    let (total_channels, enabled_channels, recording_channels, issue_channels) = {
+        let map = core.channels.read_unpoisoned();
+        let total = map.len();
+        let enabled = map.values().filter(|c| c.enabled).count();
+        let recording = map
+            .values()
+            .filter(|c| matches!(c.status, ChannelStatus::Recording | ChannelStatus::GraceWait))
+            .count();
+        let issues = map
+            .values()
+            .filter(|c| {
+                matches!(
+                    c.status,
+                    ChannelStatus::Error
+                        | ChannelStatus::RateLimited
+                        | ChannelStatus::LoginRequired
+                        | ChannelStatus::GeoBlocked
+                        | ChannelStatus::DiskFull
+                        | ChannelStatus::StorageFull
+                )
+            })
+            .count();
+        (total, enabled, recording, issues)
+    };
+
+    let proxy_configured = settings
+        .global_proxy_url
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || settings
+            .adult_proxy_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        || settings
+            .platforms
+            .values()
+            .any(|p| p.proxy_url.as_deref().is_some_and(|s| !s.trim().is_empty()));
+
+    let env = build_env_snapshot(
+        app.package_info().version.to_string(),
+        &engine,
+        settings.save_dir.clone(),
+        total_channels,
+        enabled_channels,
+        recording_channels,
+        issue_channels,
+        settings.max_concurrent_recordings,
+        settings.poll_interval_secs,
+        settings.grace_period_secs,
+        settings.force_ipv4,
+        settings.use_system_proxy,
+        proxy_configured,
+    );
+
+    tokio::task::spawn_blocking(move || export_logs_to_file(&request, env))
+        .await
+        .map_err(|e| format!("Lỗi tác vụ xuất file log: {}", e))?
+}
+
+#[tauri::command]
+pub fn list_notes(core: State<'_, Arc<AppCore>>) -> Result<Vec<QuickNote>, String> {
+    core.db.list_notes()
+}
+
+#[tauri::command]
+pub fn save_note(
+    core: State<'_, Arc<AppCore>>,
+    request: SaveQuickNoteRequest,
+) -> Result<QuickNote, String> {
+    let now = Utc::now().to_rfc3339();
+    let trimmed_id = request
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let existing = match trimmed_id {
+        Some(id) => core.db.get_note(id)?,
+        None => None,
+    };
+
+    let (id, created_at) = match existing {
+        Some(prev) => (prev.id, prev.created_at),
+        None => (
+            trimmed_id
+                .map(str::to_string)
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+            now.clone(),
+        ),
+    };
+
+    let note = QuickNote {
+        id,
+        title: request.title.trim().to_string(),
+        content: request.content,
+        tag: request.tag,
+        pinned: request.pinned,
+        created_at,
+        updated_at: now,
+    };
+
+    core.db.upsert_note(&note)?;
+    Ok(note)
+}
+
+#[tauri::command]
+pub fn delete_note(core: State<'_, Arc<AppCore>>, id: String) -> Result<(), String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err("Mã ghi chú không hợp lệ.".to_string());
+    }
+    core.db.delete_note(trimmed)
+}
+
+#[tauri::command]
+pub fn export_notes_to_file(file_path: String, content: String) -> Result<(), String> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return Err("Đường dẫn file xuất ghi chú không hợp lệ.".to_string());
+    }
+    let path = Path::new(trimmed);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Không tạo được thư mục lưu ghi chú: {}", e))?;
+    }
+    std::fs::write(path, content.as_bytes())
+        .map_err(|e| format!("Không ghi được file ghi chú: {}", e))
+}
+
+#[tauri::command]
+pub async fn delete_channels_bulk(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+    ids: Vec<String>,
+) -> Result<BulkDeleteChannelsResult, String> {
+    let mut seen = HashSet::new();
+    let target_ids: Vec<String> = ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+        .collect();
+
+    if target_ids.is_empty() {
+        return Ok(BulkDeleteChannelsResult {
+            deleted_count: 0,
+            errors: Vec::new(),
+        });
+    }
+
+    let mut deleted_count = 0usize;
+    let mut errors = Vec::new();
+
+    for id in &target_ids {
+        let img_dir = match safe_join_under(&core.app_data_dir.join("channel_images"), id) {
+            Ok(p) => Some(p),
+            Err(err) => {
+                errors.push(format!("{}: {}", id, err));
+                None
+            }
+        };
+
+        {
+            let mut lock = core.sessions.lock().await;
+            if let Some(sess) = lock.get_mut(id) {
+                sess.stop_requested_by_user = true;
+            }
+        }
+        {
+            let mut pa = core.pending_approvals.lock().await;
+            pa.remove(id);
+        }
+        {
+            let mut ds = core.declined_offline_streak.lock().await;
+            ds.remove(id);
+        }
+        {
+            let mut cf = core.consecutive_record_failures.lock().await;
+            cf.remove(id);
+        }
+        core.enqueue_finalize_session(Some(app.clone()), id, ChannelStatus::Idle, None)
+            .await;
+
+        if let Err(err) = core.db.delete_channel(id) {
+            errors.push(format!("{}: {}", id, err));
+            continue;
+        }
+        {
+            let mut map = core.channels.write_unpoisoned();
+            map.remove(id);
+        }
+        if let Some(dir) = img_dir {
+            if dir.is_dir() {
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+            }
+        }
+        {
+            let mut np = core.next_poll_at.lock().await;
+            np.remove(id);
+        }
+        deleted_count += 1;
+    }
+
+    if deleted_count > 0 {
+        if let Ok(groups) = core.db.load_channel_groups() {
+            let _ = app.emit("channel-groups-updated", &groups);
+        }
+        crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+            crate::activity_log::LogLevel::Info,
+            LogCategory::System,
+            "bulk_delete_channels",
+            format!("Đã xóa hàng loạt {} kênh khỏi danh sách theo dõi", deleted_count),
+        ));
+        core.emit_state(&app);
+        core.sync_alert_window(&app);
+    }
+
+    Ok(BulkDeleteChannelsResult {
+        deleted_count,
+        errors,
+    })
+}
+
+#[tauri::command]
+pub async fn delete_recordings_bulk(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+    ids: Vec<String>,
+    delete_files: bool,
+) -> Result<BulkDeleteRecordingsResult, String> {
+    let mut seen = HashSet::new();
+    let target_ids: Vec<String> = ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+        .collect();
+
+    if target_ids.is_empty() {
+        return Ok(BulkDeleteRecordingsResult {
+            deleted_count: 0,
+            freed_bytes: 0,
+            errors: Vec::new(),
+        });
+    }
+
+    let save_dir = core.settings.read_unpoisoned().save_dir.clone();
+    let mut deleted_count = 0usize;
+    let mut freed_bytes = 0u64;
+    let mut errors = Vec::new();
+
+    for id in &target_ids {
+        let path_opt = match core.db.delete_recording(id) {
+            Ok(p) => p,
+            Err(err) => {
+                errors.push(format!("{}: {}", id, err));
+                continue;
+            }
+        };
+        remove_recording_thumbnail(&core, id).await;
+        if delete_files {
+            if let Some(p) = path_opt {
+                let path = Path::new(&p);
+                remove_proxy_for_source(&save_dir, path).await;
+                if path.is_file() {
+                    let size = tokio::fs::metadata(path).await.map(|m| m.len()).unwrap_or(0);
+                    match tokio::fs::remove_file(path).await {
+                        Ok(()) => {
+                            freed_bytes = freed_bytes.saturating_add(size);
+                        }
+                        Err(err) => {
+                            errors.push(format!("{}: {}", p, err));
+                        }
+                    }
+                }
+            }
+        }
+        deleted_count += 1;
+    }
+
+    if deleted_count > 0 {
+        if delete_files {
+            core.refresh_engine_status().await;
+            core.recover_storage_full_channels(&app).await;
+            core.emit_state(&app);
+        }
+        core.emit_recordings(&app);
+        crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+            crate::activity_log::LogLevel::Info,
+            LogCategory::Library,
+            "bulk_delete_recordings",
+            format!(
+                "Đã xóa hàng loạt {} video ({:.1} MB giải phóng, deleteFiles={})",
+                deleted_count,
+                freed_bytes as f64 / (1024.0 * 1024.0),
+                delete_files
+            ),
+        ));
+    }
+
+    Ok(BulkDeleteRecordingsResult {
+        deleted_count,
+        freed_bytes,
+        errors,
+    })
 }

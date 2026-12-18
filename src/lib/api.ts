@@ -2,32 +2,49 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import {
   createMockChannel,
+  getMockActivityLogSummary,
+  getMockActivityLogTrace,
   getMockChannelGroups,
   getMockEditorExportQueue,
   getMockEditorMedia,
   getMockEditorVideoEncoders,
   getMockJunkReport,
   getMockNetworkDiagnostics,
+  getMockNotes,
   getMockPlatforms,
   getMockRecordings,
   getMockState,
   isBrowserDevPreview,
   mockCancelEditorExportJob,
   mockCleanJunk,
+  mockClearActivityLogs,
   mockClearFinishedEditorExportJobs,
+  mockDeleteChannelsBulk,
+  mockDeleteNote,
+  mockDeleteRecordingsBulk,
   mockEnqueueEditorExport,
+  mockExportActivityLogsToFile,
   mockExportChannelsBundle,
   mockImportChannelsBundle,
   mockPreviewChannelsImport,
+  mockQueryActivityLogs,
   mockRetryEditorExportJob,
+  mockSaveNote,
+  mockSetActivityLogDebugMode,
   saveMockChannelGroups,
 } from "./devMock";
 import type {
   ActiveWorkStatus,
+  ActivityLogEntry,
+  ActivityLogPage,
+  ActivityLogQuery,
+  ActivityLogSummary,
   AppSettings,
   AppStateSnapshot,
   AvailableVideoEncoder,
   BulkAddResult,
+  BulkDeleteChannelsResult,
+  BulkDeleteRecordingsResult,
   Channel,
   ChannelGroup,
   ChannelImportPreview,
@@ -43,14 +60,20 @@ import type {
   EditorProxyInfo,
   EnginePreference,
   EngineStatus,
+  ExportActivityLogsRequest,
+  ExportActivityLogsResult,
   ImportPreviewItem,
   JunkScanReport,
+  LogCategory,
   NetworkDiagnosticReport,
   PlatformSpec,
+  QuickNote,
   RecordMode,
   RecordingEntry,
   RefreshAllResult,
   ResolutionCap,
+  SaveQuickNoteRequest,
+  SharedChannelGroup,
 } from "../types";
 
 export const api = {
@@ -281,15 +304,24 @@ export const api = {
       ? Promise.resolve(() => {})
       : listen<string[]>("editor-proxies-cleared", (e) => cb(e.payload)),
 
-  exportChannelsBundle: async (channelIds: string[], includeAvatars: boolean) =>
+  exportChannelsBundle: async (
+    channelIds: string[],
+    includeAvatars: boolean,
+    includeGroups = true
+  ) =>
     isBrowserDevPreview()
-      ? mockExportChannelsBundle(channelIds)
-      : invoke<string>("export_channels_bundle", { channelIds, includeAvatars }),
+      ? mockExportChannelsBundle(channelIds, includeGroups)
+      : invoke<string>("export_channels_bundle", {
+          channelIds,
+          includeAvatars,
+          includeGroups,
+        }),
 
   exportChannelsToFile: async (
     filePath: string,
     channelIds: string[],
-    includeAvatars: boolean
+    includeAvatars: boolean,
+    includeGroups = true
   ) =>
     isBrowserDevPreview()
       ? channelIds.length
@@ -297,6 +329,7 @@ export const api = {
           filePath,
           channelIds,
           includeAvatars,
+          includeGroups,
         }),
 
   previewChannelsImport: async (source: string, isFile: boolean) =>
@@ -309,13 +342,15 @@ export const api = {
 
   importChannelsBundle: async (
     items: ImportPreviewItem[],
-    overwriteDuplicates: boolean
+    overwriteDuplicates: boolean,
+    groups: SharedChannelGroup[] = []
   ) =>
     isBrowserDevPreview()
-      ? mockImportChannelsBundle(items, overwriteDuplicates)
+      ? mockImportChannelsBundle(items, overwriteDuplicates, groups)
       : invoke<ChannelImportResult>("import_channels_bundle", {
           items,
           overwriteDuplicates,
+          groups,
         }),
 
   getChannelGroups: async () =>
@@ -327,6 +362,13 @@ export const api = {
     isBrowserDevPreview()
       ? saveMockChannelGroups(groups)
       : invoke<ChannelGroup[]>("save_channel_groups", { groups }),
+
+  onChannelGroupsUpdated: (
+    cb: (groups: ChannelGroup[]) => void
+  ): Promise<UnlistenFn> =>
+    isBrowserDevPreview()
+      ? Promise.resolve(() => {})
+      : listen<ChannelGroup[]>("channel-groups-updated", (e) => cb(e.payload)),
 
   onStateUpdated: (cb: (snap: AppStateSnapshot) => void): Promise<UnlistenFn> =>
     isBrowserDevPreview()
@@ -382,4 +424,85 @@ export const api = {
     isBrowserDevPreview()
       ? Promise.resolve()
       : invoke<void>("prepare_for_update"),
+
+  queryActivityLogs: async (filter?: ActivityLogQuery): Promise<ActivityLogPage> =>
+    isBrowserDevPreview()
+      ? mockQueryActivityLogs(filter)
+      : invoke<ActivityLogPage>("query_activity_logs", { filter: filter ?? {} }),
+
+  getActivityLogSummary: async (sinceHours = 24): Promise<ActivityLogSummary> =>
+    isBrowserDevPreview()
+      ? getMockActivityLogSummary()
+      : invoke<ActivityLogSummary>("get_activity_log_summary", { sinceHours }),
+
+  getActivityLogTrace: async (
+    sessionId?: string | null,
+    jobId?: string | null
+  ): Promise<ActivityLogEntry[]> =>
+    isBrowserDevPreview()
+      ? getMockActivityLogTrace(sessionId, jobId)
+      : invoke<ActivityLogEntry[]>("get_activity_log_trace", {
+          sessionId: sessionId ?? null,
+          jobId: jobId ?? null,
+        }),
+
+  setActivityLogDebugMode: async (enabled: boolean): Promise<boolean> =>
+    isBrowserDevPreview()
+      ? mockSetActivityLogDebugMode(enabled)
+      : invoke<boolean>("set_activity_log_debug_mode", { enabled }),
+
+  clearActivityLogs: async (category?: LogCategory | null): Promise<number> =>
+    isBrowserDevPreview()
+      ? mockClearActivityLogs(category)
+      : invoke<number>("clear_activity_logs", { category: category ?? null }),
+
+  exportActivityLogsToFile: async (
+    request: ExportActivityLogsRequest
+  ): Promise<ExportActivityLogsResult> =>
+    isBrowserDevPreview()
+      ? mockExportActivityLogsToFile(request)
+      : invoke<ExportActivityLogsResult>("export_activity_logs_to_file", {
+          request,
+        }),
+
+  onActivityLogBatch: (
+    cb: (entries: ActivityLogEntry[]) => void
+  ): Promise<UnlistenFn> =>
+    isBrowserDevPreview()
+      ? Promise.resolve(() => {})
+      : listen<ActivityLogEntry[]>("activity-log-batch", (e) => cb(e.payload)),
+
+  listNotes: async (): Promise<QuickNote[]> =>
+    isBrowserDevPreview() ? getMockNotes() : invoke<QuickNote[]>("list_notes"),
+
+  saveNote: async (request: SaveQuickNoteRequest): Promise<QuickNote> =>
+    isBrowserDevPreview()
+      ? mockSaveNote(request)
+      : invoke<QuickNote>("save_note", { request }),
+
+  deleteNote: async (id: string): Promise<void> =>
+    isBrowserDevPreview()
+      ? mockDeleteNote(id)
+      : invoke<void>("delete_note", { id }),
+
+  exportNotesToFile: async (filePath: string, content: string): Promise<void> =>
+    isBrowserDevPreview()
+      ? Promise.resolve()
+      : invoke<void>("export_notes_to_file", { filePath, content }),
+
+  deleteChannelsBulk: async (ids: string[]): Promise<BulkDeleteChannelsResult> =>
+    isBrowserDevPreview()
+      ? mockDeleteChannelsBulk(ids)
+      : invoke<BulkDeleteChannelsResult>("delete_channels_bulk", { ids }),
+
+  deleteRecordingsBulk: async (
+    ids: string[],
+    deleteFiles: boolean
+  ): Promise<BulkDeleteRecordingsResult> =>
+    isBrowserDevPreview()
+      ? mockDeleteRecordingsBulk(ids)
+      : invoke<BulkDeleteRecordingsResult>("delete_recordings_bulk", {
+          ids,
+          deleteFiles,
+        }),
 };

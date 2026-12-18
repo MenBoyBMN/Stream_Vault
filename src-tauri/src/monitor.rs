@@ -468,12 +468,18 @@ impl AppCore {
 
         if transport == RecordingTransport::YtDlpPipe {
             if let Some(ref ytdlp_path) = ytdlp_opt {
-                crate::logger::info(&format!(
-                    "Starting yt-dlp pipe pipeline for [{}] ({}) proxy={}",
-                    channel.display_name,
-                    channel.platform.as_str(),
-                    proxy_ref.unwrap_or("none")
-                ));
+                crate::activity_log::record(
+                    crate::activity_log::ActivityLogInput::new(
+                        crate::activity_log::LogLevel::Info,
+                        crate::activity_log::LogCategory::Recording,
+                        "pipeline_start",
+                        format!(
+                            "Khởi chạy luồng yt-dlp pipe (proxy: {})",
+                            proxy_ref.unwrap_or("không")
+                        ),
+                    )
+                    .channel(channel.id.clone(), channel.display_name.clone(), channel.platform.as_str()),
+                );
                 let (ff_child, yt_child, ff_err, yt_err) = start_or_resume_ytdlp_pipe_monitored(
                     ytdlp_path,
                     ffmpeg_path,
@@ -516,13 +522,19 @@ impl AppCore {
         };
         let ffmpeg_proxy = if used_relay { None } else { proxy_ref };
 
-        crate::logger::info(&format!(
-            "Starting {:?} pipeline for [{}] ({}) proxy={}",
-            actual_transport,
-            channel.display_name,
-            channel.platform.as_str(),
-            proxy_ref.unwrap_or("none")
-        ));
+        crate::activity_log::record(
+            crate::activity_log::ActivityLogInput::new(
+                crate::activity_log::LogLevel::Info,
+                crate::activity_log::LogCategory::Recording,
+                "pipeline_start",
+                format!(
+                    "Khởi chạy luồng {:?} (proxy: {})",
+                    actual_transport,
+                    proxy_ref.unwrap_or("không")
+                ),
+            )
+            .channel(channel.id.clone(), channel.display_name.clone(), channel.platform.as_str()),
+        );
 
         match start_or_resume_ffmpeg_monitored(
             ffmpeg_path,
@@ -808,9 +820,36 @@ impl AppCore {
                     });
                     self.emit_state(app);
                     self.sync_alert_window(app);
+                    crate::activity_log::record(
+                        crate::activity_log::ActivityLogInput::new(
+                            crate::activity_log::LogLevel::Info,
+                            crate::activity_log::LogCategory::Recording,
+                            "recording_started",
+                            format!(
+                                "Bắt đầu ghi hình Part #{} ({:?}, {})",
+                                provisional_part,
+                                transport,
+                                stream.resolution_label.as_deref().unwrap_or("gốc")
+                            ),
+                        )
+                        .channel(current_ch.id.clone(), current_ch.display_name.clone(), current_ch.platform.as_str())
+                        .session(session_id.clone()),
+                    );
                     Ok(())
                 }
                 Err(err) => {
+                    crate::activity_log::record(
+                        crate::activity_log::ActivityLogInput::new(
+                            crate::activity_log::LogLevel::Error,
+                            crate::activity_log::LogCategory::Recording,
+                            "recording_spawn_fail",
+                            format!("Không thể khởi chạy ghi hình: {}", err),
+                        )
+                        .channel(current_ch.id.clone(), current_ch.display_name.clone(), current_ch.platform.as_str())
+                        .session(session_id.clone())
+                        .error_code("RECORD_SPAWN_FAIL")
+                        .details(err.clone()),
+                    );
                     if !from_manual_approval {
                         self.update_channel_state(channel_id, |c| {
                             c.status = ChannelStatus::Error;
@@ -971,10 +1010,24 @@ impl AppCore {
                     )
                     .await
                 {
-                    crate::logger::error(&format!(
-                        "Finalize failed for {}: {}",
-                        channel_id_owned, err
-                    ));
+                    crate::activity_log::record(
+                        crate::activity_log::ActivityLogInput::new(
+                            crate::activity_log::LogLevel::Error,
+                            crate::activity_log::LogCategory::Finalize,
+                            "finalize_fail",
+                            format!("Đóng gói MP4 thất bại (đã giữ file tạm để khôi phục): {}", err),
+                        )
+                        .channel(ch.id.clone(), ch.display_name.clone(), ch.platform.as_str())
+                        .session(session.session_id.clone())
+                        .error_code("FINALIZE_FAIL")
+                        .details(format!(
+                            "Thư mục tạm: {}\nThời lượng ước tính: {}s\nDung lượng tạm: {} bytes\nLỗi: {}",
+                            session.session_dir.display(),
+                            dur_secs,
+                            bytes_before,
+                            err
+                        )),
+                    );
                     finalize_err_msg = Some(err);
                 }
             } else {
@@ -1067,6 +1120,7 @@ impl AppCore {
         bytes_hint: u64,
         ended_at_iso: String,
     ) -> Result<Vec<RecordingEntry>, String> {
+        let started_inst = std::time::Instant::now();
         let out_path = Self::build_unique_recording_output_path(save_dir, meta);
         let mkv_fallback = out_path.with_extension("mkv");
         let mut write_guard = ActiveWriteGuard::new(
@@ -1074,10 +1128,37 @@ impl AppCore {
             &[&out_path, &mkv_fallback],
         );
 
+        crate::activity_log::record(
+            crate::activity_log::ActivityLogInput::new(
+                crate::activity_log::LogLevel::Info,
+                crate::activity_log::LogCategory::Finalize,
+                "finalize_start",
+                format!(
+                    "Bắt đầu đóng gói Part #{} ({:.1} MB ước tính)",
+                    meta.part_number,
+                    bytes_hint as f64 / (1024.0 * 1024.0)
+                ),
+            )
+            .channel(meta.channel_id.clone(), meta.channel_name.clone(), meta.platform.as_str())
+            .session(meta.session_id.clone()),
+        );
+
         let final_items =
             finalize_session_to_mp4_with_guard(ffmpeg, session_dir, &out_path, Some(&mut write_guard))
                 .await?;
         if final_items.is_empty() {
+            crate::activity_log::record(
+                crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Warn,
+                    crate::activity_log::LogCategory::Finalize,
+                    "finalize_empty",
+                    "Không có phân đoạn video hợp lệ nào để tạo MP4 (0 segment)".to_string(),
+                )
+                .channel(meta.channel_id.clone(), meta.channel_name.clone(), meta.platform.as_str())
+                .session(meta.session_id.clone())
+                .error_code("FINALIZE_EMPTY_SEGMENTS")
+                .duration_ms(started_inst.elapsed().as_millis() as i64),
+            );
             return Ok(Vec::new());
         }
 
@@ -1156,6 +1237,29 @@ impl AppCore {
         if let Some(a) = app {
             self.emit_recordings(a);
         }
+
+        let total_out_bytes: u64 = inserted.iter().map(|r| r.file_size_bytes).sum();
+        let file_names = inserted
+            .iter()
+            .map(|r| r.file_name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        crate::activity_log::record(
+            crate::activity_log::ActivityLogInput::new(
+                crate::activity_log::LogLevel::Info,
+                crate::activity_log::LogCategory::Finalize,
+                "finalize_done",
+                format!(
+                    "Đóng gói hoàn tất {} file ({:.1} MB): {}",
+                    inserted.len(),
+                    total_out_bytes as f64 / (1024.0 * 1024.0),
+                    file_names
+                ),
+            )
+            .channel(meta.channel_id.clone(), meta.channel_name.clone(), meta.platform.as_str())
+            .session(meta.session_id.clone())
+            .duration_ms(started_inst.elapsed().as_millis() as i64),
+        );
 
         Ok(inserted)
     }
@@ -1266,13 +1370,34 @@ impl AppCore {
             {
                 Ok(entries) if !entries.is_empty() => {
                     recovered_count += entries.len();
+                    crate::activity_log::record(
+                        crate::activity_log::ActivityLogInput::new(
+                            crate::activity_log::LogLevel::Info,
+                            crate::activity_log::LogCategory::Finalize,
+                            "orphan_recovery_ok",
+                            format!(
+                                "Đã khôi phục {} file từ phiên bị gián đoạn trước đó",
+                                entries.len()
+                            ),
+                        )
+                        .channel(meta.channel_id.clone(), meta.channel_name.clone(), meta.platform.as_str())
+                        .session(session_id.clone()),
+                    );
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    crate::logger::error(&format!(
-                        "Failed to recover orphaned session {}: {}",
-                        session_id, err
-                    ));
+                    crate::activity_log::record(
+                        crate::activity_log::ActivityLogInput::new(
+                            crate::activity_log::LogLevel::Error,
+                            crate::activity_log::LogCategory::Finalize,
+                            "orphan_recovery_fail",
+                            format!("Khôi phục phiên treo {} thất bại: {}", session_id, err),
+                        )
+                        .channel(meta.channel_id.clone(), meta.channel_name.clone(), meta.platform.as_str())
+                        .session(session_id.clone())
+                        .error_code("ORPHAN_RECOVERY_FAIL")
+                        .details(err),
+                    );
                 }
             }
         }
@@ -1368,6 +1493,22 @@ impl AppCore {
             if let Some(a) = app {
                 let _ = a.emit("editor-proxies-cleared", &res.removed_proxy_paths);
             }
+        }
+
+        if res.removed_files > 0 || res.removed_dirs > 0 {
+            crate::activity_log::record(
+                crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Info,
+                    crate::activity_log::LogCategory::Library,
+                    if smart_auto { "auto_cleanup" } else { "manual_cleanup" },
+                    format!(
+                        "Dọn dẹp hệ thống: xóa {} file, {} thư mục, giải phóng {:.1} MB",
+                        res.removed_files,
+                        res.removed_dirs,
+                        res.freed_bytes as f64 / (1024.0 * 1024.0)
+                    ),
+                ),
+            );
         }
 
         if res.freed_bytes > 0 {
@@ -1583,10 +1724,11 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
             // 1. Check active sessions: process exit, stall watchdog, real-time relay 403/404 & live metrics
             const RECORDING_STALL_TIMEOUT_SECS: i64 = 40;
             const RELAY_DENIED_TRIGGER_THRESHOLD: u32 = 3;
-            let mut unexpected_exits: Vec<(String, Option<String>)> = Vec::new();
-            let mut fatal_zero_byte_exits: Vec<(String, Option<String>)> = Vec::new();
+            let mut unexpected_exits: Vec<(String, String, Option<String>, Option<i32>)> = Vec::new();
+            let mut fatal_zero_byte_exits: Vec<(String, String, Option<String>, Option<i32>)> = Vec::new();
             let mut relay_verify_targets: Vec<(String, String)> = Vec::new();
             type StalledSessionItem = (
+                String,
                 String,
                 tokio::process::Child,
                 Option<tokio::process::ChildStdin>,
@@ -1684,7 +1826,7 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
 
                     if let Some(ref mut child) = sess.child {
                         match child.try_wait() {
-                            Ok(Some(_exit_status)) => {
+                            Ok(Some(exit_status)) => {
                                 sess.child = None;
                                 sess.stdin = None;
                                 if let Some(mut feeder) = sess.feeder_child.take() {
@@ -1692,6 +1834,7 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                                     let _ = feeder.wait().await;
                                 }
                                 if !sess.stop_requested_by_user {
+                                    let exit_code = exit_status.code();
                                     let ff_err = summarize_session_stderr(
                                         &sess.recent_stderr,
                                         &sess.feeder_stderr,
@@ -1701,14 +1844,24 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                                             sess.consecutive_zero_byte_exits.saturating_add(1);
                                     }
                                     if bytes == 0 && sess.consecutive_zero_byte_exits >= 3 {
-                                        fatal_zero_byte_exits.push((cid.clone(), ff_err));
+                                        fatal_zero_byte_exits.push((
+                                            cid.clone(),
+                                            sess.session_id.clone(),
+                                            ff_err,
+                                            exit_code,
+                                        ));
                                     } else {
                                         if sess.grace_deadline.is_none() {
                                             sess.grace_deadline =
                                                 Some(now + Duration::seconds(grace_secs as i64));
                                         }
                                         sess.grace_reason = ff_err.clone();
-                                        unexpected_exits.push((cid.clone(), ff_err));
+                                        unexpected_exits.push((
+                                            cid.clone(),
+                                            sess.session_id.clone(),
+                                            ff_err,
+                                            exit_code,
+                                        ));
                                     }
                                 }
                             }
@@ -1730,7 +1883,12 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                                                 sess.consecutive_zero_byte_exits.saturating_add(1);
                                         }
                                         if bytes == 0 && sess.consecutive_zero_byte_exits >= 3 {
-                                            fatal_zero_byte_exits.push((cid.clone(), ff_err));
+                                            fatal_zero_byte_exits.push((
+                                                cid.clone(),
+                                                sess.session_id.clone(),
+                                                ff_err,
+                                                None,
+                                            ));
                                             tauri::async_runtime::spawn(async move {
                                                 graceful_stop_session_processes(
                                                     hung_child,
@@ -1749,6 +1907,7 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                                                 .or_else(|| Some("Luồng bị đứng".to_string()));
                                             stalled_sessions.push((
                                                 cid.clone(),
+                                                sess.session_id.clone(),
                                                 hung_child,
                                                 hung_stdin,
                                                 hung_feeder,
@@ -1863,7 +2022,7 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                 });
             }
 
-            for (cid, ff_err) in fatal_zero_byte_exits {
+            for (cid, sid, ff_err, exit_code) in fatal_zero_byte_exits {
                 let fail_count = {
                     let mut cf = core.consecutive_record_failures.lock().await;
                     let entry = cf.entry(cid.clone()).or_insert(0);
@@ -1908,20 +2067,60 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                     )
                 };
 
-                crate::logger::error(&format!(
-                    "Fatal 0-byte exit [{}] count={} backoff={}s: {}",
-                    cid, fail_count, backoff_secs, detail
-                ));
+                let ch_meta = {
+                    let map = core.channels.read_unpoisoned();
+                    map.get(&cid)
+                        .map(|c| (c.display_name.clone(), c.platform.as_str().to_string()))
+                };
+                crate::activity_log::record(
+                    crate::activity_log::ActivityLogInput::new(
+                        crate::activity_log::LogLevel::Error,
+                        crate::activity_log::LogCategory::Recording,
+                        "fatal_zero_byte_exit",
+                        format!("Lỗi ghi hình 0 byte lần #{}: {}", fail_count, detail),
+                    )
+                    .channel_opt(
+                        Some(cid.clone()),
+                        ch_meta.as_ref().map(|m| m.0.clone()),
+                        ch_meta.as_ref().map(|m| m.1.clone()),
+                    )
+                    .session(sid)
+                    .error_code(if is_403 { "RECORD_CDN_403" } else { "RECORD_ZERO_BYTE_FATAL" })
+                    .exit_code_opt(exit_code)
+                    .details_opt(ff_err),
+                );
 
                 core.enqueue_finalize_session(Some(app.clone()), &cid, target_status, Some(detail))
                     .await;
             }
 
-            for (cid, hung_child, hung_stdin, hung_feeder, ff_err) in stalled_sessions {
+            for (cid, sid, hung_child, hung_stdin, hung_feeder, ff_err) in stalled_sessions {
                 let deadline = now + Duration::seconds(grace_secs as i64);
                 let detail = ff_err
+                    .as_ref()
                     .map(|e| format!("{} — đang tự nối lại...", e))
                     .unwrap_or_else(|| "Luồng bị đứng, đang tự nối lại...".to_string());
+                let ch_meta = {
+                    let map = core.channels.read_unpoisoned();
+                    map.get(&cid)
+                        .map(|c| (c.display_name.clone(), c.platform.as_str().to_string()))
+                };
+                crate::activity_log::record(
+                    crate::activity_log::ActivityLogInput::new(
+                        crate::activity_log::LogLevel::Warn,
+                        crate::activity_log::LogCategory::Recording,
+                        "recording_stalled",
+                        detail.clone(),
+                    )
+                    .channel_opt(
+                        Some(cid.clone()),
+                        ch_meta.as_ref().map(|m| m.0.clone()),
+                        ch_meta.as_ref().map(|m| m.1.clone()),
+                    )
+                    .session(sid)
+                    .error_code("RECORD_STALL")
+                    .details_opt(ff_err),
+                );
                 core.update_channel_state(&cid, |ch| {
                     ch.status = ChannelStatus::GraceWait;
                     ch.status_detail = Some(detail);
@@ -1941,11 +2140,34 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                 });
             }
 
-            for (cid, ff_err) in unexpected_exits {
+            for (cid, sid, ff_err, exit_code) in unexpected_exits {
                 let deadline = now + Duration::seconds(grace_secs as i64);
                 let detail = ff_err
+                    .as_ref()
                     .map(|e| format!("{} — chờ nối lại...", e))
                     .unwrap_or_else(|| "Mất luồng, đang chờ nối lại...".to_string());
+                let ch_meta = {
+                    let map = core.channels.read_unpoisoned();
+                    map.get(&cid)
+                        .map(|c| (c.display_name.clone(), c.platform.as_str().to_string()))
+                };
+                crate::activity_log::record(
+                    crate::activity_log::ActivityLogInput::new(
+                        crate::activity_log::LogLevel::Warn,
+                        crate::activity_log::LogCategory::Recording,
+                        "recording_unexpected_exit",
+                        detail.clone(),
+                    )
+                    .channel_opt(
+                        Some(cid.clone()),
+                        ch_meta.as_ref().map(|m| m.0.clone()),
+                        ch_meta.as_ref().map(|m| m.1.clone()),
+                    )
+                    .session(sid)
+                    .error_code("RECORD_UNEXPECTED_EXIT")
+                    .exit_code_opt(exit_code)
+                    .details_opt(ff_err),
+                );
                 core.update_channel_state(&cid, |ch| {
                     ch.status = ChannelStatus::GraceWait;
                     ch.status_detail = Some(detail);
@@ -2020,6 +2242,19 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                     }
                     let min_bytes = settings.min_free_disk_gb.saturating_mul(1024 * 1024 * 1024);
                     if !active_ids.is_empty() && free_bytes > 0 && free_bytes < min_bytes {
+                        crate::activity_log::record(
+                            crate::activity_log::ActivityLogInput::new(
+                                crate::activity_log::LogLevel::Error,
+                                crate::activity_log::LogCategory::Library,
+                                "disk_full_guard",
+                                format!(
+                                    "Ổ đĩa còn dưới {} GB ({} kênh đang quay bị dừng an toàn)",
+                                    settings.min_free_disk_gb,
+                                    active_ids.len()
+                                ),
+                            )
+                            .error_code("DISK_FULL"),
+                        );
                         for cid in active_ids {
                             core.enqueue_finalize_session(
                                 Some(app.clone()),
@@ -2754,6 +2989,20 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
 
             if effective_mode == RecordMode::AskApproval {
                 let now_utc = Utc::now();
+                if current_ch.status != ChannelStatus::PendingApproval {
+                    crate::activity_log::record(
+                        crate::activity_log::ActivityLogInput::new(
+                            crate::activity_log::LogLevel::Info,
+                            crate::activity_log::LogCategory::Signal,
+                            "live_pending_approval",
+                            format!(
+                                "Phát hiện đang live ({}) — chờ duyệt ghi hình",
+                                stream.resolution_label.as_deref().unwrap_or("gốc")
+                            ),
+                        )
+                        .channel(current_ch.id.clone(), current_ch.display_name.clone(), current_ch.platform.as_str()),
+                    );
+                }
                 {
                     let mut pa = core.pending_approvals.lock().await;
                     pa.insert(
@@ -2788,6 +3037,27 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                 .await;
         }
         ProbeResult::Offline => {
+            if !was_grace && !is_pending_now && !is_declined_now && current_ch.status != ChannelStatus::Monitoring {
+                crate::activity_log::record(
+                    crate::activity_log::ActivityLogInput::new(
+                        crate::activity_log::LogLevel::Info,
+                        crate::activity_log::LogCategory::Signal,
+                        "status_transition",
+                        format!("Chuyển trạng thái {:?} -> Đang theo dõi (ngoại tuyến)", current_ch.status),
+                    )
+                    .channel(current_ch.id.clone(), current_ch.display_name.clone(), current_ch.platform.as_str()),
+                );
+            } else {
+                crate::activity_log::record(
+                    crate::activity_log::ActivityLogInput::new(
+                        crate::activity_log::LogLevel::Debug,
+                        crate::activity_log::LogCategory::Signal,
+                        "poll_offline",
+                        "Kiểm tra định kỳ: kênh vẫn ngoại tuyến".to_string(),
+                    )
+                    .channel(current_ch.id.clone(), current_ch.display_name.clone(), current_ch.platform.as_str()),
+                );
+            }
             if was_grace {
                 let streak = {
                     let mut lock = core.sessions.lock().await;
@@ -2869,6 +3139,17 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
             core.emit_state(&app);
         }
         ProbeResult::AwayOrPrivate(reason) => {
+            if !was_grace && !is_pending_now && !is_declined_now && current_ch.status != ChannelStatus::Private {
+                crate::activity_log::record(
+                    crate::activity_log::ActivityLogInput::new(
+                        crate::activity_log::LogLevel::Info,
+                        crate::activity_log::LogCategory::Signal,
+                        "room_private",
+                        format!("Phòng chuyển sang chế độ riêng tư/tạm nghỉ: {}", reason),
+                    )
+                    .channel(current_ch.id.clone(), current_ch.display_name.clone(), current_ch.platform.as_str()),
+                );
+            }
             if was_grace {
                 let streak = {
                     let mut lock = core.sessions.lock().await;
@@ -2953,6 +3234,17 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
             core.emit_state(&app);
         }
         ProbeResult::RateLimited(msg) => {
+            crate::activity_log::record(
+                crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Warn,
+                    crate::activity_log::LogCategory::Signal,
+                    "rate_limited",
+                    format!("Bị giới hạn tần suất (Rate limit): {}", msg),
+                )
+                .channel(current_ch.id.clone(), current_ch.display_name.clone(), current_ch.platform.as_str())
+                .error_code("SIGNAL_RATE_LIMIT")
+                .details(msg.clone()),
+            );
             {
                 let mut np = core.next_poll_at.lock().await;
                 np.insert(channel_id.clone(), Utc::now() + Duration::seconds(300));
@@ -2976,6 +3268,17 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
             core.emit_state(&app);
         }
         ProbeResult::LoginRequired(msg) => {
+            crate::activity_log::record(
+                crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Warn,
+                    crate::activity_log::LogCategory::Signal,
+                    "login_required",
+                    format!("Yêu cầu đăng nhập/cookie: {}", msg),
+                )
+                .channel(current_ch.id.clone(), current_ch.display_name.clone(), current_ch.platform.as_str())
+                .error_code("SIGNAL_LOGIN_REQUIRED")
+                .details(msg.clone()),
+            );
             {
                 let mut np = core.next_poll_at.lock().await;
                 np.insert(channel_id.clone(), Utc::now() + Duration::seconds(300));
@@ -2999,6 +3302,17 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
             core.emit_state(&app);
         }
         ProbeResult::GeoBlocked(msg) => {
+            crate::activity_log::record(
+                crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Warn,
+                    crate::activity_log::LogCategory::Signal,
+                    "geo_blocked",
+                    format!("Bị chặn khu vực/IP: {}", msg),
+                )
+                .channel(current_ch.id.clone(), current_ch.display_name.clone(), current_ch.platform.as_str())
+                .error_code("SIGNAL_GEO_BLOCKED")
+                .details(msg.clone()),
+            );
             {
                 let mut np = core.next_poll_at.lock().await;
                 np.insert(channel_id.clone(), Utc::now() + Duration::seconds(300));
@@ -3022,6 +3336,17 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
             core.emit_state(&app);
         }
         ProbeResult::Error(msg) => {
+            crate::activity_log::record(
+                crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Error,
+                    crate::activity_log::LogCategory::Signal,
+                    "probe_error",
+                    format!("Kiểm tra kênh lỗi: {}", msg),
+                )
+                .channel(current_ch.id.clone(), current_ch.display_name.clone(), current_ch.platform.as_str())
+                .error_code("SIGNAL_PROBE_ERROR")
+                .details(msg.clone()),
+            );
             if !was_grace && !is_pending_now && !is_declined_now {
                 {
                     let mut np = core.next_poll_at.lock().await;

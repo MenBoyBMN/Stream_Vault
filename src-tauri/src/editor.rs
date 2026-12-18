@@ -1476,6 +1476,22 @@ async fn run_ffmpeg_with_progress(
             .find(|l| !l.trim().is_empty())
             .unwrap_or("FFmpeg thoát với lỗi")
             .to_string();
+        crate::activity_log::record(
+            crate::activity_log::ActivityLogInput::new(
+                crate::activity_log::LogLevel::Error,
+                crate::activity_log::LogCategory::Editor,
+                "editor_ffmpeg_fail",
+                format!("FFmpeg xuất video thất bại: {}", msg),
+            )
+            .job(job_id)
+            .error_code("EDITOR_FFMPEG_FAIL")
+            .exit_code_opt(status.code())
+            .command(crate::activity_log::format_command_preview(
+                &ffmpeg_path.to_string_lossy(),
+                args,
+            ))
+            .details(stderr_tail),
+        );
         return Err(format!("Xuất video thất bại: {}", msg));
     }
 

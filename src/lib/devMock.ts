@@ -1,8 +1,15 @@
 /// <reference types="vite/client" />
 import type {
+  ActivityLogEntry,
+  ActivityLogPage,
+  ActivityLogQuery,
+  ActivityLogSummary,
   AppSettings,
   AppStateSnapshot,
   AvailableVideoEncoder,
+  BulkDeleteChannelsResult,
+  BulkDeleteRecordingsResult,
+  CategoryCounts,
   Channel,
   ChannelGroup,
   ChannelImportPreview,
@@ -12,12 +19,19 @@ import type {
   EditorExportQueueJob,
   EditorExportRequest,
   EditorMediaInfo,
+  ExportActivityLogsRequest,
+  ExportActivityLogsResult,
   ImportPreviewItem,
+  IssueCluster,
   JunkScanReport,
+  LogCategory,
   NetworkDiagnosticReport,
   Platform,
   PlatformSpec,
+  QuickNote,
   RecordingEntry,
+  SaveQuickNoteRequest,
+  SharedChannelGroup,
 } from "../types";
 
 const nowIso = () => new Date().toISOString();
@@ -389,11 +403,36 @@ export function mockCleanJunk(req: CleanJunkRequest): CleanJunkResult {
   };
 }
 
-export function mockExportChannelsBundle(channelIds: string[]): string {
+export function mockExportChannelsBundle(
+  channelIds: string[],
+  includeGroups = true
+): string {
   const chosen =
     channelIds.length > 0
       ? MOCK_STATE.channels.filter((c) => channelIds.includes(c.id))
       : MOCK_STATE.channels;
+  const idToUrl = new Map(chosen.map((c) => [c.id, c.url]));
+  let groups: SharedChannelGroup[] = [];
+  if (includeGroups) {
+    try {
+      const raw = window.localStorage.getItem(MOCK_GROUPS_STORAGE_KEY);
+      const parsed: unknown = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(parsed)) {
+        const exportAll = chosen.length === MOCK_STATE.channels.length;
+        groups = (parsed as ChannelGroup[])
+          .map((g) => ({
+            name: g.name,
+            collapsed: g.collapsed,
+            channelUrls: g.channelIds
+              .map((id) => idToUrl.get(id))
+              .filter((u): u is string => Boolean(u)),
+          }))
+          .filter((g) => exportAll || g.channelUrls.length > 0);
+      }
+    } catch {
+      groups = [];
+    }
+  }
   return JSON.stringify(
     {
       format: "streamvault-channels",
@@ -411,6 +450,7 @@ export function mockExportChannelsBundle(channelIds: string[]): string {
         screenshotEnabledOverride: c.screenshotEnabledOverride,
         screenshotIntervalOverride: c.screenshotIntervalOverride,
       })),
+      ...(groups.length > 0 ? { groups } : {}),
     },
     null,
     2
@@ -420,6 +460,7 @@ export function mockExportChannelsBundle(channelIds: string[]): string {
 export function mockPreviewChannelsImport(source: string): ChannelImportPreview {
   const trimmed = source.trim();
   let urls: { url: string; displayName?: string }[];
+  let groups: SharedChannelGroup[] = [];
   try {
     const parsed = JSON.parse(trimmed);
     const list = Array.isArray(parsed) ? parsed : parsed?.channels ?? [];
@@ -427,12 +468,28 @@ export function mockPreviewChannelsImport(source: string): ChannelImportPreview 
       url: String(x.url ?? ""),
       displayName: x.displayName,
     }));
+    if (!Array.isArray(parsed) && Array.isArray(parsed?.groups)) {
+      groups = parsed.groups.map((g: Partial<SharedChannelGroup>) => ({
+        name: String(g.name ?? "Nhóm mới"),
+        collapsed: Boolean(g.collapsed),
+        channelUrls: Array.isArray(g.channelUrls)
+          ? g.channelUrls.map((u) => String(u))
+          : [],
+      }));
+    }
   } catch {
     urls = trimmed
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter(Boolean)
       .map((url) => ({ url }));
+  }
+  const urlToGroup = new Map<string, string>();
+  for (const g of groups) {
+    for (const u of g.channelUrls) {
+      const k = u.trim().toLowerCase();
+      if (k && !urlToGroup.has(k)) urlToGroup.set(k, g.name);
+    }
   }
   const items: ImportPreviewItem[] = urls.map((entry, idx) => {
     const dup = MOCK_STATE.channels.find(
@@ -453,6 +510,7 @@ export function mockPreviewChannelsImport(source: string): ChannelImportPreview 
       screenshotIntervalOverride: null,
       avatarsCount: 0,
       avatars: [],
+      groupName: urlToGroup.get(entry.url.trim().toLowerCase()) ?? null,
       isDuplicate: Boolean(dup),
       existingChannelName: dup?.displayName ?? null,
       valid: entry.url.startsWith("http"),
@@ -465,12 +523,14 @@ export function mockPreviewChannelsImport(source: string): ChannelImportPreview 
     duplicateCount: items.filter((i) => i.valid && i.isDuplicate).length,
     invalidCount: items.filter((i) => !i.valid).length,
     items,
+    groups,
   };
 }
 
 export function mockImportChannelsBundle(
   items: ImportPreviewItem[],
-  overwriteDuplicates: boolean
+  overwriteDuplicates: boolean,
+  groups: SharedChannelGroup[] = []
 ): ChannelImportResult {
   const valid = items.filter((i) => i.valid);
   const addedCount = valid.filter((i) => !i.isDuplicate).length;
@@ -478,7 +538,14 @@ export function mockImportChannelsBundle(
     ? valid.filter((i) => i.isDuplicate).length
     : 0;
   const skippedCount = items.length - addedCount - updatedCount;
-  return { addedCount, updatedCount, skippedCount, errors: [] };
+  return {
+    addedCount,
+    updatedCount,
+    skippedCount,
+    groupsAddedCount: groups.length,
+    groupsUpdatedCount: 0,
+    errors: [],
+  };
 }
 
 export function getMockNetworkDiagnostics(): Promise<NetworkDiagnosticReport> {
@@ -617,4 +684,369 @@ export function mockClearFinishedEditorExportJobs(): Promise<
     (j) => j.status === "queued" || j.status === "running"
   );
   return Promise.resolve([...mockExportQueue]);
+}
+
+let mockDebugMode = false;
+let mockActivityLogs: ActivityLogEntry[] = [
+  {
+    id: 108,
+    ts: new Date(Date.now() - 12_000).toISOString(),
+    level: "error",
+    category: "finalize",
+    stage: "remux_ffmpeg_attempt_fail",
+    summary: "Đóng gói MP4 thất bại (đã giữ file tạm để khôi phục): Invalid data found when processing input",
+    channelId: "ch-2",
+    channelName: "shroud",
+    platform: "twitch",
+    sessionId: "sess-demo-1",
+    jobId: null,
+    errorCode: "FINALIZE_FAIL",
+    exitCode: 1,
+    durationMs: 1420,
+    command: "ffmpeg -y -f hls -i playlist.m3u8 -c:v copy -af aresample=async=1 out.mp4",
+    details: "[hls @ 000001a] Packet corrupt (stream = 0, dts = 48120)\nInvalid data found when processing input",
+  },
+  {
+    id: 107,
+    ts: new Date(Date.now() - 48_000).toISOString(),
+    level: "warn",
+    category: "recording",
+    stage: "recording_unexpected_exit",
+    summary: "Mất luồng (HTTP 403 Forbidden) — chờ nối lại...",
+    channelId: "ch-2",
+    channelName: "shroud",
+    platform: "twitch",
+    sessionId: "sess-demo-1",
+    jobId: null,
+    errorCode: "RECORD_UNEXPECTED_EXIT",
+    exitCode: 1,
+    durationMs: null,
+    command: null,
+    details: "https://video-weaver.jfk04.hls.ttvnw.net/v1/playlist/playlist.m3u8: Server returned 403 Forbidden",
+  },
+  {
+    id: 106,
+    ts: new Date(Date.now() - 95_000).toISOString(),
+    level: "info",
+    category: "recording",
+    stage: "recording_started",
+    summary: "Bắt đầu ghi hình Part #1 (HlsRelay, 1080p)",
+    channelId: "ch-2",
+    channelName: "shroud",
+    platform: "twitch",
+    sessionId: "sess-demo-1",
+    jobId: null,
+    errorCode: null,
+    exitCode: null,
+    durationMs: 410,
+    command: "ffmpeg -y -i http://127.0.0.1:49152/hls-relay/tok/playlist.m3u8 -c copy seg_%05d.ts",
+    details: null,
+  },
+  {
+    id: 105,
+    ts: new Date(Date.now() - 102_000).toISOString(),
+    level: "info",
+    category: "signal",
+    stage: "live_detected",
+    summary: "Phát hiện kênh đang phát trực tiếp (1080p60)",
+    channelId: "ch-2",
+    channelName: "shroud",
+    platform: "twitch",
+    sessionId: "sess-demo-1",
+    jobId: null,
+    errorCode: null,
+    exitCode: null,
+    durationMs: 880,
+    command: "yt-dlp --dump-single-json --no-warnings https://twitch.tv/shroud",
+    details: null,
+  },
+  {
+    id: 104,
+    ts: new Date(Date.now() - 180_000).toISOString(),
+    level: "error",
+    category: "editor",
+    stage: "editor_ffmpeg_fail",
+    summary: "Xuất video 'highlight_cut.mp4' thất bại: Cannot load nvcuda.dll",
+    channelId: null,
+    channelName: null,
+    platform: null,
+    sessionId: null,
+    jobId: "job-demo-9",
+    errorCode: "EDITOR_FFMPEG_FAIL",
+    exitCode: 1,
+    durationMs: 530,
+    command: "ffmpeg -y -i input.mp4 -c:v h264_nvenc -preset p4 out.mp4",
+    details: "[h264_nvenc @ 0000021] Cannot load nvcuda.dll\nError initializing output stream 0:0",
+  },
+  {
+    id: 103,
+    ts: new Date(Date.now() - 260_000).toISOString(),
+    level: "info",
+    category: "library",
+    stage: "auto_cleanup",
+    summary: "Dọn dẹp hệ thống: xóa 3 file, 1 thư mục, giải phóng 145.2 MB",
+    channelId: null,
+    channelName: null,
+    platform: null,
+    sessionId: null,
+    jobId: null,
+    errorCode: null,
+    exitCode: null,
+    durationMs: 92,
+    command: null,
+    details: null,
+  },
+  {
+    id: 102,
+    ts: new Date(Date.now() - 320_000).toISOString(),
+    level: "warn",
+    category: "signal",
+    stage: "rate_limited",
+    summary: "Bị giới hạn tần suất (Rate limit): HTTP 429 Too Many Requests",
+    channelId: "ch-1",
+    channelName: "MixiGaming",
+    platform: "youtube",
+    sessionId: null,
+    jobId: null,
+    errorCode: "SIGNAL_RATE_LIMIT",
+    exitCode: 1,
+    durationMs: 1240,
+    command: "yt-dlp --dump-single-json -- https://www.youtube.com/@MixiGaming/live",
+    details: "ERROR: [youtube] HTTP Error 429: Too Many Requests",
+  },
+  {
+    id: 101,
+    ts: new Date(Date.now() - 600_000).toISOString(),
+    level: "info",
+    category: "system",
+    stage: "startup",
+    summary: "StreamVault v0.1.13 khởi động (windows/x86_64)",
+    channelId: null,
+    channelName: null,
+    platform: null,
+    sessionId: null,
+    jobId: null,
+    errorCode: null,
+    exitCode: null,
+    durationMs: null,
+    command: null,
+    details: null,
+  },
+];
+
+export function mockQueryActivityLogs(
+  filter?: ActivityLogQuery
+): Promise<ActivityLogPage> {
+  const q = (filter?.search ?? "").trim().toLowerCase();
+  const filtered = mockActivityLogs.filter((item) => {
+    if (!mockDebugMode && item.level === "debug") return false;
+    if (filter?.category && item.category !== filter.category) return false;
+    if (filter?.levels && filter.levels.length > 0 && !filter.levels.includes(item.level)) {
+      return false;
+    }
+    if (filter?.channelId && item.channelId !== filter.channelId) return false;
+    if (filter?.sessionId && item.sessionId !== filter.sessionId) return false;
+    if (filter?.jobId && item.jobId !== filter.jobId) return false;
+    if (filter?.errorCode && item.errorCode !== filter.errorCode) return false;
+    if (q) {
+      const hay = [
+        item.summary,
+        item.details ?? "",
+        item.command ?? "",
+        item.channelName ?? "",
+        item.errorCode ?? "",
+        item.stage,
+      ]
+        .join("\n")
+        .toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    if (filter?.beforeId && item.id >= filter.beforeId) return false;
+    return true;
+  });
+  const limit = filter?.limit ?? 200;
+  return Promise.resolve({
+    entries: filtered.slice(0, limit),
+    totalMatched: filtered.length,
+    hasMore: filtered.length > limit,
+    debugMode: mockDebugMode,
+  });
+}
+
+export function getMockActivityLogSummary(): Promise<ActivityLogSummary> {
+  const cats: LogCategory[] = [
+    "signal",
+    "recording",
+    "finalize",
+    "editor",
+    "library",
+    "system",
+  ];
+  const categoryCounts: CategoryCounts[] = cats.map((cat) => {
+    const items = mockActivityLogs.filter((e) => e.category === cat);
+    return {
+      category: cat,
+      total: items.length,
+      errors: items.filter((e) => e.level === "error").length,
+      warns: items.filter((e) => e.level === "warn").length,
+    };
+  });
+
+  const issueClusters: IssueCluster[] = mockActivityLogs
+    .filter((e) => e.level === "error" || e.level === "warn")
+    .map((e) => ({
+      category: e.category,
+      stage: e.stage,
+      errorCode: e.errorCode ?? `${e.level.toUpperCase()}_${e.stage.toUpperCase()}`,
+      count: 1,
+      latestTs: e.ts,
+      latestEntryId: e.id,
+      sampleSummary: e.summary,
+      affectedChannels: e.channelName ? [e.channelName] : [],
+      sampleSessionId: e.sessionId,
+      sampleJobId: e.jobId,
+    }));
+
+  return Promise.resolve({
+    totalEntries: mockActivityLogs.length,
+    errorCount24h: mockActivityLogs.filter((e) => e.level === "error").length,
+    warnCount24h: mockActivityLogs.filter((e) => e.level === "warn").length,
+    latestErrorId:
+      mockActivityLogs.find((e) => e.level === "error")?.id ?? 0,
+    debugMode: mockDebugMode,
+    categoryCounts,
+    issueClusters,
+    activeRecordings: 1,
+    finalizingSessions: 0,
+    pendingApprovals: 0,
+    activeExportJobs: 0,
+    globalMonitoringPaused: false,
+  });
+}
+
+export function getMockActivityLogTrace(
+  sessionId?: string | null,
+  jobId?: string | null
+): Promise<ActivityLogEntry[]> {
+  return Promise.resolve(
+    mockActivityLogs
+      .filter(
+        (e) =>
+          (sessionId && e.sessionId === sessionId) ||
+          (jobId && e.jobId === jobId)
+      )
+      .slice()
+      .sort((a, b) => a.id - b.id)
+  );
+}
+
+export function mockSetActivityLogDebugMode(enabled: boolean): Promise<boolean> {
+  mockDebugMode = enabled;
+  return Promise.resolve(mockDebugMode);
+}
+
+export function mockClearActivityLogs(
+  category?: LogCategory | null
+): Promise<number> {
+  const before = mockActivityLogs.length;
+  mockActivityLogs = category
+    ? mockActivityLogs.filter((e) => e.category !== category)
+    : [];
+  return Promise.resolve(before - mockActivityLogs.length);
+}
+
+export function mockExportActivityLogsToFile(
+  request: ExportActivityLogsRequest
+): Promise<ExportActivityLogsResult> {
+  return Promise.resolve({
+    filePath: request.filePath,
+    exportedCount: mockActivityLogs.length,
+    fileSizeBytes: 4096,
+  });
+}
+
+const MOCK_NOTES_STORAGE_KEY = "sv:mock:notes";
+
+const DEFAULT_MOCK_NOTES: QuickNote[] = [
+  {
+    id: "note-demo-1",
+    title: "Ý tưởng cải tiến StreamVault",
+    content:
+      "- [ ] Kiểm tra log lỗi 403 trên các kênh ca đêm\n- [x] Thêm gom nhóm kênh ưu tiên\nGhi chú nhanh các ý tưởng khi theo dõi livestream.",
+    tag: "idea",
+    pinned: true,
+    createdAt: new Date(Date.now() - 3600_000).toISOString(),
+    updatedAt: new Date(Date.now() - 1800_000).toISOString(),
+  },
+];
+
+function loadMockNotesStore(): QuickNote[] {
+  try {
+    const raw = window.localStorage.getItem(MOCK_NOTES_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed as QuickNote[];
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return structuredClone(DEFAULT_MOCK_NOTES);
+}
+
+function saveMockNotesStore(notes: QuickNote[]): void {
+  try {
+    window.localStorage.setItem(MOCK_NOTES_STORAGE_KEY, JSON.stringify(notes));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getMockNotes(): Promise<QuickNote[]> {
+  const list = loadMockNotesStore().sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    return b.updatedAt.localeCompare(a.updatedAt);
+  });
+  return Promise.resolve(list);
+}
+
+export function mockSaveNote(request: SaveQuickNoteRequest): Promise<QuickNote> {
+  const list = loadMockNotesStore();
+  const now = new Date().toISOString();
+  const existing = request.id ? list.find((n) => n.id === request.id) : undefined;
+  const saved: QuickNote = {
+    id: existing?.id ?? request.id ?? `note_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    title: request.title.trim(),
+    content: request.content,
+    tag: request.tag,
+    pinned: request.pinned,
+    createdAt: existing?.createdAt ?? now,
+    updatedAt: now,
+  };
+  const next = existing
+    ? list.map((n) => (n.id === saved.id ? saved : n))
+    : [saved, ...list];
+  saveMockNotesStore(next);
+  return Promise.resolve(saved);
+}
+
+export function mockDeleteNote(id: string): Promise<void> {
+  const next = loadMockNotesStore().filter((n) => n.id !== id);
+  saveMockNotesStore(next);
+  return Promise.resolve();
+}
+
+export function mockDeleteChannelsBulk(
+  ids: string[]
+): Promise<BulkDeleteChannelsResult> {
+  return Promise.resolve({ deletedCount: ids.length, errors: [] });
+}
+
+export function mockDeleteRecordingsBulk(
+  ids: string[]
+): Promise<BulkDeleteRecordingsResult> {
+  return Promise.resolve({
+    deletedCount: ids.length,
+    freedBytes: ids.length * 150_000_000,
+    errors: [],
+  });
 }

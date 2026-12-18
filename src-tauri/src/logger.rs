@@ -50,7 +50,8 @@ fn rotate_if_needed(log_path: &Path) {
 
 fn write_line(level: &str, msg: &str) {
     let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
-    let line = format!("[{}] [{}] {}\n", ts, level, msg);
+    let sanitized = crate::activity_log::redact_secrets(msg);
+    let line = format!("[{}] [{}] {}\n", ts, level, sanitized);
 
     #[cfg(debug_assertions)]
     {
@@ -71,14 +72,50 @@ fn write_line(level: &str, msg: &str) {
     }
 }
 
+pub fn write_file_only(level: &str, msg: &str) {
+    write_line(level, msg);
+}
+
+fn infer_category(msg: &str) -> crate::activity_log::LogCategory {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("probe") || lower.contains("yt-dlp probe") || lower.contains("streamlink") {
+        crate::activity_log::LogCategory::Signal
+    } else if lower.contains("hls relay") || lower.contains("ffmpeg") || lower.contains("segment") {
+        crate::activity_log::LogCategory::Recording
+    } else if lower.contains("finalize") || lower.contains("orphan") || lower.contains("remux") {
+        crate::activity_log::LogCategory::Finalize
+    } else if lower.contains("export") || lower.contains("editor") {
+        crate::activity_log::LogCategory::Editor
+    } else if lower.contains("library") || lower.contains("sync") || lower.contains("clean") {
+        crate::activity_log::LogCategory::Library
+    } else {
+        crate::activity_log::LogCategory::System
+    }
+}
+
 pub fn info(msg: &str) {
-    write_line("INFO", msg);
+    crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+        crate::activity_log::LogLevel::Info,
+        infer_category(msg),
+        "general",
+        msg,
+    ));
 }
 
 pub fn warn(msg: &str) {
-    write_line("WARN", msg);
+    crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+        crate::activity_log::LogLevel::Warn,
+        infer_category(msg),
+        "general",
+        msg,
+    ));
 }
 
 pub fn error(msg: &str) {
-    write_line("ERROR", msg);
+    crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+        crate::activity_log::LogLevel::Error,
+        infer_category(msg),
+        "general",
+        msg,
+    ));
 }

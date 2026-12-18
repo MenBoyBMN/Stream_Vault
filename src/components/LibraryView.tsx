@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import {
+  Check,
+  CheckSquare,
   Clock,
   Film,
   FolderOpen,
@@ -20,6 +22,7 @@ import {
   formatDuration,
   platformMeta,
 } from "../lib/format";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { DateGroupSection, DateGroupToggleAllButton } from "./DateGroupSection";
 import { VideoThumbnail } from "./VideoThumbnail";
 import type { Platform, RecordingEntry } from "../types";
@@ -35,6 +38,7 @@ interface LibraryViewProps {
   onOpenFolder: (id: string) => void;
   onEdit: (entry: RecordingEntry) => void;
   onDelete: (entry: RecordingEntry, deleteFile: boolean) => void;
+  onBulkDelete?: (entries: RecordingEntry[], deleteFile: boolean) => Promise<void> | void;
 }
 
 export function LibraryView({
@@ -46,6 +50,7 @@ export function LibraryView({
   onOpenFolder,
   onEdit,
   onDelete,
+  onBulkDelete,
 }: LibraryViewProps) {
   const [query, setQuery] = useState("");
   const [platformFilter, setPlatformFilter] = useState<Platform | "all">("all");
@@ -53,11 +58,24 @@ export function LibraryView({
   const [refreshing, setRefreshing] = useState(false);
   const [playingEntry, setPlayingEntry] = useState<RecordingEntry | null>(null);
   const [playbackError, setPlaybackError] = useState(false);
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [bulkConfirmOpen, setBulkConfirmOpen] = useState(false);
+  const [bulkBusy, setBulkBusy] = useState(false);
   const playerTitleId = useId();
 
   useEffect(() => {
     setPlaybackError(false);
   }, [playingEntry]);
+
+  useEffect(() => {
+    const valid = new Set(recordings.map((r) => r.id));
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const next = new Set(Array.from(prev).filter((id) => valid.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [recordings]);
 
   const closePlayer = useCallback(() => setPlayingEntry(null), []);
   useEscapeKey(playingEntry !== null, closePlayer);
@@ -138,6 +156,53 @@ export function LibraryView({
     }
   };
 
+  const toggleSelectId = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const allFilteredSelected =
+    filtered.length > 0 && filtered.every((r) => selectedIds.has(r.id));
+
+  const toggleSelectAllFiltered = () => {
+    if (allFilteredSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(filtered.map((r) => r.id)));
+    }
+  };
+
+  const selectedEntries = useMemo(
+    () => recordings.filter((r) => selectedIds.has(r.id)),
+    [recordings, selectedIds]
+  );
+
+  const selectedTotalBytes = useMemo(
+    () => selectedEntries.reduce((sum, r) => sum + (r.fileSizeBytes || 0), 0),
+    [selectedEntries]
+  );
+
+  const exitSelectionMode = () => {
+    setSelectionMode(false);
+    setSelectedIds(new Set());
+  };
+
+  const handleConfirmBulkDelete = async () => {
+    if (!onBulkDelete || selectedEntries.length === 0) return;
+    setBulkBusy(true);
+    try {
+      await onBulkDelete(selectedEntries, true);
+      setBulkConfirmOpen(false);
+      exitSelectionMode();
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
       {/* Header */}
@@ -187,6 +252,22 @@ export function LibraryView({
             />
             <span>Làm mới</span>
           </button>
+          {recordings.length > 0 && onBulkDelete && (
+            <button
+              type="button"
+              onClick={() =>
+                selectionMode ? exitSelectionMode() : setSelectionMode(true)
+              }
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+                selectionMode
+                  ? "bg-teal-500/15 border-teal-500/40 text-teal-200"
+                  : "bg-white/[0.05] hover:bg-white/[0.1] border-white/[0.08] text-zinc-200"
+              }`}
+            >
+              <CheckSquare className="w-3.5 h-3.5 text-teal-400" />
+              <span>{selectionMode ? "Xong" : "Chọn nhiều"}</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -275,6 +356,20 @@ export function LibraryView({
                 onToggle={toggleAll}
               />
             )}
+
+            {selectionMode && filtered.length > 0 && (
+              <button
+                type="button"
+                onClick={toggleSelectAllFiltered}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.1] text-xs font-medium text-zinc-200 cursor-pointer"
+              >
+                <span>
+                  {allFilteredSelected
+                    ? "Bỏ chọn tất cả"
+                    : `Chọn tất cả (${filtered.length})`}
+                </span>
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -298,13 +393,35 @@ export function LibraryView({
         </div>
       ) : (
         <div className="space-y-3">
-          {dateGroups.map((group) => (
+          {dateGroups.map((group) => {
+            const groupAllSelected =
+              group.items.length > 0 &&
+              group.items.every((item) => selectedIds.has(item.id));
+            const groupSomeSelected =
+              !groupAllSelected &&
+              group.items.some((item) => selectedIds.has(item.id));
+            const toggleGroupSelection = () => {
+              setSelectedIds((prev) => {
+                const next = new Set(prev);
+                if (groupAllSelected) {
+                  for (const item of group.items) next.delete(item.id);
+                } else {
+                  for (const item of group.items) next.add(item.id);
+                }
+                return next;
+              });
+            };
+            return (
             <DateGroupSection
               key={group.key}
               label={group.label}
               count={group.items.length}
               expanded={isExpanded(group.key)}
               onToggle={() => toggleGroup(group.key)}
+              selectionMode={selectionMode}
+              allSelected={groupAllSelected}
+              someSelected={groupSomeSelected}
+              onToggleSelectAll={toggleGroupSelection}
             >
               {group.items.map((entry) => {
                 const pMeta = platformMeta(entry.platform);
@@ -312,12 +429,44 @@ export function LibraryView({
                 const cornerClass = entry.isExternal
                   ? "bg-amber-500/20 text-amber-300 border-amber-500/35"
                   : pMeta.badgeClass;
+                const isSelected = selectedIds.has(entry.id);
                 return (
                   <article
                     key={entry.id}
-                    className="group rounded-xl sv-card sv-card-interactive p-3.5 flex items-center justify-between gap-4 flex-wrap"
+                    onClick={(e) => {
+                      if (!selectionMode) return;
+                      const target = e.target as HTMLElement | null;
+                      if (target?.closest("button, a, input")) return;
+                      toggleSelectId(entry.id);
+                    }}
+                    className={`group rounded-xl sv-card sv-card-interactive p-3.5 flex items-center justify-between gap-4 flex-wrap transition-all ${
+                      selectionMode ? "cursor-pointer" : ""
+                    } ${
+                      selectionMode && isSelected
+                        ? "border-teal-400/70 ring-1 ring-teal-400/40 bg-teal-500/[0.06]"
+                        : ""
+                    }`}
                   >
                     <div className="flex items-center gap-3.5 min-w-0 flex-1">
+                      {selectionMode && (
+                        <button
+                          type="button"
+                          role="checkbox"
+                          aria-checked={isSelected}
+                          aria-label={`Chọn video ${entry.fileName}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleSelectId(entry.id);
+                          }}
+                          className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                            isSelected
+                              ? "bg-teal-500 border-teal-400 text-zinc-950"
+                              : "bg-white/[0.04] border-white/[0.25] hover:border-teal-400/70"
+                          }`}
+                        >
+                          {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
+                        </button>
+                      )}
                       {/* 16:9 Video Poster Tile */}
                       <button
                         type="button"
@@ -441,9 +590,57 @@ export function LibraryView({
                 );
               })}
             </DateGroupSection>
-          ))}
+            );
+          })}
         </div>
       )}
+
+      {selectionMode && (
+        <div className="sticky bottom-4 z-30 rounded-2xl bg-[#111520]/95 backdrop-blur-md border border-white/[0.12] shadow-2xl px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
+          <div className="text-xs text-zinc-200 flex items-center gap-2 flex-wrap">
+            <span>
+              Đã chọn{" "}
+              <strong className="font-mono text-teal-300">
+                {selectedEntries.length}
+              </strong>{" "}
+              video
+            </span>
+            {selectedEntries.length > 0 && (
+              <span className="text-zinc-400 font-mono">
+                ({formatBytes(selectedTotalBytes)})
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={exitSelectionMode}
+              className="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-xs font-medium text-zinc-300 cursor-pointer"
+            >
+              Hủy chọn
+            </button>
+            <button
+              type="button"
+              disabled={selectedEntries.length === 0 || bulkBusy}
+              onClick={() => setBulkConfirmOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-45 text-xs font-semibold text-white cursor-pointer disabled:cursor-not-allowed"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Xóa đã chọn ({selectedEntries.length})</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={bulkConfirmOpen}
+        title="Xác nhận xóa hàng loạt video"
+        description={`Bạn có chắc muốn xóa vĩnh viễn ${selectedEntries.length} video đã chọn (${formatBytes(selectedTotalBytes)}) khỏi Thư viện và xóa file trên ổ đĩa?\nThao tác này không thể hoàn tác.`}
+        confirmLabel={`Xóa ${selectedEntries.length} video`}
+        busy={bulkBusy}
+        onConfirm={handleConfirmBulkDelete}
+        onCancel={() => setBulkConfirmOpen(false)}
+      />
 
       {/* Playback Modal */}
       {playingEntry && (

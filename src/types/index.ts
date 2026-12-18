@@ -400,6 +400,12 @@ export interface SharedChannelAvatar {
   dataBase64: string;
 }
 
+export interface SharedChannelGroup {
+  name: string;
+  collapsed: boolean;
+  channelUrls: string[];
+}
+
 export interface ImportPreviewItem {
   index: number;
   rawUrl: string;
@@ -415,6 +421,7 @@ export interface ImportPreviewItem {
   screenshotIntervalOverride: number | null;
   avatarsCount: number;
   avatars: SharedChannelAvatar[];
+  groupName: string | null;
   isDuplicate: boolean;
   existingChannelName: string | null;
   valid: boolean;
@@ -427,6 +434,7 @@ export interface ChannelImportPreview {
   duplicateCount: number;
   invalidCount: number;
   items: ImportPreviewItem[];
+  groups: SharedChannelGroup[];
 }
 
 export interface ChannelGroup {
@@ -440,5 +448,149 @@ export interface ChannelImportResult {
   addedCount: number;
   updatedCount: number;
   skippedCount: number;
+  groupsAddedCount: number;
+  groupsUpdatedCount: number;
+  errors: string[];
+}
+
+export type LogLevel = "debug" | "info" | "warn" | "error";
+
+export type LogCategory =
+  | "signal"
+  | "recording"
+  | "finalize"
+  | "editor"
+  | "library"
+  | "system";
+
+export interface ActivityLogEntry {
+  id: number;
+  ts: string;
+  level: LogLevel;
+  category: LogCategory;
+  stage: string;
+  summary: string;
+  channelId: string | null;
+  channelName: string | null;
+  platform: string | null;
+  sessionId: string | null;
+  jobId: string | null;
+  errorCode: string | null;
+  exitCode: number | null;
+  durationMs: number | null;
+  command: string | null;
+  details: string | null;
+}
+
+export interface ActivityLogQuery {
+  category?: LogCategory;
+  levels?: LogLevel[];
+  channelId?: string;
+  sessionId?: string;
+  jobId?: string;
+  errorCode?: string;
+  search?: string;
+  limit?: number;
+  beforeId?: number;
+  sinceTs?: string;
+}
+
+export interface ActivityLogPage {
+  entries: ActivityLogEntry[];
+  totalMatched: number;
+  hasMore: boolean;
+  debugMode: boolean;
+}
+
+export interface CategoryCounts {
+  category: LogCategory;
+  total: number;
+  errors: number;
+  warns: number;
+}
+
+export interface IssueCluster {
+  category: LogCategory;
+  stage: string;
+  errorCode: string;
+  count: number;
+  latestTs: string;
+  latestEntryId: number;
+  sampleSummary: string;
+  affectedChannels: string[];
+  sampleSessionId: string | null;
+  sampleJobId: string | null;
+}
+
+export interface ActivityLogSummary {
+  totalEntries: number;
+  errorCount24h: number;
+  warnCount24h: number;
+  latestErrorId: number;
+  debugMode: boolean;
+  categoryCounts: CategoryCounts[];
+  issueClusters: IssueCluster[];
+  activeRecordings: number;
+  finalizingSessions: number;
+  pendingApprovals: number;
+  activeExportJobs: number;
+  globalMonitoringPaused: boolean;
+}
+
+export type ExportLogFormat = "markdown" | "json" | "text";
+
+export type ExportLogScope = "filtered" | "all";
+
+export interface ExportActivityLogsRequest {
+  filePath: string;
+  format: ExportLogFormat;
+  scope: ExportLogScope;
+  filter?: ActivityLogQuery;
+  maskIdentity: boolean;
+}
+
+export interface ExportActivityLogsResult {
+  filePath: string;
+  exportedCount: number;
+  fileSizeBytes: number;
+}
+
+export interface ActivityLogNavigationTarget {
+  category?: LogCategory | "all";
+  channelId?: string | null;
+  sessionId?: string | null;
+  jobId?: string | null;
+  level?: LogLevel | "all";
+  seq: number;
+}
+
+export type NoteTag = "idea" | "bugfix" | "channel" | "general";
+
+export interface QuickNote {
+  id: string;
+  title: string;
+  content: string;
+  tag: NoteTag;
+  pinned: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SaveQuickNoteRequest {
+  id?: string | null;
+  title: string;
+  content: string;
+  tag: NoteTag;
+  pinned: boolean;
+}
+
+export interface BulkDeleteChannelsResult {
+  deletedCount: number;
+  errors: string[];
+}
+
+export interface BulkDeleteRecordingsResult {
+  deletedCount: number;
+  freedBytes: number;
   errors: string[];
 }

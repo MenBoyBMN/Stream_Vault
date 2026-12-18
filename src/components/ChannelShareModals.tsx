@@ -17,6 +17,7 @@ import { useEscapeKey } from "../hooks/useEscapeKey";
 import { engineLabel, formatError, platformMeta } from "../lib/format";
 import type {
   Channel,
+  ChannelGroup,
   ChannelImportPreview,
   ChannelImportResult,
   Platform,
@@ -25,18 +26,21 @@ import type {
 interface ExportChannelsModalProps {
   open: boolean;
   channels: Channel[];
+  groups: ChannelGroup[];
   onClose: () => void;
 }
 
 export function ExportChannelsModal({
   open,
   channels,
+  groups,
   onClose,
 }: ExportChannelsModalProps) {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [search, setSearch] = useState("");
   const [platformFilter, setPlatformFilter] = useState<Platform | "all">("all");
   const [includeAvatars, setIncludeAvatars] = useState(false);
+  const [includeGroups, setIncludeGroups] = useState(true);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const [feedback, setFeedback] = useState<{
@@ -65,6 +69,7 @@ export function ExportChannelsModal({
       setSearch("");
       setPlatformFilter("all");
       setIncludeAvatars(false);
+      setIncludeGroups(true);
       setCopied(false);
       setFeedback(null);
       return;
@@ -91,6 +96,18 @@ export function ExportChannelsModal({
     () => Array.from(new Set(channels.map((c) => c.platform))),
     [channels]
   );
+
+  const channelGroupNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const g of groups) {
+      for (const cid of g.channelIds) {
+        if (!map.has(cid)) {
+          map.set(cid, g.name);
+        }
+      }
+    }
+    return map;
+  }, [groups]);
 
   const visibleChannels = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -160,7 +177,8 @@ export function ExportChannelsModal({
       const count = await api.exportChannelsToFile(
         chosenPath,
         ids,
-        includeAvatars
+        includeAvatars,
+        includeGroups
       );
       setFeedback({
         type: "ok",
@@ -185,7 +203,11 @@ export function ExportChannelsModal({
     setBusy(true);
     setFeedback(null);
     try {
-      const json = await api.exportChannelsBundle(ids, includeAvatars);
+      const json = await api.exportChannelsBundle(
+        ids,
+        includeAvatars,
+        includeGroups
+      );
       await navigator.clipboard.writeText(json);
       setCopied(true);
       setFeedback({
@@ -231,7 +253,7 @@ export function ExportChannelsModal({
                 Xuất danh sách kênh để chia sẻ
               </h2>
               <p className="text-[11px] text-zinc-400">
-                Xuất URL, tên hiển thị và cấu hình riêng từng kênh (không bao gồm cookies hay video).
+                Xuất URL, tên hiển thị, nhóm kênh và cấu hình riêng từng kênh (không bao gồm cookies hay video).
               </p>
             </div>
           </div>
@@ -287,18 +309,32 @@ export function ExportChannelsModal({
             </button>
           </div>
 
-          <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={includeAvatars}
-              onChange={(e) => setIncludeAvatars(e.target.checked)}
-              className="accent-teal-500 cursor-pointer"
-            />
-            <span>Kèm ảnh đại diện kênh</span>
-            <span className="text-[11px] text-zinc-500">
-              (Mặc định tắt để file/mã chia sẻ siêu nhẹ chỉ vài KB)
-            </span>
-          </label>
+          <div className="space-y-1.5">
+            <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={includeGroups}
+                onChange={(e) => setIncludeGroups(e.target.checked)}
+                className="accent-teal-500 cursor-pointer"
+              />
+              <span>Kèm cấu trúc nhóm kênh</span>
+              <span className="text-[11px] text-zinc-500">
+                ({groups.length > 0 ? `${groups.length} nhóm hiện có` : "Hiện chưa có nhóm nào"})
+              </span>
+            </label>
+            <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={includeAvatars}
+                onChange={(e) => setIncludeAvatars(e.target.checked)}
+                className="accent-teal-500 cursor-pointer"
+              />
+              <span>Kèm ảnh đại diện kênh</span>
+              <span className="text-[11px] text-zinc-500">
+                (Mặc định tắt để file/mã chia sẻ siêu nhẹ chỉ vài KB)
+              </span>
+            </label>
+          </div>
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 space-y-1.5 min-h-[180px]">
@@ -310,6 +346,7 @@ export function ExportChannelsModal({
             visibleChannels.map((ch) => {
               const checked = selectedIds.has(ch.id);
               const meta = platformMeta(ch.platform);
+              const groupName = channelGroupNameMap.get(ch.id);
               return (
                 <label
                   key={ch.id}
@@ -331,10 +368,15 @@ export function ExportChannelsModal({
                     {meta.tag}
                   </span>
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-xs font-medium text-zinc-100 truncate">
                         {ch.displayName}
                       </span>
+                      {groupName && includeGroups && (
+                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-teal-500/12 text-teal-300 border border-teal-500/25 truncate max-w-[160px]">
+                          {groupName}
+                        </span>
+                      )}
                       {!ch.enabled && (
                         <span className="text-[10px] px-1.5 py-0.2 rounded bg-zinc-800 text-zinc-400 border border-zinc-700">
                           Tạm dừng
@@ -431,6 +473,7 @@ export function ImportChannelsModal({
   const [preview, setPreview] = useState<ChannelImportPreview | null>(null);
   const [selectedIndices, setSelectedIndices] = useState<Set<number>>(new Set());
   const [overwriteDuplicates, setOverwriteDuplicates] = useState(false);
+  const [applyGroups, setApplyGroups] = useState(true);
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -443,6 +486,7 @@ export function ImportChannelsModal({
     setPreview(null);
     setSelectedIndices(new Set());
     setOverwriteDuplicates(false);
+    setApplyGroups(true);
     setError(null);
     setResult(null);
   }, [open]);
@@ -524,7 +568,11 @@ export function ImportChannelsModal({
     setImporting(true);
     setError(null);
     try {
-      const res = await api.importChannelsBundle(chosen, overwriteDuplicates);
+      const res = await api.importChannelsBundle(
+        chosen,
+        overwriteDuplicates,
+        applyGroups ? preview.groups : []
+      );
       setResult(res);
     } catch (err) {
       setError(typeof err === "string" ? err : String(err));
@@ -648,7 +696,7 @@ export function ImportChannelsModal({
             </div>
           ) : (
             <>
-              <div className="flex items-center justify-between gap-2 text-[11px] pb-1">
+              <div className="flex items-center justify-between gap-2 text-[11px] pb-1 flex-wrap">
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono">
                     {preview.newCount} mới
@@ -656,6 +704,11 @@ export function ImportChannelsModal({
                   <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-mono">
                     {preview.duplicateCount} trùng URL
                   </span>
+                  {preview.groups.length > 0 && (
+                    <span className="px-2 py-0.5 rounded bg-teal-500/15 text-teal-300 border border-teal-500/30 font-mono">
+                      {preview.groups.length} nhóm
+                    </span>
+                  )}
                   {preview.invalidCount > 0 && (
                     <span className="px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30 font-mono">
                       {preview.invalidCount} lỗi
@@ -666,6 +719,20 @@ export function ImportChannelsModal({
                   Tổng: {preview.totalCount} kênh
                 </span>
               </div>
+
+              {preview.groups.length > 0 && (
+                <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer select-none px-1 pb-1">
+                  <input
+                    type="checkbox"
+                    checked={applyGroups}
+                    onChange={(e) => setApplyGroups(e.target.checked)}
+                    className="accent-teal-500 cursor-pointer"
+                  />
+                  <span>
+                    Khôi phục cấu trúc nhóm kênh ({preview.groups.length} nhóm)
+                  </span>
+                </label>
+              )}
 
               {preview.items.map((item) => {
                 const checked = item.valid && selectedIndices.has(item.index);
@@ -717,6 +784,11 @@ export function ImportChannelsModal({
                             Mới
                           </span>
                         )}
+                        {item.groupName && applyGroups && (
+                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-teal-500/12 text-teal-300 border border-teal-500/25 truncate max-w-[160px]">
+                            {item.groupName}
+                          </span>
+                        )}
                         {item.avatarsCount > 0 && (
                           <span className="text-[10px] text-teal-300/80">
                             +{item.avatarsCount} ảnh
@@ -752,6 +824,12 @@ export function ImportChannelsModal({
                   : ""}
                 {result.skippedCount > 0
                   ? `, bỏ qua ${result.skippedCount} kênh`
+                  : ""}
+                {result.groupsAddedCount > 0
+                  ? `, tạo ${result.groupsAddedCount} nhóm`
+                  : ""}
+                {result.groupsUpdatedCount > 0
+                  ? `, cập nhật ${result.groupsUpdatedCount} nhóm`
                   : ""}
                 .
               </span>

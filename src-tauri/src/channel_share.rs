@@ -1,4 +1,4 @@
-use crate::models::{Channel, EnginePreference, Platform, RecordMode, ResolutionCap};
+use crate::models::{Channel, ChannelGroup, EnginePreference, Platform, RecordMode, ResolutionCap};
 use crate::platform::parse_channel_url;
 use crate::security::{is_safe_filename, safe_join_under};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -45,6 +45,16 @@ pub struct SharedChannelEntry {
     pub avatars: Vec<SharedChannelAvatar>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedChannelGroup {
+    pub name: String,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channel_urls: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelShareBundle {
@@ -52,6 +62,8 @@ pub struct ChannelShareBundle {
     pub version: u32,
     pub exported_at: String,
     pub channels: Vec<SharedChannelEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<SharedChannelGroup>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +84,8 @@ pub struct ImportPreviewItem {
     pub avatars_count: usize,
     #[serde(default)]
     pub avatars: Vec<SharedChannelAvatar>,
+    #[serde(default)]
+    pub group_name: Option<String>,
     pub is_duplicate: bool,
     pub existing_channel_name: Option<String>,
     pub valid: bool,
@@ -86,6 +100,8 @@ pub struct ChannelImportPreview {
     pub duplicate_count: usize,
     pub invalid_count: usize,
     pub items: Vec<ImportPreviewItem>,
+    #[serde(default)]
+    pub groups: Vec<SharedChannelGroup>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +110,8 @@ pub struct ChannelImportResult {
     pub added_count: usize,
     pub updated_count: usize,
     pub skipped_count: usize,
+    pub groups_added_count: usize,
+    pub groups_updated_count: usize,
     pub errors: Vec<String>,
 }
 
@@ -165,8 +183,10 @@ fn read_channel_avatars(app_data_dir: &Path, ch: &Channel) -> Vec<SharedChannelA
 
 pub fn build_share_bundle(
     channels: &[Channel],
+    groups: &[ChannelGroup],
     selected_ids: &[String],
     include_avatars: bool,
+    include_groups: bool,
     app_data_dir: &Path,
 ) -> ChannelShareBundle {
     let selected_set: HashSet<&str> = selected_ids.iter().map(String::as_str).collect();
@@ -177,6 +197,12 @@ pub fn build_share_bundle(
         .filter(|c| !filter_by_id || selected_set.contains(c.id.as_str()))
         .collect();
     ordered.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+
+    let export_all = !filter_by_id || ordered.len() == channels.len();
+    let id_to_url: HashMap<&str, &str> = ordered
+        .iter()
+        .map(|ch| (ch.id.as_str(), ch.url.as_str()))
+        .collect();
 
     let entries = ordered
         .into_iter()
@@ -199,11 +225,46 @@ pub fn build_share_bundle(
         })
         .collect();
 
+    let shared_groups = if include_groups {
+        let mut seen_urls: HashSet<String> = HashSet::new();
+        groups
+            .iter()
+            .filter_map(|g| {
+                let mut channel_urls = Vec::new();
+                for cid in &g.channel_ids {
+                    if let Some(&url) = id_to_url.get(cid.as_str()) {
+                        let key = url.to_ascii_lowercase();
+                        if seen_urls.insert(key) {
+                            channel_urls.push(url.to_string());
+                        }
+                    }
+                }
+                if !export_all && channel_urls.is_empty() {
+                    return None;
+                }
+                let trimmed_name = g.name.trim();
+                let name = if trimmed_name.is_empty() {
+                    "Nhóm mới".to_string()
+                } else {
+                    trimmed_name.to_string()
+                };
+                Some(SharedChannelGroup {
+                    name,
+                    collapsed: g.collapsed,
+                    channel_urls,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     ChannelShareBundle {
         format: SHARE_BUNDLE_FORMAT.to_string(),
         version: SHARE_BUNDLE_VERSION,
         exported_at: Utc::now().to_rfc3339(),
         channels: entries,
+        groups: shared_groups,
     }
 }
 
@@ -216,39 +277,80 @@ pub fn parse_import_source(
         return Err("Nội dung nạp đang trống.".to_string());
     }
 
-    let entries: Vec<SharedChannelEntry> = if trimmed.starts_with('{') {
-        let bundle: ChannelShareBundle = serde_json::from_str(trimmed)
-            .map_err(|e| format!("File/mã JSON không đúng định dạng chia sẻ kênh: {}", e))?;
-        if bundle.format != SHARE_BUNDLE_FORMAT {
-            return Err("File JSON này không phải gói chia sẻ kênh của StreamVault.".to_string());
-        }
-        bundle.channels
-    } else if trimmed.starts_with('[') {
-        serde_json::from_str(trimmed)
-            .map_err(|e| format!("Danh sách JSON không hợp lệ: {}", e))?
-    } else {
-        trimmed
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(|line| SharedChannelEntry {
-                url: line.to_string(),
-                platform: None,
-                streamer_slug: None,
-                display_name: None,
-                enabled: None,
-                resolution_override: None,
-                engine_override: None,
-                record_mode_override: None,
-                screenshot_enabled_override: None,
-                screenshot_interval_override: None,
-                avatars: Vec::new(),
-            })
-            .collect()
-    };
+    let (entries, raw_groups): (Vec<SharedChannelEntry>, Vec<SharedChannelGroup>) =
+        if trimmed.starts_with('{') {
+            let bundle: ChannelShareBundle = serde_json::from_str(trimmed)
+                .map_err(|e| format!("File/mã JSON không đúng định dạng chia sẻ kênh: {}", e))?;
+            if bundle.format != SHARE_BUNDLE_FORMAT {
+                return Err(
+                    "File JSON này không phải gói chia sẻ kênh của StreamVault.".to_string(),
+                );
+            }
+            (bundle.channels, bundle.groups)
+        } else if trimmed.starts_with('[') {
+            let list = serde_json::from_str(trimmed)
+                .map_err(|e| format!("Danh sách JSON không hợp lệ: {}", e))?;
+            (list, Vec::new())
+        } else {
+            let list = trimmed
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(|line| SharedChannelEntry {
+                    url: line.to_string(),
+                    platform: None,
+                    streamer_slug: None,
+                    display_name: None,
+                    enabled: None,
+                    resolution_override: None,
+                    engine_override: None,
+                    record_mode_override: None,
+                    screenshot_enabled_override: None,
+                    screenshot_interval_override: None,
+                    avatars: Vec::new(),
+                })
+                .collect();
+            (list, Vec::new())
+        };
 
     if entries.is_empty() {
         return Err("Không tìm thấy kênh nào trong dữ liệu vừa nạp.".to_string());
+    }
+
+    let mut cleaned_groups: Vec<SharedChannelGroup> = Vec::with_capacity(raw_groups.len());
+    let mut url_to_group_name: HashMap<String, String> = HashMap::new();
+    for g in raw_groups {
+        let trimmed_name = g.name.trim();
+        let name = if trimmed_name.is_empty() {
+            if g.channel_urls.is_empty() {
+                continue;
+            }
+            "Nhóm mới".to_string()
+        } else {
+            trimmed_name.to_string()
+        };
+        let mut channel_urls = Vec::with_capacity(g.channel_urls.len());
+        for raw_u in g.channel_urls {
+            let trimmed_u = raw_u.trim();
+            if trimmed_u.is_empty() {
+                continue;
+            }
+            let norm_url = match parse_channel_url(trimmed_u) {
+                Ok(p) => p.normalized_url,
+                Err(_) => trimmed_u.to_string(),
+            };
+            let norm_key = norm_url.to_ascii_lowercase();
+            if url_to_group_name.contains_key(&norm_key) {
+                continue;
+            }
+            url_to_group_name.insert(norm_key, name.clone());
+            channel_urls.push(norm_url);
+        }
+        cleaned_groups.push(SharedChannelGroup {
+            name,
+            collapsed: g.collapsed,
+            channel_urls,
+        });
     }
 
     let existing_by_url: HashMap<String, &Channel> = existing_channels
@@ -317,6 +419,7 @@ pub fn parse_import_source(
                         .map(|v| v.clamp(4, 3600)),
                     avatars_count: valid_avatars.len(),
                     avatars: valid_avatars,
+                    group_name: url_to_group_name.get(&norm_key).cloned(),
                     is_duplicate,
                     existing_channel_name: existing.map(|c| c.display_name.clone()),
                     valid: true,
@@ -340,6 +443,7 @@ pub fn parse_import_source(
                     screenshot_interval_override: None,
                     avatars_count: 0,
                     avatars: Vec::new(),
+                    group_name: None,
                     is_duplicate: false,
                     existing_channel_name: None,
                     valid: false,
@@ -359,7 +463,108 @@ pub fn parse_import_source(
         duplicate_count,
         invalid_count,
         items,
+        groups: cleaned_groups,
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedGroupsResult {
+    pub groups: Vec<ChannelGroup>,
+    pub groups_added_count: usize,
+    pub groups_updated_count: usize,
+    pub changed: bool,
+}
+
+pub fn merge_imported_groups(
+    existing_groups: &[ChannelGroup],
+    incoming_groups: &[SharedChannelGroup],
+    eligible_url_to_channel_id: &HashMap<String, String>,
+) -> MergedGroupsResult {
+    let mut result = existing_groups.to_vec();
+    let mut groups_added_count = 0usize;
+    let mut groups_updated_count = 0usize;
+    let mut changed = false;
+
+    for inc in incoming_groups {
+        let trimmed_name = inc.name.trim();
+        let target_name = if trimmed_name.is_empty() {
+            if inc.channel_urls.is_empty() {
+                continue;
+            }
+            "Nhóm mới".to_string()
+        } else {
+            trimmed_name.to_string()
+        };
+
+        let mut resolved_cids = Vec::new();
+        let mut seen_resolved = HashSet::new();
+        for raw_u in &inc.channel_urls {
+            let trimmed_u = raw_u.trim();
+            if trimmed_u.is_empty() {
+                continue;
+            }
+            let norm_key = match parse_channel_url(trimmed_u) {
+                Ok(p) => p.normalized_url.to_ascii_lowercase(),
+                Err(_) => trimmed_u.to_ascii_lowercase(),
+            };
+            if let Some(cid) = eligible_url_to_channel_id.get(&norm_key) {
+                if seen_resolved.insert(cid.clone()) {
+                    resolved_cids.push(cid.clone());
+                }
+            }
+        }
+
+        if resolved_cids.is_empty() && !inc.channel_urls.is_empty() {
+            continue;
+        }
+
+        let resolved_set: HashSet<&str> = resolved_cids.iter().map(String::as_str).collect();
+        let existing_idx = result
+            .iter()
+            .position(|g| g.name.trim() == target_name.as_str());
+
+        for (idx, g) in result.iter_mut().enumerate() {
+            if Some(idx) == existing_idx {
+                continue;
+            }
+            let before_len = g.channel_ids.len();
+            g.channel_ids.retain(|cid| !resolved_set.contains(cid.as_str()));
+            if g.channel_ids.len() != before_len {
+                changed = true;
+            }
+        }
+
+        if let Some(idx) = existing_idx {
+            let target = &mut result[idx];
+            let mut target_changed = false;
+            for cid in resolved_cids {
+                if !target.channel_ids.iter().any(|existing| existing == &cid) {
+                    target.channel_ids.push(cid);
+                    target_changed = true;
+                }
+            }
+            if target_changed {
+                groups_updated_count += 1;
+                changed = true;
+            }
+        } else {
+            result.push(ChannelGroup {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: target_name,
+                collapsed: inc.collapsed,
+                channel_ids: resolved_cids,
+            });
+            groups_added_count += 1;
+            changed = true;
+        }
+    }
+
+    MergedGroupsResult {
+        groups: result,
+        groups_added_count,
+        groups_updated_count,
+        changed,
+    }
 }
 
 pub async fn save_avatars_for_channel(
@@ -448,7 +653,7 @@ mod tests {
         let ch2 = sample_channel("c2", "https://kick.com/xqc", "xQc");
         let tmp = std::env::temp_dir();
 
-        let bundle = build_share_bundle(&[ch1.clone(), ch2], &["c1".to_string()], false, &tmp);
+        let bundle = build_share_bundle(&[ch1.clone(), ch2], &[], &["c1".to_string()], false, true, &tmp);
         assert_eq!(bundle.channels.len(), 1);
         let json = serde_json::to_string_pretty(&bundle).unwrap();
 
@@ -481,6 +686,111 @@ mod tests {
         assert_eq!(preview.items[1].display_name, "xQc Official");
         assert!(!preview.items[1].enabled);
         assert_eq!(preview.items[1].resolution_override, Some(ResolutionCap::P720));
+    }
+
+    #[test]
+    fn export_and_import_preserves_and_merges_channel_groups() {
+        let ch1 = sample_channel("c1", "https://www.twitch.tv/shroud", "Shroud");
+        let ch2 = sample_channel("c2", "https://kick.com/xqc", "xQc");
+        let ch3 = sample_channel("c3", "https://chaturbate.com/ginacali/", "ginacali");
+        let groups = vec![
+            ChannelGroup {
+                id: "g1".to_string(),
+                name: "Nhóm chính".to_string(),
+                collapsed: true,
+                channel_ids: vec!["c2".to_string(), "c1".to_string()],
+            },
+            ChannelGroup {
+                id: "g2".to_string(),
+                name: "Nhóm trống".to_string(),
+                collapsed: false,
+                channel_ids: Vec::new(),
+            },
+        ];
+        let tmp = std::env::temp_dir();
+
+        // Full export includes both populated and empty groups with exact channel order
+        let bundle = build_share_bundle(
+            &[ch1.clone(), ch2.clone(), ch3.clone()],
+            &groups,
+            &[],
+            false,
+            true,
+            &tmp,
+        );
+        assert_eq!(bundle.groups.len(), 2);
+        assert_eq!(bundle.groups[0].name, "Nhóm chính");
+        assert!(bundle.groups[0].collapsed);
+        assert_eq!(
+            bundle.groups[0].channel_urls,
+            vec!["https://kick.com/xqc", "https://www.twitch.tv/shroud"]
+        );
+        assert_eq!(bundle.groups[1].name, "Nhóm trống");
+        assert!(bundle.groups[1].channel_urls.is_empty());
+
+        // Partial export omits empty groups or unrelated groups
+        let partial_bundle = build_share_bundle(
+            &[ch1, ch2, ch3],
+            &groups,
+            &["c1".to_string()],
+            false,
+            true,
+            &tmp,
+        );
+        assert_eq!(partial_bundle.groups.len(), 1);
+        assert_eq!(
+            partial_bundle.groups[0].channel_urls,
+            vec!["https://www.twitch.tv/shroud"]
+        );
+
+        // Parse import preview maps group names onto preview items
+        let json = serde_json::to_string_pretty(&bundle).unwrap();
+        let preview = parse_import_source(&json, &[]).unwrap();
+        assert_eq!(preview.groups.len(), 2);
+        assert_eq!(
+            preview
+                .items
+                .iter()
+                .find(|i| i.display_name == "Shroud")
+                .unwrap()
+                .group_name
+                .as_deref(),
+            Some("Nhóm chính")
+        );
+        assert_eq!(
+            preview
+                .items
+                .iter()
+                .find(|i| i.display_name == "ginacali")
+                .unwrap()
+                .group_name,
+            None
+        );
+
+        // Merge into existing groups (existing "Nhóm cũ" keeps unrelated channel, moves overlapping channel)
+        let existing_groups = vec![ChannelGroup {
+            id: "old-1".to_string(),
+            name: "Nhóm cũ".to_string(),
+            collapsed: false,
+            channel_ids: vec!["new-c1".to_string(), "stay-id".to_string()],
+        }];
+        let mut eligible = HashMap::new();
+        eligible.insert("https://www.twitch.tv/shroud".to_string(), "new-c1".to_string());
+        eligible.insert("https://kick.com/xqc".to_string(), "new-c2".to_string());
+
+        let merged = merge_imported_groups(&existing_groups, &preview.groups, &eligible);
+        assert!(merged.changed);
+        assert_eq!(merged.groups_added_count, 2);
+        assert_eq!(merged.groups.len(), 3);
+        assert_eq!(merged.groups[0].channel_ids, vec!["stay-id".to_string()]);
+        assert_eq!(merged.groups[1].name, "Nhóm chính");
+        assert!(merged.groups[1].collapsed);
+        assert_eq!(
+            merged.groups[1].channel_ids,
+            vec!["new-c2".to_string(), "new-c1".to_string()]
+        );
+        assert_eq!(merged.groups[2].name, "Nhóm trống");
+        assert!(merged.groups[2].channel_ids.is_empty());
     }
 
     #[test]

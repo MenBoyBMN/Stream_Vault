@@ -675,3 +675,70 @@ pub struct ActiveWorkStatus {
     pub active_recordings: usize,
     pub active_editor_export: bool,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NoteTag {
+    #[default]
+    Idea,
+    Bugfix,
+    Channel,
+    General,
+}
+
+impl NoteTag {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            NoteTag::Idea => "idea",
+            NoteTag::Bugfix => "bugfix",
+            NoteTag::Channel => "channel",
+            NoteTag::General => "general",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bugfix" => NoteTag::Bugfix,
+            "channel" => NoteTag::Channel,
+            "general" => NoteTag::General,
+            _ => NoteTag::Idea,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickNote {
+    pub id: String,
+    pub title: String,
+    pub content: String,
+    pub tag: NoteTag,
+    pub pinned: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveQuickNoteRequest {
+    pub id: Option<String>,
+    pub title: String,
+    pub content: String,
+    pub tag: NoteTag,
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkDeleteChannelsResult {
+    pub deleted_count: usize,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkDeleteRecordingsResult {
+    pub deleted_count: usize,
+    pub freed_bytes: u64,
+    pub errors: Vec<String>,
+}

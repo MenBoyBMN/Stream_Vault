@@ -1,3 +1,4 @@
+mod activity_log;
 mod channel_share;
 mod cleaner;
 mod commands;
@@ -123,7 +124,21 @@ pub fn run() {
                 .app_data_dir()
                 .expect("Failed to resolve app_data_dir");
             logger::init(&app_data_dir);
-            logger::info("StreamVault starting up");
+            activity_log::init(&app_data_dir);
+            activity_log::attach_app_handle(app.handle().clone());
+            activity_log::record(
+                activity_log::ActivityLogInput::new(
+                    activity_log::LogLevel::Info,
+                    activity_log::LogCategory::System,
+                    "startup",
+                    format!(
+                        "StreamVault v{} khởi động ({}/{})",
+                        app.package_info().version,
+                        std::env::consts::OS,
+                        std::env::consts::ARCH
+                    ),
+                ),
+            );
             let default_save_dir = app
                 .path()
                 .video_dir()
@@ -444,12 +459,30 @@ pub fn run() {
             commands::save_channel_groups,
             commands::get_active_work_status,
             commands::prepare_for_update,
+            commands::query_activity_logs,
+            commands::get_activity_log_summary,
+            commands::get_activity_log_trace,
+            commands::set_activity_log_debug_mode,
+            commands::clear_activity_logs,
+            commands::export_activity_logs_to_file,
+            commands::list_notes,
+            commands::save_note,
+            commands::delete_note,
+            commands::export_notes_to_file,
+            commands::delete_channels_bulk,
+            commands::delete_recordings_bulk,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
                 if let Some(core) = app_handle.try_state::<Arc<AppCore>>() {
+                    activity_log::record(activity_log::ActivityLogInput::new(
+                        activity_log::LogLevel::Info,
+                        activity_log::LogCategory::System,
+                        "shutdown",
+                        "StreamVault đang thoát, dọn tiến trình ghi hình và xuất video",
+                    ));
                     let core = core.inner().clone();
                     tauri::async_runtime::block_on(async move {
                         let _ = core.editor_export_queue.cancel_all().await;

@@ -1016,11 +1016,21 @@ async fn serve_hls_relay_playlist(
                 .consecutive_playlist_denied
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        crate::logger::warn(&format!(
-            "HLS relay playlist {} from {}",
-            err_detail.unwrap_or_else(|| format!("HTTP {}", status.as_u16())),
-            final_url.host_str().unwrap_or("cdn")
-        ));
+        let detail = err_detail.unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+        crate::activity_log::record(
+            crate::activity_log::ActivityLogInput::new(
+                crate::activity_log::LogLevel::Warn,
+                crate::activity_log::LogCategory::Recording,
+                "hls_relay_denied",
+                format!(
+                    "HLS relay playlist {} từ {}",
+                    detail,
+                    final_url.host_str().unwrap_or("cdn")
+                ),
+            )
+            .error_code("RELAY_PLAYLIST_DENIED")
+            .details(format!("Host: {}\nStatus: {}", final_url.host_str().unwrap_or("cdn"), detail)),
+        );
         return (status, body_text).into_response();
     }
 

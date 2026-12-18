@@ -146,6 +146,7 @@ interface VideoEditorViewProps {
   onGoToLibrary: () => void;
   exportQueue: EditorExportQueueJob[];
   onQueueUpdated: (jobs: EditorExportQueueJob[]) => void;
+  onViewJobLogs?: (jobId: string) => void;
 }
 
 export const VideoEditorView = memo(function VideoEditorView({
@@ -160,6 +161,7 @@ export const VideoEditorView = memo(function VideoEditorView({
   onGoToLibrary,
   exportQueue,
   onQueueUpdated,
+  onViewJobLogs,
 }: VideoEditorViewProps) {
   const [clips, setClips] = useState<EditorClipState[]>([]);
   const [activeClipUid, setActiveClipUid] = useState<string | null>(null);
@@ -3593,6 +3595,14 @@ export const VideoEditorView = memo(function VideoEditorView({
           });
         }}
         onGoToLibrary={onGoToLibrary}
+        onViewJobLogs={
+          onViewJobLogs
+            ? (jobId) => {
+                setQueueDrawerOpen(false);
+                onViewJobLogs(jobId);
+              }
+            : undefined
+        }
       />
     </div>
   );

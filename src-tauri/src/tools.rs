@@ -1589,7 +1589,27 @@ pub async fn diagnose_adult_network(settings: &AppSettings) -> NetworkDiagnostic
         )
     };
 
-    crate::logger::info(&format!("Adult network diagnostic: {}", summary));
+    let mut diag_details = String::new();
+    for r in &results {
+        diag_details.push_str(&format!(
+            "[{}] {} ({:?}, HTTP {:?}, {}ms): {}\n",
+            r.platform.as_str(),
+            r.url,
+            r.status,
+            r.http_status,
+            r.latency_ms,
+            r.detail
+        ));
+    }
+    crate::activity_log::record(
+        crate::activity_log::ActivityLogInput::new(
+            crate::activity_log::LogLevel::Info,
+            crate::activity_log::LogCategory::System,
+            "network_diagnostic",
+            format!("Chẩn đoán mạng: {}", summary),
+        )
+        .details(diag_details),
+    );
 
     NetworkDiagnosticReport {
         checked_at: Utc::now().to_rfc3339(),

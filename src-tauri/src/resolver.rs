@@ -1134,6 +1134,7 @@ async fn probe_via_ytdlp(
     if let Err(err) = crate::security::validate_stream_url_arg(&channel.url) {
         return ProbeResult::Error(err);
     }
+    let started_inst = std::time::Instant::now();
     let (args, used_browser_cookies) = build_ytdlp_probe_args(
         channel,
         max_height,
@@ -1142,11 +1143,68 @@ async fn probe_via_ytdlp(
         force_ipv4,
         true,
     );
+    let ytdlp_str = ytdlp_path.to_string_lossy().to_string();
+    let cmd_preview = crate::activity_log::format_command_preview(&ytdlp_str, &args);
 
     match execute_ytdlp_probe(ytdlp_path, &args).await {
-        Ok(json) => json_to_probe_result(&json, channel.platform, max_height),
+        Ok(json) => {
+            let res = json_to_probe_result(&json, channel.platform, max_height);
+            let dur_ms = started_inst.elapsed().as_millis() as i64;
+            match &res {
+                ProbeResult::Live(stream) => {
+                    crate::activity_log::record(
+                        crate::activity_log::ActivityLogInput::new(
+                            crate::activity_log::LogLevel::Debug,
+                            crate::activity_log::LogCategory::Signal,
+                            "ytdlp_probe",
+                            format!(
+                                "yt-dlp phát hiện live ({})",
+                                stream.resolution_label.as_deref().unwrap_or("gốc")
+                            ),
+                        )
+                        .channel(channel.id.clone(), channel.display_name.clone(), channel.platform.as_str())
+                        .duration_ms(dur_ms)
+                        .command(cmd_preview),
+                    );
+                }
+                ProbeResult::Error(msg) => {
+                    crate::activity_log::record(
+                        crate::activity_log::ActivityLogInput::new(
+                            crate::activity_log::LogLevel::Warn,
+                            crate::activity_log::LogCategory::Signal,
+                            "ytdlp_probe",
+                            format!("yt-dlp không lấy được luồng hợp lệ: {}", msg),
+                        )
+                        .channel(channel.id.clone(), channel.display_name.clone(), channel.platform.as_str())
+                        .error_code("PROBE_PARSE_FAIL")
+                        .duration_ms(dur_ms)
+                        .command(cmd_preview),
+                    );
+                }
+                _ => {}
+            }
+            res
+        }
         Err(YtdlpAttemptError::Message(msg)) => {
-            crate::logger::warn(&format!("yt-dlp probe msg [{}]: {}", channel.display_name, msg));
+            let dur_ms = started_inst.elapsed().as_millis() as i64;
+            let code = if msg.contains("Quá thời gian") {
+                "PROBE_TIMEOUT"
+            } else {
+                "PROBE_EXEC_FAIL"
+            };
+            crate::activity_log::record(
+                crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Warn,
+                    crate::activity_log::LogCategory::Signal,
+                    "ytdlp_probe",
+                    format!("yt-dlp probe lỗi: {}", msg),
+                )
+                .channel(channel.id.clone(), channel.display_name.clone(), channel.platform.as_str())
+                .error_code(code)
+                .duration_ms(dur_ms)
+                .command(cmd_preview)
+                .details(msg.clone()),
+            );
             ProbeResult::Error(msg)
         }
         Err(YtdlpAttemptError::Stderr(stderr)) => {
@@ -1159,6 +1217,7 @@ async fn probe_via_ytdlp(
                     force_ipv4,
                     false,
                 );
+                let retry_cmd_preview = crate::activity_log::format_command_preview(&ytdlp_str, &retry_args);
                 return match execute_ytdlp_probe(ytdlp_path, &retry_args).await {
                     Ok(mut json_val) => {
                         let _ = &mut json_val;
@@ -1168,29 +1227,79 @@ async fn probe_via_ytdlp(
                         }
                         res
                     }
-                    Err(YtdlpAttemptError::Message(msg)) => ProbeResult::Error(msg),
+                    Err(YtdlpAttemptError::Message(msg)) => {
+                        crate::activity_log::record(
+                            crate::activity_log::ActivityLogInput::new(
+                                crate::activity_log::LogLevel::Warn,
+                                crate::activity_log::LogCategory::Signal,
+                                "ytdlp_probe_retry",
+                                format!("yt-dlp thử lại (không cookie trình duyệt) lỗi: {}", msg),
+                            )
+                            .channel(channel.id.clone(), channel.display_name.clone(), channel.platform.as_str())
+                            .error_code("PROBE_RETRY_FAIL")
+                            .duration_ms(started_inst.elapsed().as_millis() as i64)
+                            .command(retry_cmd_preview),
+                        );
+                        ProbeResult::Error(msg)
+                    }
                     Err(YtdlpAttemptError::Stderr(retry_stderr)) => {
-                        crate::logger::warn(&format!(
-                            "yt-dlp probe retry stderr [{}]: {}",
-                            channel.display_name,
-                            retry_stderr.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("")
-                        ));
-                        match classify_probe_error(&retry_stderr) {
+                        let mapped = match classify_probe_error(&retry_stderr) {
                             ProbeResult::LoginRequired(_) => ProbeResult::LoginRequired(
                                 "Trình duyệt đang khóa file Cookie — hãy đóng trình duyệt hoặc dùng file cookies.txt trong Cài đặt".to_string(),
                             ),
                             other => other,
+                        };
+                        let code = match &mapped {
+                            ProbeResult::RateLimited(_) => "YTDLP_RATE_LIMIT",
+                            ProbeResult::LoginRequired(_) => "LOGIN_REQUIRED",
+                            ProbeResult::GeoBlocked(_) => "GEO_BLOCKED",
+                            ProbeResult::AwayOrPrivate(_) => "PRIVATE_ROOM",
+                            ProbeResult::Offline => "OFFLINE",
+                            _ => "PROBE_FAIL",
+                        };
+                        if !matches!(mapped, ProbeResult::Offline | ProbeResult::AwayOrPrivate(_)) {
+                            let last_line = retry_stderr.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("");
+                            crate::activity_log::record(
+                                crate::activity_log::ActivityLogInput::new(
+                                    crate::activity_log::LogLevel::Warn,
+                                    crate::activity_log::LogCategory::Signal,
+                                    "ytdlp_probe_retry",
+                                    format!("yt-dlp thử lại thất bại: {}", last_line),
+                                )
+                                .channel(channel.id.clone(), channel.display_name.clone(), channel.platform.as_str())
+                                .error_code(code)
+                                .duration_ms(started_inst.elapsed().as_millis() as i64)
+                                .command(retry_cmd_preview)
+                                .details(retry_stderr),
+                            );
                         }
+                        mapped
                     }
                 };
             }
+            let dur_ms = started_inst.elapsed().as_millis() as i64;
             let last_line = stderr.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("");
             let res = classify_probe_error(&stderr);
             if !matches!(res, ProbeResult::Offline | ProbeResult::AwayOrPrivate(_)) {
-                crate::logger::warn(&format!(
-                    "yt-dlp probe stderr [{}]: {}",
-                    channel.display_name, last_line
-                ));
+                let code = match &res {
+                    ProbeResult::RateLimited(_) => "YTDLP_RATE_LIMIT",
+                    ProbeResult::LoginRequired(_) => "LOGIN_REQUIRED",
+                    ProbeResult::GeoBlocked(_) => "GEO_BLOCKED",
+                    _ => "PROBE_FAIL",
+                };
+                crate::activity_log::record(
+                    crate::activity_log::ActivityLogInput::new(
+                        crate::activity_log::LogLevel::Warn,
+                        crate::activity_log::LogCategory::Signal,
+                        "ytdlp_probe",
+                        format!("yt-dlp probe lỗi: {}", last_line),
+                    )
+                    .channel(channel.id.clone(), channel.display_name.clone(), channel.platform.as_str())
+                    .error_code(code)
+                    .duration_ms(dur_ms)
+                    .command(cmd_preview)
+                    .details(stderr),
+                );
             }
             res
         }
@@ -1206,22 +1315,61 @@ async fn probe_via_streamlink(
     if let Err(err) = crate::security::validate_stream_url_arg(&channel.url) {
         return ProbeResult::Error(err);
     }
+    let started_inst = std::time::Instant::now();
     let quality = streamlink_quality_chain(max_height);
-    let mut cmd = tokio::process::Command::new(streamlink_path);
-    cmd.arg("--stream-url");
-
+    let mut sl_args = vec!["--stream-url".to_string()];
     if let Some(proxy) = effective_proxy.map(str::trim).filter(|s| !s.is_empty()) {
-        cmd.arg("--http-proxy").arg(proxy);
+        sl_args.push("--http-proxy".to_string());
+        sl_args.push(proxy.to_string());
     }
+    sl_args.push("--".to_string());
+    sl_args.push(channel.url.clone());
+    sl_args.push(quality.to_string());
 
-    cmd.arg("--").arg(&channel.url).arg(quality).kill_on_drop(true);
+    let cmd_preview = crate::activity_log::format_command_preview(
+        &streamlink_path.to_string_lossy(),
+        &sl_args,
+    );
+
+    let mut cmd = tokio::process::Command::new(streamlink_path);
+    cmd.args(&sl_args).kill_on_drop(true);
     apply_no_window_tokio(&mut cmd);
 
     let output = match tokio::time::timeout(std::time::Duration::from_secs(25), cmd.output()).await
     {
         Ok(Ok(out)) => out,
-        Ok(Err(e)) => return ProbeResult::Error(format!("Không chạy được Streamlink: {}", e)),
-        Err(_) => return ProbeResult::Error("Streamlink quá thời gian kiểm tra (25s)".to_string()),
+        Ok(Err(e)) => {
+            let msg = format!("Không chạy được Streamlink: {}", e);
+            crate::activity_log::record(
+                crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Warn,
+                    crate::activity_log::LogCategory::Signal,
+                    "streamlink_probe",
+                    msg.clone(),
+                )
+                .channel(channel.id.clone(), channel.display_name.clone(), channel.platform.as_str())
+                .error_code("STREAMLINK_EXEC_FAIL")
+                .duration_ms(started_inst.elapsed().as_millis() as i64)
+                .command(cmd_preview),
+            );
+            return ProbeResult::Error(msg);
+        }
+        Err(_) => {
+            let msg = "Streamlink quá thời gian kiểm tra (25s)".to_string();
+            crate::activity_log::record(
+                crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Warn,
+                    crate::activity_log::LogCategory::Signal,
+                    "streamlink_probe",
+                    msg.clone(),
+                )
+                .channel(channel.id.clone(), channel.display_name.clone(), channel.platform.as_str())
+                .error_code("PROBE_TIMEOUT")
+                .duration_ms(started_inst.elapsed().as_millis() as i64)
+                .command(cmd_preview),
+            );
+            return ProbeResult::Error(msg);
+        }
     };
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -1253,7 +1401,26 @@ async fn probe_via_streamlink(
     }
 
     let combined = if stderr.is_empty() { stdout } else { stderr };
-    classify_probe_error(&combined)
+    let res = classify_probe_error(&combined);
+    if !matches!(res, ProbeResult::Offline | ProbeResult::AwayOrPrivate(_)) {
+        crate::activity_log::record(
+            crate::activity_log::ActivityLogInput::new(
+                crate::activity_log::LogLevel::Warn,
+                crate::activity_log::LogCategory::Signal,
+                "streamlink_probe",
+                format!(
+                    "Streamlink không lấy được luồng: {}",
+                    combined.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("")
+                ),
+            )
+            .channel(channel.id.clone(), channel.display_name.clone(), channel.platform.as_str())
+            .error_code("STREAMLINK_FAIL")
+            .duration_ms(started_inst.elapsed().as_millis() as i64)
+            .command(cmd_preview)
+            .details(combined),
+        );
+    }
+    res
 }
 
 pub async fn probe_channel(

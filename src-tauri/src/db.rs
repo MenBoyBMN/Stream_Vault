@@ -1,6 +1,6 @@
 use crate::models::{
-    AppSettings, Channel, ChannelGroup, ChannelStatus, EnginePreference, Platform, RecordMode,
-    RecordingEntry, ResolutionCap,
+    AppSettings, Channel, ChannelGroup, ChannelStatus, EnginePreference, NoteTag, Platform,
+    QuickNote, RecordMode, RecordingEntry, ResolutionCap,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
@@ -90,6 +90,18 @@ impl Database {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS notes (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                tag TEXT NOT NULL DEFAULT 'idea',
+                pinned INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_notes_pinned_updated
+                ON notes(pinned DESC, updated_at DESC);
             "#,
         )
         .map_err(|e| format!("Lỗi tạo schema SQLite: {}", e))?;
@@ -294,6 +306,88 @@ impl Database {
     pub fn save_channel_groups(&self, groups: &[ChannelGroup]) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         Self::save_channel_groups_with_conn(&conn, groups)
+    }
+
+    pub fn list_notes(&self) -> Result<Vec<QuickNote>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, title, content, tag, pinned, created_at, updated_at
+                 FROM notes
+                 ORDER BY pinned DESC, updated_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                let tag_raw: String = row.get(3)?;
+                Ok(QuickNote {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    content: row.get(2)?,
+                    tag: NoteTag::from_str_lossy(&tag_raw),
+                    pinned: row.get::<_, i64>(4)? != 0,
+                    created_at: row.get(5)?,
+                    updated_at: row.get(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn get_note(&self, id: &str) -> Result<Option<QuickNote>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, title, content, tag, pinned, created_at, updated_at
+             FROM notes
+             WHERE id = ?1",
+            params![id],
+            |row| {
+                let tag_raw: String = row.get(3)?;
+                Ok(QuickNote {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    content: row.get(2)?,
+                    tag: NoteTag::from_str_lossy(&tag_raw),
+                    pinned: row.get::<_, i64>(4)? != 0,
+                    created_at: row.get(5)?,
+                    updated_at: row.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn upsert_note(&self, note: &QuickNote) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO notes (id, title, content, tag, pinned, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                 title = excluded.title,
+                 content = excluded.content,
+                 tag = excluded.tag,
+                 pinned = excluded.pinned,
+                 updated_at = excluded.updated_at",
+            params![
+                note.id,
+                note.title,
+                note.content,
+                note.tag.as_str(),
+                if note.pinned { 1 } else { 0 },
+                note.created_at,
+                note.updated_at,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_note(&self, id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM notes WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn list_channels(&self) -> Result<Vec<Channel>, String> {
@@ -883,5 +977,48 @@ mod tests {
         let after_delete = db.load_channel_groups().unwrap();
         assert_eq!(after_delete[0].channel_ids, vec!["ch-b".to_string()]);
         assert!(after_delete[1].collapsed);
+    }
+
+    #[test]
+    fn notes_crud_and_ordering() {
+        let db = Database::open_in_memory().unwrap();
+        assert!(db.list_notes().unwrap().is_empty());
+
+        let n1 = QuickNote {
+            id: "n1".into(),
+            title: "Ý tưởng đầu".into(),
+            content: "- [ ] Thêm lọc log".into(),
+            tag: NoteTag::Idea,
+            pinned: false,
+            created_at: "2026-12-18T10:00:00Z".into(),
+            updated_at: "2026-12-18T10:00:00Z".into(),
+        };
+        let n2 = QuickNote {
+            id: "n2".into(),
+            title: "Bug cần sửa".into(),
+            content: "Fix remux MP4".into(),
+            tag: NoteTag::Bugfix,
+            pinned: true,
+            created_at: "2026-12-18T09:00:00Z".into(),
+            updated_at: "2026-12-18T09:30:00Z".into(),
+        };
+        db.upsert_note(&n1).unwrap();
+        db.upsert_note(&n2).unwrap();
+
+        let listed = db.list_notes().unwrap();
+        assert_eq!(listed.len(), 2);
+        // Pinned note comes first even with older updated_at
+        assert_eq!(listed[0].id, "n2");
+        assert_eq!(listed[1].id, "n1");
+
+        let mut updated_n1 = n1.clone();
+        updated_n1.pinned = true;
+        updated_n1.updated_at = "2026-12-18T11:00:00Z".into();
+        db.upsert_note(&updated_n1).unwrap();
+        let listed2 = db.list_notes().unwrap();
+        assert_eq!(listed2[0].id, "n1");
+
+        db.delete_note("n2").unwrap();
+        assert_eq!(db.list_notes().unwrap().len(), 1);
     }
 }
