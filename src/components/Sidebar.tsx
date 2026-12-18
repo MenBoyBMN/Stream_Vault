@@ -23,6 +23,7 @@ interface SidebarProps {
   onClickPending?: () => void;
   channelCount: number;
   recordingLibraryCount: number;
+  exportQueueCount?: number;
   globalPaused: boolean;
   onToggleGlobalPause: () => void;
   engineStatus: EngineStatus;
@@ -40,6 +41,7 @@ export function Sidebar({
   onClickPending,
   channelCount,
   recordingLibraryCount,
+  exportQueueCount = 0,
   globalPaused,
   onToggleGlobalPause,
   engineStatus,
@@ -54,6 +56,8 @@ export function Sidebar({
     icon: typeof Radio;
     badge?: string;
     liveDot?: boolean;
+    liveDotTitle?: string;
+    liveDotTone?: "rose" | "teal";
   }[] = [
     {
       id: "channels",
@@ -61,6 +65,8 @@ export function Sidebar({
       icon: Radio,
       badge: `${channelCount}`,
       liveDot: recordingCount > 0,
+      liveDotTitle: "Đang có kênh ghi hình",
+      liveDotTone: "rose",
     },
     {
       id: "library",
@@ -72,6 +78,10 @@ export function Sidebar({
       id: "editor",
       label: "Chỉnh sửa",
       icon: Scissors,
+      badge: exportQueueCount > 0 ? `${exportQueueCount}` : undefined,
+      liveDot: exportQueueCount > 0,
+      liveDotTitle: "Đang xuất video trong hàng đợi",
+      liveDotTone: "teal",
     },
     {
       id: "settings",
@@ -203,8 +213,10 @@ export function Sidebar({
                   <span>{item.label}</span>
                   {item.liveDot && (
                     <span
-                      title="Đang có kênh ghi hình"
-                      className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse"
+                      title={item.liveDotTitle ?? "Đang hoạt động"}
+                      className={`w-1.5 h-1.5 rounded-full animate-pulse ${
+                        item.liveDotTone === "teal" ? "bg-teal-400" : "bg-rose-500"
+                      }`}
                     />
                   )}
                 </span>

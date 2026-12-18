@@ -212,7 +212,7 @@ pub fn run() {
                 })),
                 wake_notify: Arc::new(Notify::new()),
                 editor_media,
-                editor_export_cancel: Arc::new(Mutex::new(None)),
+                editor_export_queue: Arc::new(editor::EditorExportQueue::new()),
                 thumb_semaphore,
                 thumb_locks,
                 screenshot_in_flight: Arc::new(Mutex::new(HashSet::new())),
@@ -310,12 +310,7 @@ pub fn run() {
                         let app_handle = app.clone();
                         let core = app.state::<Arc<AppCore>>().inner().clone();
                         tauri::async_runtime::spawn(async move {
-                            {
-                                let slot = core.editor_export_cancel.lock().await;
-                                if let Some(ref tx) = *slot {
-                                    let _ = tx.send(true);
-                                }
-                            }
+                            let _ = core.editor_export_queue.cancel_all().await;
                             let _ = tokio::time::timeout(
                                 std::time::Duration::from_secs(20),
                                 core.shutdown_all_recordings(),
@@ -430,6 +425,12 @@ pub fn run() {
             commands::probe_and_register_editor_media,
             commands::register_editor_image,
             commands::create_editor_preview_proxy,
+            commands::get_editor_video_encoders,
+            commands::enqueue_editor_export,
+            commands::list_editor_export_queue,
+            commands::cancel_editor_export_job,
+            commands::retry_editor_export_job,
+            commands::clear_finished_editor_export_jobs,
             commands::export_edited_video,
             commands::cancel_editor_export,
             commands::open_path_in_folder,
@@ -451,12 +452,7 @@ pub fn run() {
                 if let Some(core) = app_handle.try_state::<Arc<AppCore>>() {
                     let core = core.inner().clone();
                     tauri::async_runtime::block_on(async move {
-                        {
-                            let slot = core.editor_export_cancel.lock().await;
-                            if let Some(ref tx) = *slot {
-                                let _ = tx.send(true);
-                            }
-                        }
+                        let _ = core.editor_export_queue.cancel_all().await;
                         if core.has_active_sessions().await {
                             let _ = tokio::time::timeout(
                                 std::time::Duration::from_secs(15),

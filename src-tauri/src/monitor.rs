@@ -62,7 +62,7 @@ pub struct AppCore {
     pub engine_status: Arc<RwLock<EngineStatus>>,
     pub wake_notify: Arc<Notify>,
     pub editor_media: Arc<RwLock<HashMap<String, PathBuf>>>,
-    pub editor_export_cancel: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+    pub editor_export_queue: Arc<crate::editor::EditorExportQueue>,
     pub thumb_semaphore: Arc<Semaphore>,
     pub thumb_locks: ThumbLockMap,
     pub screenshot_in_flight: Arc<Mutex<HashSet<String>>>,
@@ -1304,10 +1304,7 @@ impl AppCore {
             let fin = self.finalizing_sessions.lock().await;
             active_session_ids.extend(fin.iter().cloned());
         }
-        let export_active = {
-            let lock = self.editor_export_cancel.lock().await;
-            lock.is_some()
-        };
+        let export_active = self.editor_export_queue.has_active_work().await;
         let mem_channel_ids: HashSet<String> = {
             let map = self.channels.read_unpoisoned();
             map.keys().cloned().collect()

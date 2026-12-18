@@ -3,23 +3,30 @@ import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import {
   createMockChannel,
   getMockChannelGroups,
+  getMockEditorExportQueue,
   getMockEditorMedia,
+  getMockEditorVideoEncoders,
   getMockJunkReport,
   getMockNetworkDiagnostics,
   getMockPlatforms,
   getMockRecordings,
   getMockState,
   isBrowserDevPreview,
+  mockCancelEditorExportJob,
   mockCleanJunk,
+  mockClearFinishedEditorExportJobs,
+  mockEnqueueEditorExport,
   mockExportChannelsBundle,
   mockImportChannelsBundle,
   mockPreviewChannelsImport,
+  mockRetryEditorExportJob,
   saveMockChannelGroups,
 } from "./devMock";
 import type {
   ActiveWorkStatus,
   AppSettings,
   AppStateSnapshot,
+  AvailableVideoEncoder,
   BulkAddResult,
   Channel,
   ChannelGroup,
@@ -28,6 +35,7 @@ import type {
   CleanJunkRequest,
   CleanJunkResult,
   EditorExportProgress,
+  EditorExportQueueJob,
   EditorExportRequest,
   EditorExportResult,
   EditorImageInfo,
@@ -220,6 +228,36 @@ export const api = {
   createEditorPreviewProxy: (filePath: string) =>
     invoke<EditorProxyInfo>("create_editor_preview_proxy", { filePath }),
 
+  getEditorVideoEncoders: async () =>
+    isBrowserDevPreview()
+      ? getMockEditorVideoEncoders()
+      : invoke<AvailableVideoEncoder[]>("get_editor_video_encoders"),
+
+  enqueueEditorExport: (request: EditorExportRequest) =>
+    isBrowserDevPreview()
+      ? mockEnqueueEditorExport(request)
+      : invoke<EditorExportQueueJob>("enqueue_editor_export", { request }),
+
+  listEditorExportQueue: () =>
+    isBrowserDevPreview()
+      ? getMockEditorExportQueue()
+      : invoke<EditorExportQueueJob[]>("list_editor_export_queue"),
+
+  cancelEditorExportJob: (jobId: string) =>
+    isBrowserDevPreview()
+      ? mockCancelEditorExportJob(jobId)
+      : invoke<EditorExportQueueJob[]>("cancel_editor_export_job", { jobId }),
+
+  retryEditorExportJob: (jobId: string) =>
+    isBrowserDevPreview()
+      ? mockRetryEditorExportJob(jobId)
+      : invoke<EditorExportQueueJob[]>("retry_editor_export_job", { jobId }),
+
+  clearFinishedEditorExportJobs: () =>
+    isBrowserDevPreview()
+      ? mockClearFinishedEditorExportJobs()
+      : invoke<EditorExportQueueJob[]>("clear_finished_editor_export_jobs"),
+
   exportEditedVideo: (request: EditorExportRequest) =>
     invoke<EditorExportResult>("export_edited_video", { request }),
 
@@ -318,6 +356,15 @@ export const api = {
     isBrowserDevPreview()
       ? Promise.resolve(() => {})
       : listen<EditorExportProgress>("editor-export-progress", (e) =>
+          cb(e.payload)
+        ),
+
+  onEditorExportQueueUpdated: (
+    cb: (jobs: EditorExportQueueJob[]) => void
+  ): Promise<UnlistenFn> =>
+    isBrowserDevPreview()
+      ? Promise.resolve(() => {})
+      : listen<EditorExportQueueJob[]>("editor-export-queue-updated", (e) =>
           cb(e.payload)
         ),
 

@@ -177,6 +177,15 @@ export interface LogoOverlayConfig {
 
 export type ExportQuality = "high" | "balanced" | "light";
 
+export type ExportEncoder = "auto" | "amf" | "nvenc" | "qsv" | "cpu";
+
+export interface AvailableVideoEncoder {
+  id: ExportEncoder;
+  label: string;
+  codec: string;
+  hardware: boolean;
+}
+
 export interface EditorExportRequest {
   clips: EditorClipInput[];
   crop: CropConfig | null;
@@ -190,6 +199,7 @@ export interface EditorExportRequest {
   logoOverlay: LogoOverlayConfig | null;
   frameAccurate: boolean;
   quality: ExportQuality;
+  encoder?: ExportEncoder;
   outputDir: string | null;
   outputFileName: string;
   addToLibrary: boolean;
@@ -210,8 +220,38 @@ export interface EditorExportResult {
   fileSizeBytes: number;
   resolution: string | null;
   usedFastCopy: boolean;
+  encoderUsed?: string;
   recording: RecordingEntry | null;
   deletedSources: number;
+}
+
+export type EditorExportJobStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface EditorExportQueueJob {
+  id: string;
+  outputFileName: string;
+  outputDir: string;
+  clipCount: number;
+  segmentCount: number;
+  frameAccurate: boolean;
+  quality: ExportQuality;
+  encoder: ExportEncoder;
+  deleteSourcesAfter: boolean;
+  status: EditorExportJobStatus;
+  percent: number;
+  statusText: string;
+  mode: "fastCopy" | "reencode" | string;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  result: EditorExportResult | null;
+  error: string | null;
+  sourcePaths: string[];
 }
 
 export interface PlatformConfig {

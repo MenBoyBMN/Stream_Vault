@@ -93,6 +93,26 @@ pub enum ExportQuality {
     Light,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExportEncoder {
+    #[default]
+    Auto,
+    Amf,
+    Nvenc,
+    Qsv,
+    Cpu,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AvailableVideoEncoder {
+    pub id: ExportEncoder,
+    pub label: String,
+    pub codec: String,
+    pub hardware: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EditorExportRequest {
@@ -108,6 +128,8 @@ pub struct EditorExportRequest {
     pub logo_overlay: Option<LogoOverlayConfig>,
     pub frame_accurate: bool,
     pub quality: ExportQuality,
+    #[serde(default)]
+    pub encoder: ExportEncoder,
     pub output_dir: Option<String>,
     pub output_file_name: String,
     pub add_to_library: bool,
@@ -132,8 +154,488 @@ pub struct EditorExportResult {
     pub file_size_bytes: u64,
     pub resolution: Option<String>,
     pub used_fast_copy: bool,
+    pub encoder_used: String,
     pub recording: Option<RecordingEntry>,
     pub deleted_sources: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EditorExportJobStatus {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorExportQueueJob {
+    pub id: String,
+    pub output_file_name: String,
+    pub output_dir: String,
+    pub clip_count: usize,
+    pub segment_count: usize,
+    pub frame_accurate: bool,
+    pub quality: ExportQuality,
+    pub encoder: ExportEncoder,
+    pub delete_sources_after: bool,
+    pub status: EditorExportJobStatus,
+    pub percent: f64,
+    pub status_text: String,
+    pub mode: String,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub result: Option<EditorExportResult>,
+    pub error: Option<String>,
+    pub source_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeferredSourceDelete {
+    pub owner_job_id: String,
+    pub output_path: String,
+    pub file_path: String,
+    pub recording_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct QueuedExportItem {
+    job: EditorExportQueueJob,
+    request: EditorExportRequest,
+}
+
+#[derive(Default)]
+struct ExportQueueState {
+    items: Vec<QueuedExportItem>,
+    active_job_id: Option<String>,
+    active_cancel: Option<watch::Sender<bool>>,
+    worker_running: bool,
+    deferred_deletes: Vec<DeferredSourceDelete>,
+}
+
+pub struct EditorExportQueue {
+    inner: tokio::sync::Mutex<ExportQueueState>,
+}
+
+impl Default for EditorExportQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EditorExportQueue {
+    pub fn new() -> Self {
+        Self {
+            inner: tokio::sync::Mutex::new(ExportQueueState::default()),
+        }
+    }
+
+    pub async fn has_active_work(&self) -> bool {
+        let state = self.inner.lock().await;
+        state.active_cancel.is_some()
+            || state.items.iter().any(|item| {
+                matches!(
+                    item.job.status,
+                    EditorExportJobStatus::Queued | EditorExportJobStatus::Running
+                )
+            })
+    }
+
+    pub async fn list_jobs(&self) -> Vec<EditorExportQueueJob> {
+        let state = self.inner.lock().await;
+        state.items.iter().map(|i| i.job.clone()).collect()
+    }
+
+    pub async fn enqueue(
+        &self,
+        request: EditorExportRequest,
+        default_save_dir: &str,
+    ) -> Result<(EditorExportQueueJob, Vec<EditorExportQueueJob>, bool), String> {
+        if request.clips.is_empty() {
+            return Err("Vui lòng thêm ít nhất 1 video để xuất.".to_string());
+        }
+
+        let display_stem = sanitize_filename_segment(
+            request
+                .output_file_name
+                .trim()
+                .strip_suffix(".mp4")
+                .or_else(|| request.output_file_name.trim().strip_suffix(".MP4"))
+                .unwrap_or_else(|| request.output_file_name.trim()),
+        );
+        let display_name = if display_stem.is_empty() {
+            "edited_video.mp4".to_string()
+        } else {
+            format!("{}.mp4", display_stem)
+        };
+
+        let out_dir = match request
+            .output_dir
+            .as_deref()
+            .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'').trim())
+        {
+            Some(d) if !d.is_empty() => PathBuf::from(d),
+            _ => PathBuf::from(default_save_dir).join("Edited"),
+        };
+
+        let mut seen_sources = HashSet::new();
+        let mut source_paths = Vec::new();
+        let mut segment_count = 0usize;
+        for clip in &request.clips {
+            segment_count += clip.segments.len().max(1);
+            let trimmed = clip.file_path.trim();
+            let norm = trimmed.to_lowercase();
+            if !norm.is_empty() && seen_sources.insert(norm) {
+                source_paths.push(trimmed.to_string());
+            }
+        }
+
+        let initial_mode = if request.frame_accurate {
+            "reencode".to_string()
+        } else {
+            "fastCopy".to_string()
+        };
+
+        let job = EditorExportQueueJob {
+            id: Uuid::new_v4().to_string(),
+            output_file_name: display_name,
+            output_dir: out_dir.to_string_lossy().to_string(),
+            clip_count: request.clips.len(),
+            segment_count,
+            frame_accurate: request.frame_accurate,
+            quality: request.quality,
+            encoder: request.encoder,
+            delete_sources_after: request.delete_sources_after,
+            status: EditorExportJobStatus::Queued,
+            percent: 0.0,
+            status_text: "Đang chờ trong hàng đợi...".to_string(),
+            mode: initial_mode,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            started_at: None,
+            finished_at: None,
+            result: None,
+            error: None,
+            source_paths,
+        };
+
+        let mut state = self.inner.lock().await;
+        state.items.push(QueuedExportItem {
+            job: job.clone(),
+            request,
+        });
+
+        while state.items.len() > 50 {
+            let protected_owners: HashSet<String> = state
+                .deferred_deletes
+                .iter()
+                .map(|d| d.owner_job_id.clone())
+                .collect();
+            if let Some(rm_idx) = state.items.iter().position(|item| {
+                matches!(
+                    item.job.status,
+                    EditorExportJobStatus::Completed
+                        | EditorExportJobStatus::Failed
+                        | EditorExportJobStatus::Cancelled
+                ) && !protected_owners.contains(&item.job.id)
+            }) {
+                state.items.remove(rm_idx);
+            } else {
+                break;
+            }
+        }
+
+        let should_spawn = !state.worker_running;
+        if should_spawn {
+            state.worker_running = true;
+        }
+        let snapshot = state.items.iter().map(|i| i.job.clone()).collect();
+        Ok((job, snapshot, should_spawn))
+    }
+
+    pub async fn take_next_queued(
+        &self,
+    ) -> Option<(
+        String,
+        EditorExportRequest,
+        watch::Receiver<bool>,
+        Vec<EditorExportQueueJob>,
+    )> {
+        let mut state = self.inner.lock().await;
+        let next_idx = state
+            .items
+            .iter()
+            .position(|item| item.job.status == EditorExportJobStatus::Queued);
+
+        let Some(idx) = next_idx else {
+            state.worker_running = false;
+            state.active_job_id = None;
+            state.active_cancel = None;
+            return None;
+        };
+
+        let (tx, rx) = watch::channel(false);
+        let job_id = {
+            let item = &mut state.items[idx];
+            item.job.status = EditorExportJobStatus::Running;
+            item.job.percent = 1.0;
+            item.job.status_text = "Đang chuẩn bị xuất video...".to_string();
+            item.job.started_at = Some(chrono::Utc::now().to_rfc3339());
+            item.job.id.clone()
+        };
+        let req = state.items[idx].request.clone();
+        state.active_job_id = Some(job_id.clone());
+        state.active_cancel = Some(tx);
+        let snapshot = state.items.iter().map(|i| i.job.clone()).collect();
+        Some((job_id, req, rx, snapshot))
+    }
+
+    fn drain_eligible_deferred_deletes(state: &mut ExportQueueState) -> Vec<DeferredSourceDelete> {
+        let blocked_paths: HashSet<String> = state
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.job.status,
+                    EditorExportJobStatus::Queued
+                        | EditorExportJobStatus::Running
+                        | EditorExportJobStatus::Failed
+                )
+            })
+            .flat_map(|item| {
+                item.job
+                    .source_paths
+                    .iter()
+                    .map(|p| p.trim().to_lowercase())
+            })
+            .collect();
+
+        let mut ready = Vec::new();
+        let mut remaining = Vec::new();
+        for entry in state.deferred_deletes.drain(..) {
+            let norm = entry.file_path.trim().to_lowercase();
+            if blocked_paths.contains(&norm) {
+                remaining.push(entry);
+            } else {
+                ready.push(entry);
+            }
+        }
+        state.deferred_deletes = remaining;
+        ready
+    }
+
+    pub async fn finish_running_job(
+        &self,
+        job_id: &str,
+        outcome: Result<EditorExportResult, (bool, String)>,
+    ) -> (Vec<DeferredSourceDelete>, Vec<EditorExportQueueJob>) {
+        let mut state = self.inner.lock().await;
+        let now = chrono::Utc::now().to_rfc3339();
+
+        let mut new_deferred_deletes = Vec::new();
+        if let Some(item) = state.items.iter_mut().find(|i| i.job.id == job_id) {
+            match outcome {
+                Ok(result) => {
+                    item.job.status = EditorExportJobStatus::Completed;
+                    item.job.percent = 100.0;
+                    item.job.finished_at = Some(now);
+                    item.job.status_text = "Xuất video hoàn tất!".to_string();
+                    item.job.mode = if result.used_fast_copy {
+                        "fastCopy".to_string()
+                    } else {
+                        "reencode".to_string()
+                    };
+                    item.job.error = None;
+
+                    if item.request.delete_sources_after
+                        && result.file_size_bytes > 0
+                        && Path::new(&result.output_path).is_file()
+                    {
+                        for clip in &item.request.clips {
+                            let trimmed = clip.file_path.trim();
+                            if !trimmed.is_empty()
+                                && trimmed.to_lowercase() != result.output_path.trim().to_lowercase()
+                            {
+                                new_deferred_deletes.push(DeferredSourceDelete {
+                                    owner_job_id: job_id.to_string(),
+                                    output_path: result.output_path.clone(),
+                                    file_path: trimmed.to_string(),
+                                    recording_id: clip.recording_id.clone(),
+                                });
+                            }
+                        }
+                    }
+
+                    item.job.result = Some(result);
+                }
+                Err((true, _)) => {
+                    item.job.status = EditorExportJobStatus::Cancelled;
+                    item.job.finished_at = Some(now);
+                    item.job.status_text = "Đã hủy xuất video.".to_string();
+                    item.job.error = None;
+                }
+                Err((false, msg)) => {
+                    item.job.status = EditorExportJobStatus::Failed;
+                    item.job.finished_at = Some(now);
+                    item.job.status_text = "Xuất video thất bại".to_string();
+                    item.job.error = Some(msg);
+                }
+            }
+        }
+        state.deferred_deletes.extend(new_deferred_deletes);
+
+        if state.active_job_id.as_deref() == Some(job_id) {
+            state.active_job_id = None;
+            state.active_cancel = None;
+        }
+
+        let ready_deletes = Self::drain_eligible_deferred_deletes(&mut state);
+        let has_pending_for_job = state
+            .deferred_deletes
+            .iter()
+            .any(|d| d.owner_job_id == job_id);
+        if has_pending_for_job {
+            if let Some(item) = state.items.iter_mut().find(|i| i.job.id == job_id) {
+                if item.job.status == EditorExportJobStatus::Completed {
+                    item.job.status_text =
+                        "Xuất xong (chờ job khác dùng chung file gốc)".to_string();
+                }
+            }
+        }
+
+        let snapshot = state.items.iter().map(|i| i.job.clone()).collect();
+        (ready_deletes, snapshot)
+    }
+
+    pub async fn record_deleted_sources(
+        &self,
+        deleted_counts_by_owner: &HashMap<String, usize>,
+    ) -> Vec<EditorExportQueueJob> {
+        let mut state = self.inner.lock().await;
+        let still_pending: HashSet<String> = state
+            .deferred_deletes
+            .iter()
+            .map(|d| d.owner_job_id.clone())
+            .collect();
+        for item in &mut state.items {
+            if let Some(count) = deleted_counts_by_owner.get(&item.job.id) {
+                if let Some(ref mut res) = item.job.result {
+                    res.deleted_sources += *count;
+                }
+            }
+            if item.job.status == EditorExportJobStatus::Completed
+                && !still_pending.contains(&item.job.id)
+                && item.job.status_text.contains("chờ job khác")
+            {
+                item.job.status_text = "Xuất video hoàn tất!".to_string();
+            }
+        }
+        state.items.iter().map(|i| i.job.clone()).collect()
+    }
+
+    pub async fn cancel_or_remove_job(
+        &self,
+        job_id: &str,
+    ) -> (Vec<DeferredSourceDelete>, Vec<EditorExportQueueJob>) {
+        let mut state = self.inner.lock().await;
+        if state.active_job_id.as_deref() == Some(job_id) {
+            if let Some(ref tx) = state.active_cancel {
+                let _ = tx.send(true);
+            }
+            if let Some(item) = state.items.iter_mut().find(|i| i.job.id == job_id) {
+                item.job.status_text = "Đang hủy...".to_string();
+            }
+            let snapshot = state.items.iter().map(|i| i.job.clone()).collect();
+            return (Vec::new(), snapshot);
+        }
+
+        state.items.retain(|i| i.job.id != job_id);
+        state.deferred_deletes.retain(|d| d.owner_job_id != job_id);
+        let ready = Self::drain_eligible_deferred_deletes(&mut state);
+        let snapshot = state.items.iter().map(|i| i.job.clone()).collect();
+        (ready, snapshot)
+    }
+
+    pub async fn retry_job(
+        &self,
+        job_id: &str,
+    ) -> Result<(Vec<EditorExportQueueJob>, bool), String> {
+        let mut state = self.inner.lock().await;
+        let idx = state
+            .items
+            .iter()
+            .position(|i| i.job.id == job_id)
+            .ok_or_else(|| "Không tìm thấy job trong hàng đợi.".to_string())?;
+
+        let status = state.items[idx].job.status;
+        if !matches!(
+            status,
+            EditorExportJobStatus::Failed | EditorExportJobStatus::Cancelled
+        ) {
+            return Err("Chỉ có thể thử lại các job bị lỗi hoặc đã hủy.".to_string());
+        }
+
+        let mut item = state.items.remove(idx);
+        item.job.status = EditorExportJobStatus::Queued;
+        item.job.percent = 0.0;
+        item.job.status_text = "Đang chờ trong hàng đợi...".to_string();
+        item.job.error = None;
+        item.job.result = None;
+        item.job.started_at = None;
+        item.job.finished_at = None;
+        state.items.push(item);
+
+        let should_spawn = !state.worker_running;
+        if should_spawn {
+            state.worker_running = true;
+        }
+        let snapshot = state.items.iter().map(|i| i.job.clone()).collect();
+        Ok((snapshot, should_spawn))
+    }
+
+    pub async fn clear_finished(
+        &self,
+    ) -> (Vec<DeferredSourceDelete>, Vec<EditorExportQueueJob>) {
+        let mut state = self.inner.lock().await;
+        state.items.retain(|i| {
+            matches!(
+                i.job.status,
+                EditorExportJobStatus::Queued | EditorExportJobStatus::Running
+            )
+        });
+        let active_ids: HashSet<String> = state.items.iter().map(|i| i.job.id.clone()).collect();
+        // Keep deferred deletes for completed jobs only if they are still waiting on an active job?
+        // Actually, keep deferred deletes that still exist so cleanup still runs once active jobs finish!
+        let _ = active_ids;
+        let ready = Self::drain_eligible_deferred_deletes(&mut state);
+        let snapshot = state.items.iter().map(|i| i.job.clone()).collect();
+        (ready, snapshot)
+    }
+
+    pub async fn cancel_all(&self) -> Vec<EditorExportQueueJob> {
+        let mut state = self.inner.lock().await;
+        if let Some(ref tx) = state.active_cancel {
+            let _ = tx.send(true);
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+        for item in &mut state.items {
+            match item.job.status {
+                EditorExportJobStatus::Queued => {
+                    item.job.status = EditorExportJobStatus::Cancelled;
+                    item.job.finished_at = Some(now.clone());
+                    item.job.status_text = "Đã hủy xuất video.".to_string();
+                }
+                EditorExportJobStatus::Running => {
+                    item.job.status_text = "Đang hủy...".to_string();
+                }
+                _ => {}
+            }
+        }
+        state.deferred_deletes.clear();
+        state.items.iter().map(|i| i.job.clone()).collect()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -506,6 +1008,335 @@ struct FlatSegment {
     duration_secs: f64,
     source_duration_secs: f64,
     has_audio: bool,
+    width: u32,
+    height: u32,
+}
+
+static ENCODER_CACHE: std::sync::OnceLock<
+    tokio::sync::Mutex<HashMap<PathBuf, Vec<AvailableVideoEncoder>>>,
+> = std::sync::OnceLock::new();
+
+fn encoder_short_name(encoder: ExportEncoder) -> &'static str {
+    match encoder {
+        ExportEncoder::Amf => "amf",
+        ExportEncoder::Nvenc => "nvenc",
+        ExportEncoder::Qsv => "qsv",
+        ExportEncoder::Cpu | ExportEncoder::Auto => "cpu",
+    }
+}
+
+fn encoder_status_label(encoder: ExportEncoder) -> &'static str {
+    match encoder {
+        ExportEncoder::Amf => "Đang xuất bằng GPU AMD (AMF)...",
+        ExportEncoder::Nvenc => "Đang xuất bằng GPU NVIDIA (NVENC)...",
+        ExportEncoder::Qsv => "Đang xuất bằng GPU Intel (Quick Sync)...",
+        ExportEncoder::Cpu | ExportEncoder::Auto => "Đang xử lý & mã hóa MP4 (CPU)...",
+    }
+}
+
+pub fn build_video_encoder_args(encoder: ExportEncoder, quality: ExportQuality) -> Vec<String> {
+    let raw: &[&str] = match encoder {
+        ExportEncoder::Amf => match quality {
+            ExportQuality::High => &[
+                "-c:v",
+                "h264_amf",
+                "-usage",
+                "transcoding",
+                "-profile:v",
+                "high",
+                "-quality",
+                "quality",
+                "-rc",
+                "cqp",
+                "-qp_i",
+                "18",
+                "-qp_p",
+                "18",
+            ],
+            ExportQuality::Balanced => &[
+                "-c:v",
+                "h264_amf",
+                "-usage",
+                "transcoding",
+                "-profile:v",
+                "high",
+                "-quality",
+                "quality",
+                "-rc",
+                "cqp",
+                "-qp_i",
+                "21",
+                "-qp_p",
+                "21",
+            ],
+            ExportQuality::Light => &[
+                "-c:v",
+                "h264_amf",
+                "-usage",
+                "transcoding",
+                "-profile:v",
+                "high",
+                "-quality",
+                "balanced",
+                "-rc",
+                "cqp",
+                "-qp_i",
+                "26",
+                "-qp_p",
+                "26",
+            ],
+        },
+        ExportEncoder::Nvenc => match quality {
+            ExportQuality::High => &[
+                "-c:v",
+                "h264_nvenc",
+                "-profile:v",
+                "high",
+                "-preset",
+                "slow",
+                "-rc",
+                "vbr",
+                "-cq",
+                "19",
+                "-b:v",
+                "0",
+            ],
+            ExportQuality::Balanced => &[
+                "-c:v",
+                "h264_nvenc",
+                "-profile:v",
+                "high",
+                "-preset",
+                "medium",
+                "-rc",
+                "vbr",
+                "-cq",
+                "23",
+                "-b:v",
+                "0",
+            ],
+            ExportQuality::Light => &[
+                "-c:v",
+                "h264_nvenc",
+                "-profile:v",
+                "high",
+                "-preset",
+                "fast",
+                "-rc",
+                "vbr",
+                "-cq",
+                "28",
+                "-b:v",
+                "0",
+            ],
+        },
+        ExportEncoder::Qsv => match quality {
+            ExportQuality::High => &[
+                "-c:v",
+                "h264_qsv",
+                "-profile:v",
+                "high",
+                "-preset",
+                "medium",
+                "-global_quality",
+                "19",
+            ],
+            ExportQuality::Balanced => &[
+                "-c:v",
+                "h264_qsv",
+                "-profile:v",
+                "high",
+                "-preset",
+                "faster",
+                "-global_quality",
+                "23",
+            ],
+            ExportQuality::Light => &[
+                "-c:v",
+                "h264_qsv",
+                "-profile:v",
+                "high",
+                "-preset",
+                "veryfast",
+                "-global_quality",
+                "28",
+            ],
+        },
+        ExportEncoder::Cpu | ExportEncoder::Auto => match quality {
+            ExportQuality::High => &["-c:v", "libx264", "-preset", "fast", "-crf", "18"],
+            ExportQuality::Balanced => &["-c:v", "libx264", "-preset", "veryfast", "-crf", "22"],
+            ExportQuality::Light => &["-c:v", "libx264", "-preset", "superfast", "-crf", "27"],
+        },
+    };
+    raw.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn encoder_probe_pix_fmt(encoder: ExportEncoder) -> &'static str {
+    match encoder {
+        ExportEncoder::Qsv => "nv12",
+        _ => "yuv420p",
+    }
+}
+
+async fn probe_hardware_encoder(ffmpeg_path: &Path, encoder: ExportEncoder) -> bool {
+    let enc_args = build_video_encoder_args(encoder, ExportQuality::Balanced);
+    let mut cmd = tokio::process::Command::new(ffmpeg_path);
+    cmd.args([
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=256x256:r=30",
+        "-frames:v",
+        "1",
+        "-pix_fmt",
+        encoder_probe_pix_fmt(encoder),
+    ])
+    .args(&enc_args)
+    .args(["-f", "null", "-"])
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+    apply_no_window_tokio(&mut cmd);
+
+    match tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output()).await {
+        Ok(Ok(out)) => out.status.success(),
+        _ => false,
+    }
+}
+
+pub async fn detect_available_video_encoders(ffmpeg_path: &Path) -> Vec<AvailableVideoEncoder> {
+    let cache = ENCODER_CACHE.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
+    let key = ffmpeg_path.to_path_buf();
+    {
+        let guard = cache.lock().await;
+        if let Some(cached) = guard.get(&key) {
+            return cached.clone();
+        }
+    }
+
+    let mut list_cmd = tokio::process::Command::new(ffmpeg_path);
+    list_cmd
+        .args(["-hide_banner", "-encoders"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    apply_no_window_tokio(&mut list_cmd);
+
+    let (list_ok, enc_text) = match tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        list_cmd.output(),
+    )
+    .await
+    {
+        Ok(Ok(out)) if out.status.success() => {
+            (true, String::from_utf8_lossy(&out.stdout).to_string())
+        }
+        _ => (false, String::new()),
+    };
+
+    let has_nvenc_compiled = enc_text.contains("h264_nvenc");
+    let has_amf_compiled = enc_text.contains("h264_amf");
+    let has_qsv_compiled = enc_text.contains("h264_qsv");
+
+    let (nvenc_ok, amf_ok, qsv_ok) = tokio::join!(
+        async {
+            if has_nvenc_compiled {
+                probe_hardware_encoder(ffmpeg_path, ExportEncoder::Nvenc).await
+            } else {
+                false
+            }
+        },
+        async {
+            if has_amf_compiled {
+                probe_hardware_encoder(ffmpeg_path, ExportEncoder::Amf).await
+            } else {
+                false
+            }
+        },
+        async {
+            if has_qsv_compiled {
+                probe_hardware_encoder(ffmpeg_path, ExportEncoder::Qsv).await
+            } else {
+                false
+            }
+        }
+    );
+
+    let mut result = Vec::new();
+    if nvenc_ok {
+        result.push(AvailableVideoEncoder {
+            id: ExportEncoder::Nvenc,
+            label: "GPU NVIDIA (NVENC)".to_string(),
+            codec: "h264_nvenc".to_string(),
+            hardware: true,
+        });
+    }
+    if amf_ok {
+        result.push(AvailableVideoEncoder {
+            id: ExportEncoder::Amf,
+            label: "GPU AMD (AMF)".to_string(),
+            codec: "h264_amf".to_string(),
+            hardware: true,
+        });
+    }
+    if qsv_ok {
+        result.push(AvailableVideoEncoder {
+            id: ExportEncoder::Qsv,
+            label: "GPU Intel (Quick Sync)".to_string(),
+            codec: "h264_qsv".to_string(),
+            hardware: true,
+        });
+    }
+    result.push(AvailableVideoEncoder {
+        id: ExportEncoder::Cpu,
+        label: "CPU (libx264)".to_string(),
+        codec: "libx264".to_string(),
+        hardware: false,
+    });
+
+    if list_ok {
+        let mut guard = cache.lock().await;
+        guard.insert(key, result.clone());
+    }
+    result
+}
+
+pub struct SegmentFilterSpec {
+    pub idx: usize,
+    pub seg_w: u32,
+    pub seg_h: u32,
+    pub base_w: u32,
+    pub base_h: u32,
+    pub target_fps: f64,
+    pub duration_secs: f64,
+    pub multi_segment: bool,
+}
+
+pub fn build_segment_video_filter(spec: &SegmentFilterSpec) -> String {
+    let mut parts = vec![format!(
+        "[{}:v]fps={:.3}:start_time=0",
+        spec.idx, spec.target_fps
+    )];
+    let needs_scale_pad = spec.seg_w != spec.base_w || spec.seg_h != spec.base_h;
+    if needs_scale_pad {
+        parts.push(format!(
+            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black",
+            w = spec.base_w,
+            h = spec.base_h
+        ));
+    }
+    if spec.multi_segment || needs_scale_pad {
+        parts.push("setsar=1".to_string());
+    }
+    parts.push(format!(
+        "trim=start=0:duration={:.6},setpts=PTS-STARTPTS[v{}]",
+        spec.duration_secs, spec.idx
+    ));
+    parts.join(",")
 }
 
 impl FlatSegment {
@@ -865,6 +1696,27 @@ pub async fn run_editor_export(
     cancel_rx: Option<&mut watch::Receiver<bool>>,
     active_write_paths: Option<&Arc<RwLock<HashSet<String>>>>,
 ) -> Result<EditorExportResult, String> {
+    run_editor_export_with_job_id(
+        ffmpeg_path,
+        save_dir,
+        req,
+        app,
+        cancel_rx,
+        active_write_paths,
+        None,
+    )
+    .await
+}
+
+pub async fn run_editor_export_with_job_id(
+    ffmpeg_path: &Path,
+    save_dir: &str,
+    req: &EditorExportRequest,
+    app: Option<&AppHandle>,
+    mut cancel_rx: Option<&mut watch::Receiver<bool>>,
+    active_write_paths: Option<&Arc<RwLock<HashSet<String>>>>,
+    job_id_override: Option<&str>,
+) -> Result<EditorExportResult, String> {
     if req.clips.is_empty() {
         return Err("Vui lòng thêm ít nhất 1 video để xuất.".to_string());
     }
@@ -909,6 +1761,8 @@ pub async fn run_editor_export(
                     duration_secs: dur,
                     source_duration_secs: info.duration_secs,
                     has_audio: info.has_audio,
+                    width: info.width,
+                    height: info.height,
                 });
             }
         }
@@ -1000,7 +1854,9 @@ pub async fn run_editor_export(
 
     let out_path = build_unique_output_path(&out_dir, &req.output_file_name);
     let _write_guard = active_write_paths.map(|set| ActiveWriteGuard::new(Arc::clone(set), &[&out_path]));
-    let job_id = Uuid::new_v4().to_string();
+    let job_id = job_id_override
+        .map(str::to_string)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
     let out_stem = out_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1024,6 +1880,8 @@ pub async fn run_editor_export(
         },
         mode_label,
     );
+
+    let mut used_encoder_name = "copy".to_string();
 
     let exec_result: Result<(), String> = if can_fast_copy {
         if flat_segments.len() == 1 {
@@ -1071,7 +1929,7 @@ pub async fn run_editor_export(
                     status_text: "Đang cắt giữ nguyên chất lượng gốc...",
                     app,
                 },
-                cancel_rx,
+                cancel_rx.as_deref_mut(),
             )
             .await
         } else {
@@ -1127,49 +1985,72 @@ pub async fn run_editor_export(
                     status_text: "Đang ghép các đoạn thành MP4...",
                     app,
                 },
-                cancel_rx,
+                cancel_rx.as_deref_mut(),
             )
             .await
         }
     } else {
         // Re-encode pipeline via filter_complex with CFR normalization and async audio resampling
         // so VFR livestreams, timestamp gaps, and multi-segment cuts stay strictly A/V synced.
+        let primary_encoder = match req.encoder {
+            ExportEncoder::Cpu => ExportEncoder::Cpu,
+            ExportEncoder::Auto => {
+                let avail = detect_available_video_encoders(ffmpeg_path).await;
+                avail
+                    .into_iter()
+                    .next()
+                    .map(|e| e.id)
+                    .unwrap_or(ExportEncoder::Cpu)
+            }
+            requested => {
+                let avail = detect_available_video_encoders(ffmpeg_path).await;
+                if avail.iter().any(|e| e.id == requested) {
+                    requested
+                } else {
+                    ExportEncoder::Cpu
+                }
+            }
+        };
+
         let base_w = ((first_info.width.max(320) / 2) * 2).max(320);
         let base_h = ((first_info.height.max(240) / 2) * 2).max(240);
         let target_fps = normalize_target_fps(first_info.fps);
 
-        let mut args: Vec<String> = vec!["-y".to_string()];
+        let mut base_args: Vec<String> = vec!["-y".to_string()];
         for seg in &flat_segments {
             if seg.start_secs > 0.0 {
-                args.push("-ss".to_string());
-                args.push(format!("{:.6}", seg.start_secs));
+                base_args.push("-ss".to_string());
+                base_args.push(format!("{:.6}", seg.start_secs));
             }
             // Read slightly past the segment duration so filtergraph trim/atrim cuts both
             // streams to the exact millisecond without demuxer interleaving truncation.
-            args.push("-t".to_string());
-            args.push(format!("{:.6}", seg.duration_secs + 0.5));
-            args.push("-i".to_string());
-            args.push(seg.file_path.to_string_lossy().to_string());
+            base_args.push("-t".to_string());
+            base_args.push(format!("{:.6}", seg.duration_secs + 0.5));
+            base_args.push("-i".to_string());
+            base_args.push(seg.file_path.to_string_lossy().to_string());
         }
 
         let logo_input_idx = flat_segments.len();
         if logo_active {
             if let Some(ref logo) = req.logo_overlay {
-                args.push("-i".to_string());
-                args.push(logo.image_path.clone());
+                base_args.push("-i".to_string());
+                base_args.push(logo.image_path.clone());
             }
         }
 
+        let multi_segment = flat_segments.len() > 1;
         let mut filters: Vec<String> = Vec::new();
         for (idx, seg) in flat_segments.iter().enumerate() {
-            filters.push(format!(
-                "[{i}:v]fps={fps:.3}:start_time=0,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,trim=start=0:duration={dur:.6},setpts=PTS-STARTPTS[v{i}]",
-                i = idx,
-                fps = target_fps,
-                w = base_w,
-                h = base_h,
-                dur = seg.duration_secs
-            ));
+            filters.push(build_segment_video_filter(&SegmentFilterSpec {
+                idx,
+                seg_w: seg.width,
+                seg_h: seg.height,
+                base_w,
+                base_h,
+                target_fps,
+                duration_secs: seg.duration_secs,
+                multi_segment,
+            }));
             if !req.muted {
                 if seg.has_audio {
                     // aresample=async=1:first_pts=0 preserves initial A/V offset and fills
@@ -1322,11 +2203,15 @@ pub async fn run_editor_export(
             }
         }
 
-        // Final video even dimensions + pixel format
-        filters.push(format!(
-            "[{}]scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p[vout]",
-            v_label
-        ));
+        // Final video even dimensions (only run scale when needed) + yuv420p pixel format
+        if !cur_w.is_multiple_of(2) || !cur_h.is_multiple_of(2) {
+            filters.push(format!(
+                "[{}]scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p[vout]",
+                v_label
+            ));
+        } else {
+            filters.push(format!("[{}]format=yuv420p[vout]", v_label));
+        }
         v_label = "vout".to_string();
 
         // Audio speed & volume
@@ -1346,8 +2231,8 @@ pub async fn run_editor_export(
 
         let filter_graph = filters.join(";");
         if filter_graph.len() <= 8192 {
-            args.push("-filter_complex".to_string());
-            args.push(filter_graph);
+            base_args.push("-filter_complex".to_string());
+            base_args.push(filter_graph);
         } else {
             let filter_script_path = tmp_dir.join("filter_complex.txt");
             if let Err(e) = tokio::fs::write(&filter_script_path, &filter_graph).await {
@@ -1370,66 +2255,95 @@ pub async fn run_editor_export(
                     text.contains("filter_complex_script")
                 })
                 .unwrap_or(false);
-            args.push(if supports_legacy_script {
+            base_args.push(if supports_legacy_script {
                 "-filter_complex_script".to_string()
             } else {
                 "-/filter_complex".to_string()
             });
-            args.push(filter_script_path.to_string_lossy().to_string());
+            base_args.push(filter_script_path.to_string_lossy().to_string());
         }
-        args.push("-map".to_string());
-        args.push(format!("[{}]", v_label));
+        base_args.push("-map".to_string());
+        base_args.push(format!("[{}]", v_label));
 
         if let Some(ref al) = a_label {
-            args.push("-map".to_string());
-            args.push(format!("[{}]", al));
-            args.push("-c:a".to_string());
-            args.push("aac".to_string());
-            args.push("-b:a".to_string());
-            args.push("192k".to_string());
+            base_args.push("-map".to_string());
+            base_args.push(format!("[{}]", al));
+            base_args.push("-c:a".to_string());
+            base_args.push("aac".to_string());
+            base_args.push("-b:a".to_string());
+            base_args.push("192k".to_string());
         } else {
-            args.push("-an".to_string());
+            base_args.push("-an".to_string());
         }
 
-        let (preset, crf) = match req.quality {
-            ExportQuality::High => ("medium", "18"),
-            ExportQuality::Balanced => ("fast", "23"),
-            ExportQuality::Light => ("veryfast", "28"),
+        let build_final_args = |enc: ExportEncoder| {
+            let mut full = base_args.clone();
+            full.extend(build_video_encoder_args(enc, req.quality));
+            if enc == ExportEncoder::Qsv {
+                full.extend(["-pix_fmt".to_string(), "nv12".to_string()]);
+            }
+            full.extend([
+                "-max_muxing_queue_size".to_string(),
+                "4096".to_string(),
+            ]);
+            if use_faststart {
+                full.extend(["-movflags".to_string(), "+faststart".to_string()]);
+            }
+            full.extend([
+                "-progress".to_string(),
+                "pipe:1".to_string(),
+                "-nostats".to_string(),
+                tmp_out_path.to_string_lossy().to_string(),
+            ]);
+            full
         };
 
-        args.extend([
-            "-c:v".to_string(),
-            "libx264".to_string(),
-            "-preset".to_string(),
-            preset.to_string(),
-            "-crf".to_string(),
-            crf.to_string(),
-            "-max_muxing_queue_size".to_string(),
-            "4096".to_string(),
-        ]);
-        if use_faststart {
-            args.extend(["-movflags".to_string(), "+faststart".to_string()]);
-        }
-        args.extend([
-            "-progress".to_string(),
-            "pipe:1".to_string(),
-            "-nostats".to_string(),
-            tmp_out_path.to_string_lossy().to_string(),
-        ]);
+        let status_label = encoder_status_label(primary_encoder);
+        emit_progress(app, &job_id, 3.0, status_label, mode_label);
+        used_encoder_name = encoder_short_name(primary_encoder).to_string();
 
-        run_ffmpeg_with_progress(
+        let primary_args = build_final_args(primary_encoder);
+        let primary_res = run_ffmpeg_with_progress(
             ffmpeg_path,
-            &args,
+            &primary_args,
             FfmpegProgressContext {
                 expected_secs: expected_output_secs,
                 job_id: &job_id,
                 mode_label,
-                status_text: "Đang xử lý & mã hóa MP4...",
+                status_text: status_label,
                 app,
             },
-            cancel_rx,
+            cancel_rx.as_deref_mut(),
         )
-        .await
+        .await;
+
+        if primary_res.is_err() && primary_encoder != ExportEncoder::Cpu {
+            let was_cancelled = cancel_rx.as_ref().map(|rx| *rx.borrow()).unwrap_or(false);
+            if !was_cancelled {
+                let _ = tokio::fs::remove_file(&tmp_out_path).await;
+                let fallback_status = "GPU gặp lỗi, đang tự chuyển sang CPU (libx264)...";
+                emit_progress(app, &job_id, 5.0, fallback_status, mode_label);
+                used_encoder_name = "cpu".to_string();
+                let cpu_args = build_final_args(ExportEncoder::Cpu);
+                run_ffmpeg_with_progress(
+                    ffmpeg_path,
+                    &cpu_args,
+                    FfmpegProgressContext {
+                        expected_secs: expected_output_secs,
+                        job_id: &job_id,
+                        mode_label,
+                        status_text: fallback_status,
+                        app,
+                    },
+                    cancel_rx,
+                )
+                .await
+            } else {
+                primary_res
+            }
+        } else {
+            primary_res
+        }
     };
 
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
@@ -1476,6 +2390,7 @@ pub async fn run_editor_export(
         file_size_bytes,
         resolution,
         used_fast_copy: can_fast_copy,
+        encoder_used: used_encoder_name,
         recording: None,
         deleted_sources: 0,
     })
@@ -1589,6 +2504,7 @@ mod tests {
             logo_overlay: None,
             frame_accurate: false,
             quality: ExportQuality::Balanced,
+            encoder: ExportEncoder::Auto,
             output_dir: Some(temp_root.join("out").to_string_lossy().to_string()),
             output_file_name: "fast_single_out".to_string(),
             add_to_library: false,
@@ -1605,6 +2521,7 @@ mod tests {
         .await
         .unwrap();
         assert!(single_fast_res.used_fast_copy);
+        assert_eq!(single_fast_res.encoder_used, "copy");
         assert!(Path::new(&single_fast_res.output_path).is_file());
         assert!(single_fast_res.file_size_bytes > 1000);
 
@@ -1635,6 +2552,7 @@ mod tests {
             logo_overlay: None,
             frame_accurate: false,
             quality: ExportQuality::Light,
+            encoder: ExportEncoder::Auto,
             output_dir: Some(temp_root.join("out").to_string_lossy().to_string()),
             output_file_name: "multi_trim_synced".to_string(),
             add_to_library: false,
@@ -1651,6 +2569,7 @@ mod tests {
         .await
         .unwrap();
         assert!(!multi_res.used_fast_copy);
+        assert!(!multi_res.encoder_used.is_empty());
         let (v_dur, a_dur) = probe_av_durations(&ffmpeg, Path::new(&multi_res.output_path)).await;
         assert!(
             (v_dur - 2.4).abs() < 0.12 && (a_dur - 2.4).abs() < 0.12 && (v_dur - a_dur).abs() < 0.08,
@@ -1692,6 +2611,7 @@ mod tests {
             logo_overlay: None,
             frame_accurate: true,
             quality: ExportQuality::Light,
+            encoder: ExportEncoder::Auto,
             output_dir: Some(temp_root.join("out").to_string_lossy().to_string()),
             output_file_name: "reencode_out.mp4".to_string(),
             add_to_library: false,
@@ -1708,6 +2628,7 @@ mod tests {
         .await
         .unwrap();
         assert!(!re_res.used_fast_copy);
+        assert!(!re_res.encoder_used.is_empty());
         assert!(Path::new(&re_res.output_path).is_file());
         assert!(re_res.file_size_bytes > 1000);
         let (re_v, re_a) = probe_av_durations(&ffmpeg, Path::new(&re_res.output_path)).await;
@@ -1774,6 +2695,7 @@ mod tests {
             logo_overlay: None,
             frame_accurate: false,
             quality: ExportQuality::Light,
+            encoder: ExportEncoder::Auto,
             output_dir: Some(temp_root.join("out").to_string_lossy().to_string()),
             output_file_name: "mixed_audio_rate_out".to_string(),
             add_to_library: false,
@@ -1790,6 +2712,7 @@ mod tests {
         .await
         .unwrap();
         assert!(!mismatch_res.used_fast_copy);
+        assert!(!mismatch_res.encoder_used.is_empty());
         let (mv, ma) = probe_av_durations(&ffmpeg, Path::new(&mismatch_res.output_path)).await;
         assert!(
             (mv - 6.0).abs() < 0.15 && (ma - 6.0).abs() < 0.15 && (mv - ma).abs() < 0.10,
@@ -1797,6 +2720,397 @@ mod tests {
             mv,
             ma
         );
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn builds_amf_nvenc_qsv_cpu_encoder_args_safely() {
+        let amf = build_video_encoder_args(ExportEncoder::Amf, ExportQuality::Balanced);
+        assert!(amf.contains(&"h264_amf".to_string()));
+        assert!(amf.contains(&"cqp".to_string()));
+        assert!(amf.contains(&"-qp_i".to_string()));
+        assert!(amf.contains(&"-qp_p".to_string()));
+        assert!(!amf.contains(&"-bf".to_string()));
+        assert!(!amf.contains(&"-preanalysis".to_string()));
+
+        let nvenc = build_video_encoder_args(ExportEncoder::Nvenc, ExportQuality::High);
+        assert!(nvenc.contains(&"h264_nvenc".to_string()));
+        assert!(nvenc.contains(&"-cq".to_string()));
+
+        let qsv = build_video_encoder_args(ExportEncoder::Qsv, ExportQuality::Light);
+        assert!(qsv.contains(&"h264_qsv".to_string()));
+        assert!(qsv.contains(&"-global_quality".to_string()));
+
+        let cpu = build_video_encoder_args(ExportEncoder::Cpu, ExportQuality::Balanced);
+        assert_eq!(
+            cpu,
+            vec!["-c:v", "libx264", "-preset", "veryfast", "-crf", "22"]
+        );
+    }
+
+    #[test]
+    fn omits_redundant_scale_pad_when_segment_matches_base_dimensions() {
+        let same_single = build_segment_video_filter(&SegmentFilterSpec {
+            idx: 0,
+            seg_w: 1920,
+            seg_h: 1080,
+            base_w: 1920,
+            base_h: 1080,
+            target_fps: 30.0,
+            duration_secs: 10.0,
+            multi_segment: false,
+        });
+        assert!(!same_single.contains("scale="));
+        assert!(!same_single.contains("pad="));
+        assert!(!same_single.contains("setsar=1"));
+        assert!(same_single.starts_with("[0:v]fps=30.000:start_time=0,trim=start=0:duration=10.000000"));
+
+        let same_multi = build_segment_video_filter(&SegmentFilterSpec {
+            idx: 1,
+            seg_w: 1920,
+            seg_h: 1080,
+            base_w: 1920,
+            base_h: 1080,
+            target_fps: 60.0,
+            duration_secs: 5.0,
+            multi_segment: true,
+        });
+        assert!(!same_multi.contains("scale="));
+        assert!(!same_multi.contains("pad="));
+        assert!(same_multi.contains("setsar=1"));
+
+        let diff_dims = build_segment_video_filter(&SegmentFilterSpec {
+            idx: 0,
+            seg_w: 1280,
+            seg_h: 720,
+            base_w: 1920,
+            base_h: 1080,
+            target_fps: 30.0,
+            duration_secs: 4.0,
+            multi_segment: false,
+        });
+        assert!(diff_dims.contains("scale=1920:1080:force_original_aspect_ratio=decrease"));
+        assert!(diff_dims.contains("pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black"));
+        assert!(diff_dims.contains("setsar=1"));
+    }
+
+    #[tokio::test]
+    async fn detects_encoders_with_cpu_fallback_and_explicit_cpu_export() {
+        let ffmpeg = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|d| d.join("ffmpeg.exe"))
+            .find(|p| p.is_file())
+            .expect("ffmpeg.exe must be available on PATH for e2e editor test");
+
+        let encoders = detect_available_video_encoders(&ffmpeg).await;
+        assert!(encoders.iter().any(|e| e.id == ExportEncoder::Cpu && !e.hardware));
+
+        let temp_root = std::env::temp_dir().join(format!("sv_enc_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let src_mp4 = temp_root.join("src.mp4");
+
+        let mut gen = tokio::process::Command::new(&ffmpeg);
+        gen.args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2:size=640x360:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&src_mp4);
+        apply_no_window_tokio(&mut gen);
+        assert!(gen.output().await.unwrap().status.success());
+
+        let cpu_req = EditorExportRequest {
+            clips: vec![EditorClipInput {
+                file_path: src_mp4.to_string_lossy().to_string(),
+                recording_id: None,
+                segments: vec![TrimSegment {
+                    start_secs: 0.2,
+                    end_secs: 1.6,
+                }],
+            }],
+            crop: None,
+            rotate_deg: 0,
+            flip_h: false,
+            flip_v: false,
+            speed: 1.0,
+            volume: 1.0,
+            muted: false,
+            text_overlay: None,
+            logo_overlay: None,
+            frame_accurate: true,
+            quality: ExportQuality::Balanced,
+            encoder: ExportEncoder::Cpu,
+            output_dir: Some(temp_root.join("out").to_string_lossy().to_string()),
+            output_file_name: "explicit_cpu_out".to_string(),
+            add_to_library: false,
+            delete_sources_after: false,
+        };
+
+        let cpu_res = run_editor_export(
+            &ffmpeg,
+            &temp_root.to_string_lossy(),
+            &cpu_req,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!cpu_res.used_fast_copy);
+        assert_eq!(cpu_res.encoder_used, "cpu");
+        assert!(Path::new(&cpu_res.output_path).is_file());
+
+        for enc in encoders.iter().filter(|e| e.hardware) {
+            let mut hw_req = cpu_req.clone();
+            hw_req.encoder = enc.id;
+            hw_req.output_file_name = format!("hw_{}_out", encoder_short_name(enc.id));
+            let hw_res = run_editor_export(
+                &ffmpeg,
+                &temp_root.to_string_lossy(),
+                &hw_req,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(!hw_res.used_fast_copy);
+            assert_eq!(hw_res.encoder_used, encoder_short_name(enc.id));
+            assert!(Path::new(&hw_res.output_path).is_file());
+            assert!(hw_res.file_size_bytes > 1000);
+            let (v_dur, a_dur) = probe_av_durations(&ffmpeg, Path::new(&hw_res.output_path)).await;
+            assert!(
+                (v_dur - 1.4).abs() < 0.15 && (a_dur - 1.4).abs() < 0.15 && (v_dur - a_dur).abs() < 0.10,
+                "hw encoder {} A/V drift too large: v={:.3}s a={:.3}s",
+                hw_res.encoder_used,
+                v_dur,
+                a_dur
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn export_queue_runs_sequentially_and_defers_source_delete_until_last_job() {
+        let queue = EditorExportQueue::new();
+        let temp_root = std::env::temp_dir().join(format!("sv_queue_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let out1 = temp_root.join("out1.mp4");
+        let out2 = temp_root.join("out2.mp4");
+        std::fs::write(&out1, vec![1u8; 2048]).unwrap();
+        std::fs::write(&out2, vec![1u8; 2048]).unwrap();
+
+        let src_a = temp_root.join("source_a.mp4").to_string_lossy().to_string();
+        let req1 = EditorExportRequest {
+            clips: vec![EditorClipInput {
+                file_path: src_a.clone(),
+                recording_id: Some("rec_a".to_string()),
+                segments: vec![TrimSegment {
+                    start_secs: 0.0,
+                    end_secs: 10.0,
+                }],
+            }],
+            crop: None,
+            rotate_deg: 0,
+            flip_h: false,
+            flip_v: false,
+            speed: 1.0,
+            volume: 1.0,
+            muted: false,
+            text_overlay: None,
+            logo_overlay: None,
+            frame_accurate: true,
+            quality: ExportQuality::Balanced,
+            encoder: ExportEncoder::Auto,
+            output_dir: Some(temp_root.to_string_lossy().to_string()),
+            output_file_name: "clip_part1".to_string(),
+            add_to_library: false,
+            delete_sources_after: true,
+        };
+        let mut req2 = req1.clone();
+        req2.output_file_name = "clip_part2".to_string();
+        req2.delete_sources_after = false;
+
+        let (j1, snap1, spawn1) = queue
+            .enqueue(req1, &temp_root.to_string_lossy())
+            .await
+            .unwrap();
+        assert!(spawn1);
+        assert_eq!(snap1.len(), 1);
+        assert_eq!(j1.status, EditorExportJobStatus::Queued);
+
+        let (j2, snap2, spawn2) = queue
+            .enqueue(req2, &temp_root.to_string_lossy())
+            .await
+            .unwrap();
+        assert!(!spawn2);
+        assert_eq!(snap2.len(), 2);
+        assert!(queue.has_active_work().await);
+
+        let (taken1_id, _, _, running_snap) = queue.take_next_queued().await.unwrap();
+        assert_eq!(taken1_id, j1.id);
+        assert_eq!(running_snap[0].status, EditorExportJobStatus::Running);
+        assert_eq!(running_snap[1].status, EditorExportJobStatus::Queued);
+
+        // Job 1 completes with delete_sources_after = true, but Job 2 is still queued using src_a -> must defer!
+        let (ready1, after1) = queue
+            .finish_running_job(
+                &j1.id,
+                Ok(EditorExportResult {
+                    output_path: out1.to_string_lossy().to_string(),
+                    file_name: "clip_part1.mp4".to_string(),
+                    duration_secs: 10,
+                    file_size_bytes: 2048,
+                    resolution: Some("1080p".to_string()),
+                    used_fast_copy: false,
+                    encoder_used: "cpu".to_string(),
+                    recording: None,
+                    deleted_sources: 0,
+                }),
+            )
+            .await;
+        assert!(ready1.is_empty(), "must defer delete while Job 2 is queued");
+        assert!(after1[0].status_text.contains("chờ job khác"));
+
+        // Job 2 runs and fails -> source must STILL stay protected for retry!
+        let (taken2_id, _, _, _) = queue.take_next_queued().await.unwrap();
+        assert_eq!(taken2_id, j2.id);
+        let (ready2_fail, _) = queue
+            .finish_running_job(&j2.id, Err((false, "disk error".to_string())))
+            .await;
+        assert!(ready2_fail.is_empty(), "must keep source when Job 2 failed");
+
+        // Retry Job 2 and complete -> now deferred delete from Job 1 must unlock!
+        let (_, spawn_retry) = queue.retry_job(&j2.id).await.unwrap();
+        assert!(!spawn_retry); // worker_running is still true until take_next_queued sees no queued
+        let (taken2_retry_id, _, _, _) = queue.take_next_queued().await.unwrap();
+        assert_eq!(taken2_retry_id, j2.id);
+        let (ready2_ok, _) = queue
+            .finish_running_job(
+                &j2.id,
+                Ok(EditorExportResult {
+                    output_path: out2.to_string_lossy().to_string(),
+                    file_name: "clip_part2.mp4".to_string(),
+                    duration_secs: 10,
+                    file_size_bytes: 2048,
+                    resolution: Some("1080p".to_string()),
+                    used_fast_copy: false,
+                    encoder_used: "cpu".to_string(),
+                    recording: None,
+                    deleted_sources: 0,
+                }),
+            )
+            .await;
+        assert_eq!(ready2_ok.len(), 1);
+        assert_eq!(ready2_ok[0].file_path, src_a);
+        assert_eq!(ready2_ok[0].owner_job_id, j1.id);
+
+        assert!(queue.take_next_queued().await.is_none());
+        assert!(!queue.has_active_work().await);
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn export_queue_cancel_queued_and_cancel_all() {
+        let queue = EditorExportQueue::new();
+        let temp_root = std::env::temp_dir().join(format!("sv_qcancel_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let out1 = temp_root.join("out1.mp4");
+        std::fs::write(&out1, vec![1u8; 2048]).unwrap();
+        let src_a = temp_root.join("src.mp4").to_string_lossy().to_string();
+
+        let make_req = |name: &str, del: bool| EditorExportRequest {
+            clips: vec![EditorClipInput {
+                file_path: src_a.clone(),
+                recording_id: None,
+                segments: vec![TrimSegment {
+                    start_secs: 0.0,
+                    end_secs: 5.0,
+                }],
+            }],
+            crop: None,
+            rotate_deg: 0,
+            flip_h: false,
+            flip_v: false,
+            speed: 1.0,
+            volume: 1.0,
+            muted: false,
+            text_overlay: None,
+            logo_overlay: None,
+            frame_accurate: true,
+            quality: ExportQuality::Balanced,
+            encoder: ExportEncoder::Auto,
+            output_dir: Some(temp_root.to_string_lossy().to_string()),
+            output_file_name: name.to_string(),
+            add_to_library: false,
+            delete_sources_after: del,
+        };
+
+        let (j1, _, _) = queue
+            .enqueue(make_req("a", true), &temp_root.to_string_lossy())
+            .await
+            .unwrap();
+        let (j2, _, _) = queue
+            .enqueue(make_req("b", false), &temp_root.to_string_lossy())
+            .await
+            .unwrap();
+
+        let (_, _, _, _) = queue.take_next_queued().await.unwrap();
+        let (ready1, _) = queue
+            .finish_running_job(
+                &j1.id,
+                Ok(EditorExportResult {
+                    output_path: out1.to_string_lossy().to_string(),
+                    file_name: "a.mp4".to_string(),
+                    duration_secs: 5,
+                    file_size_bytes: 2048,
+                    resolution: None,
+                    used_fast_copy: false,
+                    encoder_used: "cpu".to_string(),
+                    recording: None,
+                    deleted_sources: 0,
+                }),
+            )
+            .await;
+        assert!(ready1.is_empty());
+
+        // Removing queued j2 unblocks j1's deferred delete
+        let (unblocked, snap_after_rm) = queue.cancel_or_remove_job(&j2.id).await;
+        assert_eq!(unblocked.len(), 1);
+        assert_eq!(snap_after_rm.len(), 1);
+
+        // Enqueue 2 more jobs, run j3, then cancel_all marks j4 Cancelled and signals j3 cancel
+        let (j3, _, _) = queue
+            .enqueue(make_req("c", false), &temp_root.to_string_lossy())
+            .await
+            .unwrap();
+        let (j4, _, _) = queue
+            .enqueue(make_req("d", false), &temp_root.to_string_lossy())
+            .await
+            .unwrap();
+        let (_, _, rx3, _) = queue.take_next_queued().await.unwrap();
+        let snap_all = queue.cancel_all().await;
+        assert!(*rx3.borrow());
+        let j4_state = snap_all.iter().find(|j| j.id == j4.id).unwrap();
+        assert_eq!(j4_state.status, EditorExportJobStatus::Cancelled);
+        let j3_state = snap_all.iter().find(|j| j.id == j3.id).unwrap();
+        assert_eq!(j3_state.status_text, "Đang hủy...");
 
         let _ = std::fs::remove_dir_all(&temp_root);
     }

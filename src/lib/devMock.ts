@@ -2,12 +2,15 @@
 import type {
   AppSettings,
   AppStateSnapshot,
+  AvailableVideoEncoder,
   Channel,
   ChannelGroup,
   ChannelImportPreview,
   ChannelImportResult,
   CleanJunkRequest,
   CleanJunkResult,
+  EditorExportQueueJob,
+  EditorExportRequest,
   EditorMediaInfo,
   ImportPreviewItem,
   JunkScanReport,
@@ -530,4 +533,88 @@ export function saveMockChannelGroups(
     // Ignore storage quota restrictions in mock mode
   }
   return Promise.resolve(groups);
+}
+
+export function getMockEditorVideoEncoders(): Promise<AvailableVideoEncoder[]> {
+  return Promise.resolve([
+    {
+      id: "cpu",
+      label: "CPU (libx264)",
+      codec: "libx264",
+      hardware: false,
+    },
+  ]);
+}
+
+let mockExportQueue: EditorExportQueueJob[] = [];
+
+export function getMockEditorExportQueue(): Promise<EditorExportQueueJob[]> {
+  return Promise.resolve([...mockExportQueue]);
+}
+
+export function mockEnqueueEditorExport(
+  request: EditorExportRequest
+): Promise<EditorExportQueueJob> {
+  const stem = request.outputFileName.trim().replace(/\.mp4$/i, "") || "edited_video";
+  const job: EditorExportQueueJob = {
+    id: `mock_job_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    outputFileName: `${stem}.mp4`,
+    outputDir: request.outputDir?.trim() || "D:\\Videos\\StreamVault\\Edited",
+    clipCount: request.clips.length,
+    segmentCount: request.clips.reduce(
+      (sum, c) => sum + Math.max(1, c.segments.length),
+      0
+    ),
+    frameAccurate: request.frameAccurate,
+    quality: request.quality,
+    encoder: request.encoder ?? "auto",
+    deleteSourcesAfter: request.deleteSourcesAfter,
+    status: "completed",
+    percent: 100,
+    statusText: "Xuất video hoàn tất!",
+    mode: request.frameAccurate ? "reencode" : "fastCopy",
+    createdAt: new Date().toISOString(),
+    startedAt: new Date().toISOString(),
+    finishedAt: new Date().toISOString(),
+    result: {
+      outputPath: `${request.outputDir?.trim() || "D:\\Videos\\StreamVault\\Edited"}\\${stem}.mp4`,
+      fileName: `${stem}.mp4`,
+      durationSecs: 60,
+      fileSizeBytes: 12_500_000,
+      resolution: "1080p",
+      usedFastCopy: !request.frameAccurate,
+      encoderUsed: request.frameAccurate ? "cpu" : "copy",
+      recording: null,
+      deletedSources: 0,
+    },
+    error: null,
+    sourcePaths: request.clips.map((c) => c.filePath),
+  };
+  mockExportQueue = [...mockExportQueue, job];
+  return Promise.resolve(job);
+}
+
+export function mockCancelEditorExportJob(
+  jobId: string
+): Promise<EditorExportQueueJob[]> {
+  mockExportQueue = mockExportQueue.filter((j) => j.id !== jobId);
+  return Promise.resolve([...mockExportQueue]);
+}
+
+export function mockRetryEditorExportJob(
+  jobId: string
+): Promise<EditorExportQueueJob[]> {
+  mockExportQueue = mockExportQueue.map((j) =>
+    j.id === jobId ? { ...j, status: "completed", percent: 100, error: null } : j
+  );
+  return Promise.resolve([...mockExportQueue]);
+}
+
+export function mockClearFinishedEditorExportJobs(): Promise<
+  EditorExportQueueJob[]
+> {
+  mockExportQueue = mockExportQueue.filter(
+    (j) => j.status === "queued" || j.status === "running"
+  );
+  return Promise.resolve([...mockExportQueue]);
 }

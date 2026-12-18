@@ -4,8 +4,10 @@ use crate::channel_share::{
 };
 use crate::cleaner::{CleanJunkRequest, CleanJunkResult, JunkScanReport};
 use crate::editor::{
-    create_preview_proxy_file, probe_media_file, remove_proxy_for_source, run_editor_export,
-    EditorExportRequest, EditorExportResult, EditorImageInfo, EditorMediaInfo,
+    create_preview_proxy_file, detect_available_video_encoders, probe_media_file,
+    remove_proxy_for_source, run_editor_export, run_editor_export_with_job_id,
+    AvailableVideoEncoder, DeferredSourceDelete, EditorExportQueueJob, EditorExportRequest,
+    EditorExportResult, EditorImageInfo, EditorMediaInfo, ExportEncoder,
 };
 use crate::models::{
     ActiveWorkStatus, AppSettings, AppStateSnapshot, BulkAddResult, Channel, ChannelGroup,
@@ -25,10 +27,10 @@ use crate::tools::{
     resolve_ffmpeg_path, resolve_streamlink_path, resolve_ytdlp_path, set_windows_autostart,
 };
 use chrono::{Duration, Utc};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 
 #[tauri::command]
@@ -1175,6 +1177,313 @@ pub async fn create_editor_preview_proxy(
 }
 
 #[tauri::command]
+pub async fn get_editor_video_encoders(
+    core: State<'_, Arc<AppCore>>,
+) -> Result<Vec<AvailableVideoEncoder>, String> {
+    let settings = core.settings.read_unpoisoned().clone();
+    let Some(ffmpeg_path) = resolve_ffmpeg_path(&settings, &core.app_data_dir) else {
+        return Ok(vec![AvailableVideoEncoder {
+            id: ExportEncoder::Cpu,
+            label: "CPU (libx264)".to_string(),
+            codec: "libx264".to_string(),
+            hardware: false,
+        }]);
+    };
+    Ok(detect_available_video_encoders(&ffmpeg_path).await)
+}
+
+fn emit_export_queue(app: &AppHandle, jobs: &[EditorExportQueueJob]) {
+    let _ = app.emit("editor-export-queue-updated", jobs);
+}
+
+fn insert_exported_recording_entry(
+    core: &Arc<AppCore>,
+    ffmpeg_path: &Path,
+    request: &EditorExportRequest,
+    result: &mut EditorExportResult,
+) {
+    let first_rec = request
+        .clips
+        .first()
+        .and_then(|c| c.recording_id.as_deref())
+        .and_then(|rid| core.db.get_recording(rid).ok().flatten());
+
+    let (channel_id, channel_name, platform, streamer_slug) = match first_rec {
+        Some(ref r) => (
+            r.channel_id.clone(),
+            r.channel_name.clone(),
+            r.platform,
+            r.streamer_slug.clone(),
+        ),
+        None => (
+            "edited".to_string(),
+            "Video đã chỉnh sửa".to_string(),
+            Platform::Generic,
+            "edited".to_string(),
+        ),
+    };
+
+    let now_str = Utc::now().to_rfc3339();
+    let entry = RecordingEntry {
+        id: Uuid::new_v4().to_string(),
+        channel_id,
+        channel_name,
+        platform,
+        streamer_slug,
+        file_path: result.output_path.clone(),
+        file_name: result.file_name.clone(),
+        part_number: 1,
+        duration_secs: result.duration_secs.max(1),
+        file_size_bytes: result.file_size_bytes,
+        resolution: result.resolution.clone(),
+        started_at: now_str.clone(),
+        ended_at: now_str,
+        is_edited: true,
+        is_external: false,
+    };
+    match core.db.insert_recording(&entry) {
+        Ok(()) => {
+            let app_data_dir = core.app_data_dir.clone();
+            let ffmpeg_clone = ffmpeg_path.to_path_buf();
+            let thumb_sem = Arc::clone(&core.thumb_semaphore);
+            let thumb_locks = Arc::clone(&core.thumb_locks);
+            let rec_id = entry.id.clone();
+            let video_path = PathBuf::from(&entry.file_path);
+            let dur = entry.duration_secs;
+            tokio::spawn(async move {
+                let _ = crate::preview_server::ensure_recording_thumbnail(
+                    &app_data_dir,
+                    &ffmpeg_clone,
+                    &thumb_sem,
+                    &thumb_locks,
+                    &rec_id,
+                    &video_path,
+                    dur,
+                )
+                .await;
+            });
+            result.recording = Some(entry);
+        }
+        Err(e) => {
+            crate::logger::error(&format!(
+                "Failed to insert exported recording '{}': {}",
+                entry.file_path, e
+            ));
+        }
+    }
+}
+
+async fn execute_deferred_source_deletes(
+    core: &Arc<AppCore>,
+    save_dir: &str,
+    deletes: Vec<DeferredSourceDelete>,
+) -> HashMap<String, usize> {
+    let mut deleted_counts_by_owner: HashMap<String, usize> = HashMap::new();
+    let mut seen_rec_ids = HashSet::new();
+    let mut seen_paths = HashSet::new();
+    let save_dir_path = Path::new(save_dir);
+
+    for item in deletes {
+        let out_check = Path::new(&item.output_path);
+        if !out_check.is_file() {
+            continue;
+        }
+        let mut matched_tracked_path: Option<String> = None;
+        if let Some(ref rid) = item.recording_id {
+            if let Ok(Some(rec)) = core.db.get_recording(rid) {
+                matched_tracked_path = Some(rec.file_path);
+            }
+            if seen_rec_ids.insert(rid.clone()) {
+                let _ = core.db.delete_recording(rid);
+                remove_recording_thumbnail(core, rid).await;
+            }
+        }
+        let p_norm = item.file_path.trim().to_lowercase();
+        if !p_norm.is_empty()
+            && p_norm != item.output_path.trim().to_lowercase()
+            && seen_paths.insert(p_norm)
+        {
+            let p = Path::new(&item.file_path);
+            let is_tracked_match = matched_tracked_path
+                .as_deref()
+                .map(|tp| tp.trim().eq_ignore_ascii_case(item.file_path.trim()))
+                .unwrap_or(false);
+            let is_safe_save_dir_video =
+                is_path_within_dir(p, save_dir_path) && is_allowed_video_extension(p);
+            if !is_tracked_match && !is_safe_save_dir_video {
+                continue;
+            }
+            remove_proxy_for_source(save_dir, p).await;
+            if p.is_file() && tokio::fs::remove_file(p).await.is_ok() {
+                *deleted_counts_by_owner
+                    .entry(item.owner_job_id)
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+
+    deleted_counts_by_owner
+}
+
+fn spawn_export_queue_worker(app: AppHandle, core: Arc<AppCore>) {
+    tokio::spawn(async move {
+        while let Some((job_id, request, mut cancel_rx, running_snap)) =
+            core.editor_export_queue.take_next_queued().await
+        {
+            emit_export_queue(&app, &running_snap);
+
+            let settings = core.settings.read_unpoisoned().clone();
+            let outcome: Result<EditorExportResult, (bool, String)> =
+                match resolve_ffmpeg_path(&settings, &core.app_data_dir) {
+                    None => Err((false, "Chưa tìm thấy FFmpeg trên hệ thống.".to_string())),
+                    Some(ffmpeg_path) => {
+                        match run_editor_export_with_job_id(
+                            &ffmpeg_path,
+                            &settings.save_dir,
+                            &request,
+                            Some(&app),
+                            Some(&mut cancel_rx),
+                            Some(&core.active_write_paths),
+                            Some(&job_id),
+                        )
+                        .await
+                        {
+                            Ok(mut res) => {
+                                if request.add_to_library {
+                                    insert_exported_recording_entry(
+                                        &core,
+                                        &ffmpeg_path,
+                                        &request,
+                                        &mut res,
+                                    );
+                                }
+                                Ok(res)
+                            }
+                            Err(err) => {
+                                let was_cancelled = *cancel_rx.borrow() || err.contains("Đã hủy");
+                                Err((was_cancelled, err))
+                            }
+                        }
+                    }
+                };
+
+            let (ready_deletes, mut finished_snap) = core
+                .editor_export_queue
+                .finish_running_job(&job_id, outcome)
+                .await;
+
+            if !ready_deletes.is_empty() {
+                let deleted_counts =
+                    execute_deferred_source_deletes(&core, &settings.save_dir, ready_deletes).await;
+                finished_snap = core
+                    .editor_export_queue
+                    .record_deleted_sources(&deleted_counts)
+                    .await;
+            }
+
+            emit_export_queue(&app, &finished_snap);
+            core.refresh_engine_status().await;
+            core.recover_storage_full_channels(&app).await;
+            core.emit_recordings(&app);
+            core.emit_state(&app);
+        }
+    });
+}
+
+#[tauri::command]
+pub async fn enqueue_editor_export(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+    request: EditorExportRequest,
+) -> Result<EditorExportQueueJob, String> {
+    let settings = core.settings.read_unpoisoned().clone();
+    if resolve_ffmpeg_path(&settings, &core.app_data_dir).is_none() {
+        return Err("Chưa tìm thấy FFmpeg trên hệ thống.".to_string());
+    }
+
+    let (job, snapshot, should_spawn) = core
+        .editor_export_queue
+        .enqueue(request, &settings.save_dir)
+        .await?;
+    emit_export_queue(&app, &snapshot);
+
+    if should_spawn {
+        spawn_export_queue_worker(app, core.inner().clone());
+    }
+
+    Ok(job)
+}
+
+#[tauri::command]
+pub async fn list_editor_export_queue(
+    core: State<'_, Arc<AppCore>>,
+) -> Result<Vec<EditorExportQueueJob>, String> {
+    Ok(core.editor_export_queue.list_jobs().await)
+}
+
+#[tauri::command]
+pub async fn cancel_editor_export_job(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+    job_id: String,
+) -> Result<Vec<EditorExportQueueJob>, String> {
+    let (ready_deletes, mut snapshot) = core
+        .editor_export_queue
+        .cancel_or_remove_job(&job_id)
+        .await;
+    if !ready_deletes.is_empty() {
+        let save_dir = core.settings.read_unpoisoned().save_dir.clone();
+        let deleted_counts =
+            execute_deferred_source_deletes(core.inner(), &save_dir, ready_deletes).await;
+        snapshot = core
+            .editor_export_queue
+            .record_deleted_sources(&deleted_counts)
+            .await;
+        core.refresh_engine_status().await;
+        core.emit_recordings(&app);
+        core.emit_state(&app);
+    }
+    emit_export_queue(&app, &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub async fn retry_editor_export_job(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+    job_id: String,
+) -> Result<Vec<EditorExportQueueJob>, String> {
+    let (snapshot, should_spawn) = core.editor_export_queue.retry_job(&job_id).await?;
+    emit_export_queue(&app, &snapshot);
+    if should_spawn {
+        spawn_export_queue_worker(app, core.inner().clone());
+    }
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub async fn clear_finished_editor_export_jobs(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+) -> Result<Vec<EditorExportQueueJob>, String> {
+    let (ready_deletes, mut snapshot) = core.editor_export_queue.clear_finished().await;
+    if !ready_deletes.is_empty() {
+        let save_dir = core.settings.read_unpoisoned().save_dir.clone();
+        let deleted_counts =
+            execute_deferred_source_deletes(core.inner(), &save_dir, ready_deletes).await;
+        snapshot = core
+            .editor_export_queue
+            .record_deleted_sources(&deleted_counts)
+            .await;
+        core.refresh_engine_status().await;
+        core.emit_recordings(&app);
+        core.emit_state(&app);
+    }
+    emit_export_queue(&app, &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
 pub async fn export_edited_video(
     app: AppHandle,
     core: State<'_, Arc<AppCore>>,
@@ -1184,146 +1493,33 @@ pub async fn export_edited_video(
     let ffmpeg_path = resolve_ffmpeg_path(&settings, &core.app_data_dir)
         .ok_or_else(|| "Chưa tìm thấy FFmpeg trên hệ thống.".to_string())?;
 
-    let (tx, mut rx) = tokio::sync::watch::channel(false);
-    {
-        let mut cancel_slot = core.editor_export_cancel.lock().await;
-        if cancel_slot.is_some() {
-            return Err("Đang có một tiến trình xuất video khác chạy, vui lòng đợi hoặc hủy trước.".to_string());
-        }
-        *cancel_slot = Some(tx);
-    }
-
-    let export_res = run_editor_export(
+    let mut result = run_editor_export(
         &ffmpeg_path,
         &settings.save_dir,
         &request,
         Some(&app),
-        Some(&mut rx),
+        None,
         Some(&core.active_write_paths),
     )
-    .await;
-
-    {
-        let mut cancel_slot = core.editor_export_cancel.lock().await;
-        *cancel_slot = None;
-    }
-
-    let mut result = export_res?;
+    .await?;
 
     if request.add_to_library {
-        let first_rec = request
-            .clips
-            .first()
-            .and_then(|c| c.recording_id.as_deref())
-            .and_then(|rid| core.db.get_recording(rid).ok().flatten());
-
-        let (channel_id, channel_name, platform, streamer_slug) = match first_rec {
-            Some(ref r) => (
-                r.channel_id.clone(),
-                r.channel_name.clone(),
-                r.platform,
-                r.streamer_slug.clone(),
-            ),
-            None => (
-                "edited".to_string(),
-                "Video đã chỉnh sửa".to_string(),
-                Platform::Generic,
-                "edited".to_string(),
-            ),
-        };
-
-        let now_str = Utc::now().to_rfc3339();
-        let entry = RecordingEntry {
-            id: Uuid::new_v4().to_string(),
-            channel_id,
-            channel_name,
-            platform,
-            streamer_slug,
-            file_path: result.output_path.clone(),
-            file_name: result.file_name.clone(),
-            part_number: 1,
-            duration_secs: result.duration_secs.max(1),
-            file_size_bytes: result.file_size_bytes,
-            resolution: result.resolution.clone(),
-            started_at: now_str.clone(),
-            ended_at: now_str,
-            is_edited: true,
-            is_external: false,
-        };
-        match core.db.insert_recording(&entry) {
-            Ok(()) => {
-                let app_data_dir = core.app_data_dir.clone();
-                let ffmpeg_clone = ffmpeg_path.clone();
-                let thumb_sem = Arc::clone(&core.thumb_semaphore);
-                let thumb_locks = Arc::clone(&core.thumb_locks);
-                let rec_id = entry.id.clone();
-                let video_path = PathBuf::from(&entry.file_path);
-                let dur = entry.duration_secs;
-                tokio::spawn(async move {
-                    let _ = crate::preview_server::ensure_recording_thumbnail(
-                        &app_data_dir,
-                        &ffmpeg_clone,
-                        &thumb_sem,
-                        &thumb_locks,
-                        &rec_id,
-                        &video_path,
-                        dur,
-                    )
-                    .await;
-                });
-                result.recording = Some(entry);
-            }
-            Err(e) => {
-                crate::logger::error(&format!(
-                    "Failed to insert exported recording '{}': {}",
-                    entry.file_path, e
-                ));
-            }
-        }
+        insert_exported_recording_entry(&core, &ffmpeg_path, &request, &mut result);
     }
 
-    if request.delete_sources_after {
-        let out_check = Path::new(&result.output_path);
-        if out_check.is_file() && result.file_size_bytes > 0 {
-            let mut seen_rec_ids = HashSet::new();
-            let mut seen_paths = HashSet::new();
-            let mut deleted_count = 0usize;
-            let save_dir_path = Path::new(&settings.save_dir);
-
-            for clip in &request.clips {
-                let mut matched_tracked_path: Option<String> = None;
-                if let Some(ref rid) = clip.recording_id {
-                    if let Ok(Some(rec)) = core.db.get_recording(rid) {
-                        matched_tracked_path = Some(rec.file_path);
-                    }
-                    if seen_rec_ids.insert(rid.clone()) {
-                        let _ = core.db.delete_recording(rid);
-                        remove_recording_thumbnail(&core, rid).await;
-                    }
-                }
-                let p_norm = clip.file_path.trim().to_lowercase();
-                if !p_norm.is_empty()
-                    && p_norm != result.output_path.trim().to_lowercase()
-                    && seen_paths.insert(p_norm)
-                {
-                    let p = Path::new(&clip.file_path);
-                    let is_tracked_match = matched_tracked_path
-                        .as_deref()
-                        .map(|tp| tp.trim().eq_ignore_ascii_case(clip.file_path.trim()))
-                        .unwrap_or(false);
-                    let is_safe_save_dir_video =
-                        is_path_within_dir(p, save_dir_path) && is_allowed_video_extension(p);
-                    if !is_tracked_match && !is_safe_save_dir_video {
-                        continue;
-                    }
-                    remove_proxy_for_source(&settings.save_dir, p).await;
-                    if p.is_file() && tokio::fs::remove_file(p).await.is_ok() {
-                        deleted_count += 1;
-                    }
-                }
-            }
-            result.deleted_sources = deleted_count;
-        }
+    if request.delete_sources_after && result.file_size_bytes > 0 {
+        let deletes: Vec<DeferredSourceDelete> = request
+            .clips
+            .iter()
+            .map(|c| DeferredSourceDelete {
+                owner_job_id: "direct".to_string(),
+                output_path: result.output_path.clone(),
+                file_path: c.file_path.clone(),
+                recording_id: c.recording_id.clone(),
+            })
+            .collect();
+        let counts = execute_deferred_source_deletes(core.inner(), &settings.save_dir, deletes).await;
+        result.deleted_sources = counts.values().sum();
     }
 
     core.refresh_engine_status().await;
@@ -1335,11 +1531,12 @@ pub async fn export_edited_video(
 }
 
 #[tauri::command]
-pub async fn cancel_editor_export(core: State<'_, Arc<AppCore>>) -> Result<(), String> {
-    let slot = core.editor_export_cancel.lock().await;
-    if let Some(ref tx) = *slot {
-        let _ = tx.send(true);
-    }
+pub async fn cancel_editor_export(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+) -> Result<(), String> {
+    let snapshot = core.editor_export_queue.cancel_all().await;
+    emit_export_queue(&app, &snapshot);
     Ok(())
 }
 
@@ -1667,7 +1864,7 @@ pub async fn get_active_work_status(
 ) -> Result<ActiveWorkStatus, String> {
     let active_recordings =
         core.active_session_count().await + core.finalizing_session_count().await;
-    let active_editor_export = core.editor_export_cancel.lock().await.is_some();
+    let active_editor_export = core.editor_export_queue.has_active_work().await;
     Ok(ActiveWorkStatus {
         active_recordings,
         active_editor_export,
@@ -1685,12 +1882,7 @@ pub async fn prepare_for_update(
         let mut settings = core.settings.write_unpoisoned();
         settings.global_monitoring_paused = true;
     }
-    {
-        let slot = core.editor_export_cancel.lock().await;
-        if let Some(ref tx) = *slot {
-            let _ = tx.send(true);
-        }
-    }
+    let _ = core.editor_export_queue.cancel_all().await;
     if core.has_active_sessions().await {
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(20),

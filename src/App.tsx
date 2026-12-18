@@ -53,6 +53,7 @@ import type {
   AppStateSnapshot,
   Channel,
   ChannelGroup,
+  EditorExportQueueJob,
   EnginePreference,
   Platform,
   PlatformSpec,
@@ -85,6 +86,7 @@ export function App() {
     []
   );
   const [recordings, setRecordings] = useState<RecordingEntry[]>([]);
+  const [exportQueue, setExportQueue] = useState<EditorExportQueueJob[]>([]);
   const [activeTab, setActiveTab] = useState<NavTab>("channels");
   const [editorHandoff, setEditorHandoff] = useState<{
     recording: RecordingEntry;
@@ -168,6 +170,12 @@ export function App() {
         if (active) setBannerError(formatError(err));
       });
     api
+      .listEditorExportQueue()
+      .then((jobs) => {
+        if (active) setExportQueue(jobs);
+      })
+      .catch(() => {});
+    api
       .getChannelGroups()
       .then((groups) => {
         if (active) {
@@ -193,12 +201,32 @@ export function App() {
     const unlistenRecsPromise = api.onRecordingsUpdated((list) => {
       if (mounted) setRecordings(list);
     });
+    const unlistenExportQueuePromise = api.onEditorExportQueueUpdated((jobs) => {
+      if (mounted) setExportQueue(jobs);
+    });
+    const unlistenExportProgressPromise = api.onEditorExportProgress((prog) => {
+      if (!mounted) return;
+      setExportQueue((prev) =>
+        prev.map((j) =>
+          j.id === prog.jobId && j.status === "running"
+            ? {
+                ...j,
+                percent: prog.percent,
+                statusText: prog.statusText,
+                mode: prog.mode,
+              }
+            : j
+        )
+      );
+    });
 
     return () => {
       mounted = false;
       cancelLoad();
       unlistenStatePromise.then((u) => u()).catch(() => {});
       unlistenRecsPromise.then((u) => u()).catch(() => {});
+      unlistenExportQueuePromise.then((u) => u()).catch(() => {});
+      unlistenExportProgressPromise.then((u) => u()).catch(() => {});
     };
   }, [loadInitialData]);
 
@@ -778,6 +806,10 @@ export function App() {
     { id: "issues", label: "Cần chú ý", count: statusCounts.issues },
   ];
 
+  const activeExportCount = exportQueue.filter(
+    (j) => j.status === "running" || j.status === "queued"
+  ).length;
+
   const enginesReady =
     state.engineStatus.ffmpegAvailable && state.engineStatus.ytdlpAvailable;
 
@@ -794,6 +826,7 @@ export function App() {
         }}
         channelCount={state.channels.length}
         recordingLibraryCount={recordings.length}
+        exportQueueCount={activeExportCount}
         globalPaused={state.settings.globalMonitoringPaused}
         onToggleGlobalPause={handleToggleGlobalPause}
         engineStatus={state.engineStatus}
@@ -1392,6 +1425,8 @@ export function App() {
               pendingHandoff={editorHandoff}
               onConsumeHandoff={handleConsumeEditorHandoff}
               onGoToLibrary={handleGoToLibrary}
+              exportQueue={exportQueue}
+              onQueueUpdated={setExportQueue}
             />
           </div>
 

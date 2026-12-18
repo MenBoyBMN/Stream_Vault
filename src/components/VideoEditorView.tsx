@@ -35,6 +35,7 @@ import {
 } from "lucide-react";
 import { api } from "../lib/api";
 import { formatBytes, formatDuration } from "../lib/format";
+import { ExportQueueDrawer } from "./editor/ExportQueueDrawer";
 import { LibraryPickerModal } from "./editor/LibraryPickerModal";
 import {
   WAVEFORM_BARS,
@@ -54,10 +55,11 @@ import {
   sortSegments,
 } from "./editor/utils";
 import type {
+  AvailableVideoEncoder,
   CropConfig,
-  EditorExportProgress,
-  EditorExportResult,
+  EditorExportQueueJob,
   EditorImageInfo,
+  ExportEncoder,
   ExportQuality,
   OverlayPosition,
   RecordingEntry,
@@ -65,6 +67,51 @@ import type {
 } from "../types";
 
 const EDITOR_OUTPUT_DIR_STORAGE_KEY = "streamvault.editor.outputDir";
+const EDITOR_ENCODER_STORAGE_KEY = "streamvault.editor.encoder";
+
+function isValidExportEncoder(value: string): value is ExportEncoder {
+  return (
+    value === "auto" ||
+    value === "amf" ||
+    value === "nvenc" ||
+    value === "qsv" ||
+    value === "cpu"
+  );
+}
+
+function readSavedEditorEncoder(): ExportEncoder {
+  try {
+    const raw = (window.localStorage.getItem(EDITOR_ENCODER_STORAGE_KEY) ?? "").trim();
+    return isValidExportEncoder(raw) ? raw : "auto";
+  } catch {
+    return "auto";
+  }
+}
+
+function writeSavedEditorEncoder(encoder: ExportEncoder): void {
+  try {
+    window.localStorage.setItem(EDITOR_ENCODER_STORAGE_KEY, encoder);
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+function formatEncoderUsedLabel(encoderUsed?: string): string | null {
+  switch (encoderUsed) {
+    case "copy":
+      return "Copy gốc";
+    case "amf":
+      return "GPU AMD (AMF)";
+    case "nvenc":
+      return "GPU NVIDIA (NVENC)";
+    case "qsv":
+      return "GPU Intel (QSV)";
+    case "cpu":
+      return "CPU (libx264)";
+    default:
+      return null;
+  }
+}
 
 function readSavedEditorOutputDir(): string {
   try {
@@ -97,6 +144,8 @@ interface VideoEditorViewProps {
   pendingHandoff: { recording: RecordingEntry; seq: number } | null;
   onConsumeHandoff: () => void;
   onGoToLibrary: () => void;
+  exportQueue: EditorExportQueueJob[];
+  onQueueUpdated: (jobs: EditorExportQueueJob[]) => void;
 }
 
 export const VideoEditorView = memo(function VideoEditorView({
@@ -109,6 +158,8 @@ export const VideoEditorView = memo(function VideoEditorView({
   pendingHandoff,
   onConsumeHandoff,
   onGoToLibrary,
+  exportQueue,
+  onQueueUpdated,
 }: VideoEditorViewProps) {
   const [clips, setClips] = useState<EditorClipState[]>([]);
   const [activeClipUid, setActiveClipUid] = useState<string | null>(null);
@@ -210,6 +261,13 @@ export const VideoEditorView = memo(function VideoEditorView({
   // Export options & progress
   const [frameAccurate, setFrameAccurate] = useState(true);
   const [quality, setQuality] = useState<ExportQuality>("balanced");
+  const [encoder, setEncoder] = useState<ExportEncoder>(() =>
+    readSavedEditorEncoder()
+  );
+  const [availableEncoders, setAvailableEncoders] = useState<
+    AvailableVideoEncoder[]
+  >([]);
+  const [loadingEncoders, setLoadingEncoders] = useState<boolean>(true);
   const [outputDirCustom, setOutputDirCustom] = useState<boolean>(
     () => readSavedEditorOutputDir().length > 0
   );
@@ -221,12 +279,13 @@ export const VideoEditorView = memo(function VideoEditorView({
   const [outputNameTouched, setOutputNameTouched] = useState(false);
   const [addToLibrary, setAddToLibrary] = useState(true);
   const [deleteSourcesAfter, setDeleteSourcesAfter] = useState(false);
-  const [exporting, setExporting] = useState(false);
-  const [exportProgress, setExportProgress] =
-    useState<EditorExportProgress | null>(null);
-  const [exportResult, setExportResult] = useState<EditorExportResult | null>(
+  const [enqueuing, setEnqueuing] = useState(false);
+  const [queueDrawerOpen, setQueueDrawerOpen] = useState(false);
+  const [queueToast, setQueueToast] = useState<string | null>(null);
+  const [dismissedBannerJobId, setDismissedBannerJobId] = useState<string | null>(
     null
   );
+  const handledDeletedJobIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (!outputDirCustom) {
@@ -235,10 +294,36 @@ export const VideoEditorView = memo(function VideoEditorView({
   }, [saveDir, outputDirCustom]);
 
   useEffect(() => {
+    if (!ffmpegAvailable) return;
+    let cancelled = false;
+    api
+      .getEditorVideoEncoders()
+      .then((list) => {
+        if (cancelled || !Array.isArray(list)) return;
+        setAvailableEncoders(list);
+        setEncoder((prev) => {
+          if (
+            prev !== "auto" &&
+            prev !== "cpu" &&
+            !list.some((item) => item.id === prev)
+          ) {
+            writeSavedEditorEncoder("auto");
+            return "auto";
+          }
+          return prev;
+        });
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoadingEncoders(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [ffmpegAvailable]);
+
+  useEffect(() => {
     let mounted = true;
-    const unlisten = api.onEditorExportProgress((prog) => {
-      if (mounted) setExportProgress(prog);
-    });
     const unlistenProxies = api.onEditorProxiesCleared((removedPaths) => {
       if (!mounted || removedPaths.length === 0) return;
       const savedTime = currentTimeRef.current;
@@ -255,10 +340,42 @@ export const VideoEditorView = memo(function VideoEditorView({
     });
     return () => {
       mounted = false;
-      unlisten.then((u) => u()).catch(() => {});
       unlistenProxies.then((u) => u()).catch(() => {});
     };
   }, [scheduleTimeout]);
+
+  useEffect(() => {
+    const newlyDeleted = exportQueue.filter(
+      (j) =>
+        j.status === "completed" &&
+        (j.result?.deletedSources ?? 0) > 0 &&
+        !handledDeletedJobIdsRef.current.has(j.id)
+    );
+    if (newlyDeleted.length === 0) return;
+    const pathsToDrop = new Set<string>();
+    for (const job of newlyDeleted) {
+      handledDeletedJobIdsRef.current.add(job.id);
+      for (const p of job.sourcePaths) {
+        const norm = p.trim().toLowerCase();
+        if (norm) pathsToDrop.add(norm);
+      }
+    }
+    if (pathsToDrop.size === 0) return;
+    queueMicrotask(() => {
+      setClips((prev) => {
+        const filtered = prev.filter(
+          (c) => !pathsToDrop.has(c.filePath.trim().toLowerCase())
+        );
+        if (filtered.length === prev.length) return prev;
+        setActiveClipUid((curr) =>
+          curr && filtered.some((c) => c.uid === curr)
+            ? curr
+            : filtered[0]?.uid ?? null
+        );
+        return filtered;
+      });
+    });
+  }, [exportQueue]);
 
   const activeClip = useMemo(
     () => clips.find((c) => c.uid === activeClipUid) ?? clips[0] ?? null,
@@ -698,7 +815,6 @@ export const VideoEditorView = memo(function VideoEditorView({
   ) => {
     setLoadingMedia(true);
     setEditorError(null);
-    setExportResult(null);
     try {
       const info = await api.probeAndRegisterEditorMedia(filePath);
       const newClip: EditorClipState = {
@@ -1299,20 +1415,51 @@ export const VideoEditorView = memo(function VideoEditorView({
     !logoActive &&
     allSameFormat;
 
-  const handleExport = async () => {
-    if (clips.length === 0) return;
-    setExporting(true);
+  const handleResetWorkspace = useCallback(() => {
+    setClips([]);
+    setActiveClipUid(null);
+    setActiveSegmentIdx(0);
+    setCropPreset("original");
+    setCrop({ x: 0, y: 0, width: 1, height: 1 });
+    setRotateDeg(0);
+    setFlipH(false);
+    setFlipV(false);
+    setSpeed(1.0);
+    setVolume(1.0);
+    setMuted(false);
+    setTextEnabled(false);
+    setTextContent("");
+    setLogoEnabled(false);
+    setOutputNameTouched(false);
+    setOutputFileName("video_chinh_sua");
     setEditorError(null);
-    setExportResult(null);
-    setExportProgress({
-      jobId: "",
-      percent: 1,
-      statusText: "Đang chuẩn bị xuất video...",
-      mode: willUseFastCopy ? "fastCopy" : "reencode",
-    });
+  }, []);
+
+  const runningJob = useMemo(
+    () => exportQueue.find((j) => j.status === "running") ?? null,
+    [exportQueue]
+  );
+  const queuedJobsCount = useMemo(
+    () => exportQueue.filter((j) => j.status === "queued").length,
+    [exportQueue]
+  );
+  const activeJobsCount = (runningJob ? 1 : 0) + queuedJobsCount;
+  const latestCompletedJob = useMemo(() => {
+    for (let i = exportQueue.length - 1; i >= 0; i -= 1) {
+      if (exportQueue[i].status === "completed" && exportQueue[i].result) {
+        return exportQueue[i];
+      }
+    }
+    return null;
+  }, [exportQueue]);
+
+  const handleExport = async () => {
+    if (clips.length === 0 || enqueuing) return;
+    setEnqueuing(true);
+    setEditorError(null);
 
     try {
-      const res = await api.exportEditedVideo({
+      const queuedJob = await api.enqueueEditorExport({
         clips: clips.map((c) => ({
           filePath: c.filePath,
           recordingId: c.recordingId,
@@ -1347,31 +1494,58 @@ export const VideoEditorView = memo(function VideoEditorView({
             : null,
         frameAccurate,
         quality,
+        encoder,
         outputDir: outputDir.trim() || null,
         outputFileName: outputFileName.trim() || defaultOutputStem(clips),
         addToLibrary,
         deleteSourcesAfter,
       });
 
-      setExportResult(res);
-      if (deleteSourcesAfter && res.deletedSources > 0) {
-        setClips([]);
-        setActiveClipUid(null);
+      const latest = await api.listEditorExportQueue().catch(() => null);
+      if (latest) {
+        onQueueUpdated(latest);
       }
+      setQueueToast(`Đã thêm "${queuedJob.outputFileName}" vào hàng đợi xuất nền.`);
+      scheduleTimeout(() => setQueueToast(null), 3500);
     } catch (err) {
       setEditorError(typeof err === "string" ? err : String(err));
     } finally {
-      setExporting(false);
+      setEnqueuing(false);
     }
   };
 
-  const handleCancelExport = async () => {
+  const handleCancelOrRemoveJob = useCallback(
+    async (jobId: string) => {
+      try {
+        const updated = await api.cancelEditorExportJob(jobId);
+        onQueueUpdated(updated);
+      } catch (err) {
+        setEditorError(typeof err === "string" ? err : String(err));
+      }
+    },
+    [onQueueUpdated]
+  );
+
+  const handleRetryJob = useCallback(
+    async (jobId: string) => {
+      try {
+        const updated = await api.retryEditorExportJob(jobId);
+        onQueueUpdated(updated);
+      } catch (err) {
+        setEditorError(typeof err === "string" ? err : String(err));
+      }
+    },
+    [onQueueUpdated]
+  );
+
+  const handleClearFinishedJobs = useCallback(async () => {
     try {
-      await api.cancelEditorExport();
+      const updated = await api.clearFinishedEditorExportJobs();
+      onQueueUpdated(updated);
     } catch (err) {
       setEditorError(typeof err === "string" ? err : String(err));
     }
-  };
+  }, [onQueueUpdated]);
 
   const filteredLibraryRecordings = useMemo(() => {
     const q = librarySearch.trim().toLowerCase();
@@ -1455,10 +1629,41 @@ export const VideoEditorView = memo(function VideoEditorView({
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          {clips.length > 0 && (
+            <button
+              type="button"
+              onClick={handleResetWorkspace}
+              title="Dọn timeline hiện tại để chỉnh video mới (không ảnh hưởng hàng đợi xuất nền)"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.1] border border-white/[0.08] text-xs font-medium text-zinc-300 transition-colors cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5 text-zinc-400" />
+              <span>Dự án mới</span>
+            </button>
+          )}
           <button
             type="button"
-            disabled={loadingMedia || exporting}
+            onClick={() => setQueueDrawerOpen(true)}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+              activeJobsCount > 0
+                ? "bg-teal-500/15 hover:bg-teal-500/25 border-teal-500/35 text-teal-200"
+                : "bg-white/[0.05] hover:bg-white/[0.1] border-white/[0.08] text-zinc-200"
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5 text-teal-400" />
+            <span>
+              {runningJob
+                ? `Hàng đợi (${activeJobsCount}) • ${Math.round(runningJob.percent)}%`
+                : activeJobsCount > 0
+                ? `Hàng đợi (${activeJobsCount})`
+                : exportQueue.length > 0
+                ? `Hàng đợi (${exportQueue.length})`
+                : "Hàng đợi"}
+            </span>
+          </button>
+          <button
+            type="button"
+            disabled={loadingMedia}
             onClick={() => setLibraryPickerOpen(true)}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] disabled:opacity-50 text-xs font-medium text-zinc-200 transition-colors cursor-pointer"
           >
@@ -1467,7 +1672,7 @@ export const VideoEditorView = memo(function VideoEditorView({
           </button>
           <button
             type="button"
-            disabled={loadingMedia || exporting}
+            disabled={loadingMedia}
             onClick={handlePickLocalFiles}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] disabled:opacity-50 text-xs font-medium text-zinc-200 transition-colors cursor-pointer"
           >
@@ -1476,7 +1681,7 @@ export const VideoEditorView = memo(function VideoEditorView({
           </button>
           <button
             type="button"
-            disabled={clips.length === 0 || !ffmpegAvailable || exporting}
+            disabled={clips.length === 0 || !ffmpegAvailable}
             onClick={() => setToolTab("export")}
             className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:bg-white/[0.06] disabled:text-zinc-500 text-xs font-semibold text-white shadow-[0_1px_12px_rgba(20,184,166,0.28)] transition-colors cursor-pointer disabled:cursor-not-allowed"
           >
@@ -1506,63 +1711,101 @@ export const VideoEditorView = memo(function VideoEditorView({
         </div>
       )}
 
-      {exportResult && (
-        <div className="shrink-0 rounded-xl bg-emerald-500/12 border border-emerald-500/30 px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap">
-          <div className="flex items-center gap-2.5 text-xs">
-            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-            <div className="min-w-0">
-              <div>
-                <span className="font-semibold text-emerald-200">
-                  Xuất thành công:{" "}
-                </span>
-                <span className="text-emerald-300/90 font-mono">
-                  {exportResult.fileName} • {formatDuration(exportResult.durationSecs)} •{" "}
-                  {formatBytes(exportResult.fileSizeBytes)}
-                  {exportResult.resolution ? ` • ${exportResult.resolution}` : ""}
-                </span>
-              </div>
-              <div
-                className="text-[11px] text-emerald-200/75 font-mono truncate max-w-[680px]"
-                title={exportResult.outputPath}
-              >
-                {exportResult.outputPath}
-              </div>
-            </div>
-          </div>
-
+      {queueToast && (
+        <div className="shrink-0 rounded-xl bg-teal-500/12 border border-teal-500/30 px-4 py-2 flex items-center justify-between gap-3 text-xs text-teal-200">
+          <span>{queueToast}</span>
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() =>
-                api.openPathInFolder(exportResult.outputPath).catch((err) => {
-                  setEditorError(typeof err === "string" ? err : String(err));
-                })
-              }
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-xs text-zinc-100 cursor-pointer"
+              onClick={() => setQueueDrawerOpen(true)}
+              className="px-2 py-0.5 rounded-md bg-teal-500/20 hover:bg-teal-500/30 text-[11px] font-medium text-teal-100 cursor-pointer"
             >
-              <FolderOpen className="w-3.5 h-3.5" />
-              <span>Mở thư mục</span>
+              Xem hàng đợi
             </button>
-            {exportResult.recording && (
-              <button
-                type="button"
-                onClick={onGoToLibrary}
-                className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white cursor-pointer"
-              >
-                Xem Thư viện
-              </button>
-            )}
             <button
               type="button"
-              onClick={() => setExportResult(null)}
-              aria-label="Ẩn thông báo"
-              className="p-1 rounded hover:bg-white/[0.08] text-zinc-400 cursor-pointer"
+              onClick={() => setQueueToast(null)}
+              className="p-1 rounded hover:bg-teal-500/20 cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
       )}
+
+      {latestCompletedJob &&
+        latestCompletedJob.result &&
+        dismissedBannerJobId !== latestCompletedJob.id && (
+          <div className="shrink-0 rounded-xl bg-emerald-500/12 border border-emerald-500/30 px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-center gap-2.5 text-xs">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              <div className="min-w-0">
+                <div>
+                  <span className="font-semibold text-emerald-200">
+                    Xuất thành công:{" "}
+                  </span>
+                  <span className="text-emerald-300/90 font-mono">
+                    {latestCompletedJob.result.fileName} •{" "}
+                    {formatDuration(latestCompletedJob.result.durationSecs)} •{" "}
+                    {formatBytes(latestCompletedJob.result.fileSizeBytes)}
+                    {latestCompletedJob.result.resolution
+                      ? ` • ${latestCompletedJob.result.resolution}`
+                      : ""}
+                    {formatEncoderUsedLabel(
+                      latestCompletedJob.result.encoderUsed
+                    )
+                      ? ` • ${formatEncoderUsedLabel(
+                          latestCompletedJob.result.encoderUsed
+                        )}`
+                      : ""}
+                  </span>
+                </div>
+                <div
+                  className="text-[11px] text-emerald-200/75 font-mono truncate max-w-[680px]"
+                  title={latestCompletedJob.result.outputPath}
+                >
+                  {latestCompletedJob.result.outputPath}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  api
+                    .openPathInFolder(latestCompletedJob.result!.outputPath)
+                    .catch((err) => {
+                      setEditorError(
+                        typeof err === "string" ? err : String(err)
+                      );
+                    })
+                }
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-xs text-zinc-100 cursor-pointer"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                <span>Mở thư mục</span>
+              </button>
+              {latestCompletedJob.result.recording && (
+                <button
+                  type="button"
+                  onClick={onGoToLibrary}
+                  className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white cursor-pointer"
+                >
+                  Xem Thư viện
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setDismissedBannerJobId(latestCompletedJob.id)}
+                aria-label="Ẩn thông báo"
+                className="p-1 rounded hover:bg-white/[0.08] text-zinc-400 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
 
       {/* 2. MIDDLE NLE 3-PANE WORKSPACE */}
       <div className="flex-1 min-h-[320px] md:min-h-0 grid grid-cols-1 md:grid-cols-12 gap-2.5">
@@ -1577,7 +1820,7 @@ export const VideoEditorView = memo(function VideoEditorView({
             </div>
             <button
               type="button"
-              disabled={loadingMedia || exporting}
+              disabled={loadingMedia}
               onClick={() => setLibraryPickerOpen(true)}
               title="Thêm clip từ Thư viện"
               className="flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.11] text-[11px] text-zinc-200 transition-colors cursor-pointer"
@@ -2569,22 +2812,86 @@ export const VideoEditorView = memo(function VideoEditorView({
                 </div>
 
                 {!willUseFastCopy && (
-                  <div>
-                    <label className="block text-[11px] text-zinc-400 mb-1">
-                      Chất lượng mã hóa
-                    </label>
-                    <select
-                      value={quality}
-                      onChange={(e) =>
-                        setQuality(e.target.value as ExportQuality)
-                      }
-                      className="w-full px-2.5 py-1.5 rounded-lg sv-input text-xs"
-                    >
-                      <option value="high">Cao (CRF 18 — gần như gốc)</option>
-                      <option value="balanced">Cân bằng (CRF 23 — khuyên dùng)</option>
-                      <option value="light">Nhẹ (CRF 28 — xuất nhanh, file nhỏ)</option>
-                    </select>
-                  </div>
+                  <>
+                    <div>
+                      <label className="block text-[11px] text-zinc-400 mb-1">
+                        Chất lượng mã hóa
+                      </label>
+                      <select
+                        value={quality}
+                        onChange={(e) =>
+                          setQuality(e.target.value as ExportQuality)
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg sv-input text-xs"
+                      >
+                        <option value="high">Cao (Gần như gốc)</option>
+                        <option value="balanced">Cân bằng (Khuyên dùng)</option>
+                        <option value="light">Nhẹ (Xuất nhanh, file nhỏ)</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] text-zinc-400 mb-1">
+                        Bộ mã hóa (GPU / CPU)
+                      </label>
+                      <select
+                        value={encoder}
+                        onChange={(e) => {
+                          const next = e.target.value as ExportEncoder;
+                          setEncoder(next);
+                          writeSavedEditorEncoder(next);
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-lg sv-input text-xs"
+                      >
+                        <option value="auto">
+                          {(() => {
+                            if (
+                              ffmpegAvailable &&
+                              loadingEncoders &&
+                              availableEncoders.length === 0
+                            ) {
+                              return "Tự động — Đang kiểm tra GPU...";
+                            }
+                            const firstHw = availableEncoders.find((e) => e.hardware);
+                            return firstHw
+                              ? `Tự động — Ưu tiên ${firstHw.label}`
+                              : "Tự động — CPU (libx264)";
+                          })()}
+                        </option>
+                        {availableEncoders
+                          .filter((e) => e.hardware)
+                          .map((e) => (
+                            <option key={e.id} value={e.id}>
+                              {e.label}
+                            </option>
+                          ))}
+                        <option value="cpu">
+                          CPU (libx264 — file gọn, tương thích tối đa)
+                        </option>
+                      </select>
+                      <p className="text-[10px] text-zinc-400 mt-1 leading-snug">
+                        {(() => {
+                          if (
+                            ffmpegAvailable &&
+                            loadingEncoders &&
+                            availableEncoders.length === 0 &&
+                            encoder === "auto"
+                          ) {
+                            return "Đang kiểm tra bộ mã hóa phần cứng VGA trên máy...";
+                          }
+                          const hasHw = availableEncoders.some((e) => e.hardware);
+                          const effectiveIsGpu =
+                            encoder === "amf" ||
+                            encoder === "nvenc" ||
+                            encoder === "qsv" ||
+                            (encoder === "auto" && hasHw);
+                          return effectiveIsGpu
+                            ? "Dùng phần cứng VGA để xuất nhanh hơn; tự động chuyển về CPU nếu lỗi."
+                            : "Chạy nén bằng CPU (file gọn hơn nhưng chậm hơn GPU).";
+                        })()}
+                      </p>
+                    </div>
+                  </>
                 )}
 
                 <div className="space-y-1.5 pt-1 text-[11px] text-zinc-300">
@@ -2641,23 +2948,39 @@ export const VideoEditorView = memo(function VideoEditorView({
 
           {/* Pinned Bottom Export Action Bar */}
           <div className="shrink-0 p-3 border-t border-white/[0.06] bg-black/25 space-y-2.5">
-            {exporting && exportProgress && (
-              <div className="space-y-1.5 rounded-lg bg-[#090B10] border border-white/[0.08] p-2">
-                <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-zinc-300 truncate">
-                    {exportProgress.statusText}
+            {activeJobsCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setQueueDrawerOpen(true)}
+                className="w-full text-left space-y-1.5 rounded-lg bg-[#090B10] hover:bg-white/[0.04] border border-white/[0.08] p-2 transition-colors cursor-pointer"
+              >
+                <div className="flex items-center justify-between text-[11px] gap-2">
+                  <span className="text-zinc-200 font-mono truncate">
+                    {runningJob
+                      ? runningJob.outputFileName
+                      : `${queuedJobsCount} video đang chờ`}
                   </span>
-                  <span className="font-mono tabular-nums text-teal-300">
-                    {Math.round(exportProgress.percent)}%
+                  <span className="font-mono tabular-nums text-teal-300 shrink-0">
+                    {runningJob
+                      ? `${Math.round(runningJob.percent)}%${
+                          queuedJobsCount > 0 ? ` (+${queuedJobsCount} chờ)` : ""
+                        }`
+                      : `${queuedJobsCount} chờ`}
                   </span>
                 </div>
                 <div className="w-full h-1.5 bg-white/[0.08] rounded-full overflow-hidden">
                   <div
                     className="h-full bg-teal-500 transition-all duration-150"
-                    style={{ width: `${Math.round(exportProgress.percent)}%` }}
+                    style={{
+                      width: `${
+                        runningJob
+                          ? Math.min(100, Math.max(2, Math.round(runningJob.percent)))
+                          : 10
+                      }%`,
+                    }}
                   />
                 </div>
-              </div>
+              </button>
             )}
 
             <div className="flex items-center justify-between text-[11px] text-zinc-400">
@@ -2671,24 +2994,18 @@ export const VideoEditorView = memo(function VideoEditorView({
               </button>
             </div>
 
-            {exporting ? (
-              <button
-                type="button"
-                onClick={handleCancelExport}
-                className="w-full py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white cursor-pointer"
-              >
-                Hủy xuất video
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={clips.length === 0 || !ffmpegAvailable}
-                onClick={handleExport}
-                className="w-full py-2 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:bg-white/[0.06] disabled:text-zinc-500 text-xs font-semibold text-white shadow-[0_1px_10px_rgba(20,184,166,0.22)] transition-colors cursor-pointer disabled:cursor-not-allowed"
-              >
-                Xuất video MP4
-              </button>
-            )}
+            <button
+              type="button"
+              disabled={clips.length === 0 || !ffmpegAvailable || enqueuing}
+              onClick={handleExport}
+              className="w-full py-2 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:bg-white/[0.06] disabled:text-zinc-500 text-xs font-semibold text-white shadow-[0_1px_10px_rgba(20,184,166,0.22)] transition-colors cursor-pointer disabled:cursor-not-allowed"
+            >
+              {enqueuing
+                ? "Đang thêm vào hàng đợi..."
+                : activeJobsCount > 0
+                ? "Thêm vào hàng đợi xuất"
+                : "Xuất video MP4"}
+            </button>
           </div>
         </section>
       </div>
@@ -3261,6 +3578,21 @@ export const VideoEditorView = memo(function VideoEditorView({
           await addMediaPath(rec.filePath, rec.id, false);
         }}
         onClose={() => setLibraryPickerOpen(false)}
+      />
+
+      <ExportQueueDrawer
+        open={queueDrawerOpen}
+        jobs={exportQueue}
+        onClose={() => setQueueDrawerOpen(false)}
+        onCancelOrRemove={handleCancelOrRemoveJob}
+        onRetry={handleRetryJob}
+        onClearFinished={handleClearFinishedJobs}
+        onOpenFolder={(filePath) => {
+          api.openPathInFolder(filePath).catch((err) => {
+            setEditorError(typeof err === "string" ? err : String(err));
+          });
+        }}
+        onGoToLibrary={onGoToLibrary}
       />
     </div>
   );
