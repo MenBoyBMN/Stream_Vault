@@ -634,6 +634,8 @@ mod tests {
             screenshot_enabled_override: Some(false),
             screenshot_interval_override: Some(30),
             last_screenshot_at: None,
+            is_starred: false,
+            last_live_at: None,
         }
     }
 

@@ -1,4 +1,4 @@
-use crate::library_sync::ActiveWriteGuard;
+use crate::library_sync::{normalize_path_key, ActiveWriteGuard};
 use crate::models::RecordingEntry;
 use crate::platform::sanitize_filename_segment;
 use crate::tools::apply_no_window_tokio;
@@ -635,6 +635,58 @@ impl EditorExportQueue {
         }
         state.deferred_deletes.clear();
         state.items.iter().map(|i| i.job.clone()).collect()
+    }
+
+    /// Returns a human-readable reason if `source_path` is referenced by any
+    /// `Queued` or `Running` export job (preventing accidental deletion mid-export).
+    pub async fn active_source_lock_for_path(&self, source_path: &Path) -> Option<String> {
+        let target_key = normalize_path_key(source_path);
+        if target_key.is_empty() {
+            return None;
+        }
+        let state = self.inner.lock().await;
+        let mut is_running = false;
+        let mut matched_names: Vec<String> = Vec::new();
+        for item in &state.items {
+            if !matches!(
+                item.job.status,
+                EditorExportJobStatus::Queued | EditorExportJobStatus::Running
+            ) {
+                continue;
+            }
+            let references_path = item
+                .job
+                .source_paths
+                .iter()
+                .any(|p| normalize_path_key(Path::new(p)) == target_key);
+            if references_path {
+                if item.job.status == EditorExportJobStatus::Running {
+                    is_running = true;
+                }
+                if !matched_names.contains(&item.job.output_file_name) {
+                    matched_names.push(item.job.output_file_name.clone());
+                }
+            }
+        }
+        if matched_names.is_empty() {
+            return None;
+        }
+        let state_label = if is_running { "đang xuất" } else { "đang chờ xuất" };
+        let preview = matched_names
+            .iter()
+            .take(2)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let suffix = if matched_names.len() > 2 {
+            format!(" và {} tác vụ khác", matched_names.len() - 2)
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "Video {} sau chỉnh sửa ({}{}), không thể xóa lúc này.",
+            state_label, preview, suffix
+        ))
     }
 }
 
@@ -3127,6 +3179,75 @@ mod tests {
         assert_eq!(j4_state.status, EditorExportJobStatus::Cancelled);
         let j3_state = snap_all.iter().find(|j| j.id == j3.id).unwrap();
         assert_eq!(j3_state.status_text, "Đang hủy...");
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn active_source_lock_tracks_queued_running_and_clears_when_finished() {
+        let temp_root = std::env::temp_dir().join(format!("sv_export_lock_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let src_path = temp_root.join("SourceVideo.mp4");
+        std::fs::write(&src_path, b"video").unwrap();
+        let other_path = temp_root.join("OtherVideo.mp4");
+        std::fs::write(&other_path, b"other").unwrap();
+
+        let make_req = |name: &str, src: &Path| EditorExportRequest {
+            clips: vec![EditorClipInput {
+                file_path: src.to_string_lossy().to_string(),
+                recording_id: Some("rec-1".to_string()),
+                segments: vec![TrimSegment {
+                    start_secs: 0.0,
+                    end_secs: 10.0,
+                }],
+            }],
+            crop: None,
+            rotate_deg: 0,
+            flip_h: false,
+            flip_v: false,
+            speed: 1.0,
+            volume: 1.0,
+            muted: false,
+            text_overlay: None,
+            logo_overlay: None,
+            frame_accurate: false,
+            quality: ExportQuality::Balanced,
+            encoder: ExportEncoder::Cpu,
+            output_dir: Some(temp_root.to_string_lossy().to_string()),
+            output_file_name: format!("{}.mp4", name),
+            add_to_library: false,
+            delete_sources_after: false,
+        };
+
+        let queue = EditorExportQueue::new();
+        assert!(queue.active_source_lock_for_path(&src_path).await.is_none());
+
+        // Enqueue -> Queued lock
+        let (job, _, _) = queue
+            .enqueue(make_req("out_1", &src_path), &temp_root.to_string_lossy())
+            .await
+            .unwrap();
+        let queued_lock = queue.active_source_lock_for_path(&src_path).await.unwrap();
+        assert!(queued_lock.contains("đang chờ xuất"));
+        assert!(queued_lock.contains("out_1.mp4"));
+        assert!(queue.active_source_lock_for_path(&other_path).await.is_none());
+
+        #[cfg(windows)]
+        {
+            let variant = PathBuf::from(src_path.to_string_lossy().replace('\\', "/").to_lowercase());
+            assert!(queue.active_source_lock_for_path(&variant).await.is_some());
+        }
+
+        // Start -> Running lock
+        let _ = queue.take_next_queued().await.unwrap();
+        let running_lock = queue.active_source_lock_for_path(&src_path).await.unwrap();
+        assert!(running_lock.contains("đang xuất"));
+
+        // Finish -> lock released
+        let _ = queue
+            .finish_running_job(&job.id, Err((true, "cancelled".to_string())))
+            .await;
+        assert!(queue.active_source_lock_for_path(&src_path).await.is_none());
 
         let _ = std::fs::remove_dir_all(&temp_root);
     }

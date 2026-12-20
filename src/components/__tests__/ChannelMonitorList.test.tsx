@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ChannelMonitorList } from "../ChannelMonitorList";
 import { CHANNEL_DRAG_MIME } from "../ChannelGroupBar";
 import type { Channel, ChannelGroup, ChannelStatus } from "../../types";
@@ -36,6 +36,8 @@ function makeChannel(
     screenshotEnabledOverride: null,
     screenshotIntervalOverride: null,
     lastScreenshotAt: null,
+    isStarred: false,
+    lastLiveAt: null,
   };
 }
 
@@ -206,5 +208,54 @@ describe("ChannelMonitorList custom grouping UI", () => {
     fireEvent.click(screen.getByRole("button", { name: "Xóa nhóm Tạm" }));
     expect(screen.queryByRole("region", { name: "Nhóm Tạm" })).toBeNull();
     expect(screen.getByTestId("card-c1").getAttribute("data-ingroup")).toBe("false");
+  });
+
+  it("renders star toggle and offline days badge on ChannelCard", async () => {
+    const { ChannelCard } = await import("../ChannelCard");
+    const onToggleStar = vi.fn();
+    const tenDaysAgo = new Date(Date.now() - 10 * 86_400_000).toISOString();
+    const offlineCh: Channel = {
+      ...makeChannel("c-off", "offline_channel", "monitoring"),
+      isStarred: false,
+      lastLiveAt: tenDaysAgo,
+    };
+
+    render(
+      <ChannelCard
+        channel={offlineCh}
+        previewPort={0}
+        defaultResolution="1080p"
+        defaultRecordMode="auto"
+        defaultScreenshotEnabled={false}
+        defaultScreenshotIntervalSecs={15}
+        onWatch={vi.fn()}
+        onStop={vi.fn()}
+        onResume={vi.fn()}
+        onApprove={vi.fn()}
+        onDecline={vi.fn()}
+        onCheckNow={vi.fn()}
+        onToggleEnabled={vi.fn()}
+        onToggleStar={onToggleStar}
+        onChangeResolution={vi.fn()}
+        onChangeEngine={vi.fn()}
+        onChangeRecordMode={vi.fn()}
+        onChangeScreenshotConfig={vi.fn()}
+        onCaptureScreenshotNow={vi.fn()}
+        onPreviewScreenshot={vi.fn()}
+        onRename={vi.fn(async () => {})}
+        onDelete={vi.fn()}
+        onAddImages={vi.fn()}
+        onRemoveImage={vi.fn()}
+        onPreviewImage={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText("Offline 10 ngày")).toBeTruthy();
+    const starBtn = screen.getByRole("button", {
+      name: /Gắn sao ưu tiên cho offline_channel/i,
+    });
+    expect(starBtn.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(starBtn);
+    expect(onToggleStar).toHaveBeenCalledWith(offlineCh);
   });
 });

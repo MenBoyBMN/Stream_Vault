@@ -41,6 +41,8 @@ function makeChannel(id: string, status: ChannelStatus = "monitoring"): Channel 
     screenshotEnabledOverride: null,
     screenshotIntervalOverride: null,
     lastScreenshotAt: null,
+    isStarred: false,
+    lastLiveAt: null,
   };
 }
 
@@ -119,5 +121,44 @@ describe("channelGroups helpers", () => {
       recordingCount: 1,
       pendingCount: 1,
     });
+  });
+
+  it("pushes starred channels to the top of their group and top of ungrouped while preserving relative order", () => {
+    const ch = (id: string, isStarred: boolean): Channel => ({
+      ...makeChannel(id, "monitoring"),
+      isStarred,
+    });
+    const channels = [
+      ch("g_n1", false),
+      ch("g_s1", true),
+      ch("g_n2", false),
+      ch("g_s2", true),
+      ch("u_n1", false),
+      ch("u_s1", true),
+      ch("u_n2", false),
+      ch("u_s2", true),
+    ];
+    const groups: ChannelGroup[] = [
+      {
+        id: "g1",
+        name: "Nhóm 1",
+        collapsed: false,
+        channelIds: ["g_n1", "g_s1", "g_n2", "g_s2"],
+      },
+    ];
+
+    const { grouped, ungrouped } = partitionChannelsByGroups(channels, groups);
+    expect(grouped[0].channels.map((c) => c.id)).toEqual([
+      "g_s1",
+      "g_s2",
+      "g_n1",
+      "g_n2",
+    ]);
+    expect(ungrouped.map((c) => c.id)).toEqual([
+      "u_s1",
+      "u_s2",
+      "u_n1",
+      "u_n2",
+    ]);
   });
 });

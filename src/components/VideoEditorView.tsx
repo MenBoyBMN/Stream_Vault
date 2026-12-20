@@ -819,9 +819,14 @@ export const VideoEditorView = memo(function VideoEditorView({
     setEditorError(null);
     try {
       const info = await api.probeAndRegisterEditorMedia(filePath);
+      const matchedRec =
+        (recordingId ? recordings.find((r) => r.id === recordingId) : undefined) ??
+        recordings.find(
+          (r) => r.filePath.toLowerCase() === info.filePath.toLowerCase()
+        );
       const newClip: EditorClipState = {
         uid: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-        recordingId,
+        recordingId: recordingId ?? matchedRec?.id ?? null,
         filePath: info.filePath,
         fileName: info.fileName,
         token: info.token,
@@ -836,6 +841,9 @@ export const VideoEditorView = memo(function VideoEditorView({
         audioSampleRate: info.audioSampleRate,
         audioChannels: info.audioChannels,
         fileSizeBytes: info.fileSizeBytes,
+        channelName: matchedRec && !matchedRec.isExternal ? matchedRec.channelName : null,
+        partNumber: matchedRec && !matchedRec.isExternal ? matchedRec.partNumber : null,
+        isExternal: matchedRec ? matchedRec.isExternal : true,
         segments: [{ startSecs: 0, endSecs: info.durationSecs }],
         historyPast: [],
         historyFuture: [],

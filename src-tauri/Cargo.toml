@@ -1,6 +1,6 @@
 [package]
 name = "streamvault"
-version = "0.1.14"
+version = "0.1.15"
 description = "StreamVault - Discreet background livestream monitor and recorder"
 authors = ["StreamVault"]
 edition = "2021"

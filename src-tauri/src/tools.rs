@@ -15,6 +15,8 @@ use tokio::io::AsyncWriteExt;
 
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
+#[cfg(windows)]
+pub const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x00004000;
 
 pub fn apply_no_window_std(cmd: &mut std::process::Command) {
     #[cfg(windows)]
@@ -28,6 +30,17 @@ pub fn apply_no_window_tokio(cmd: &mut tokio::process::Command) {
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+pub fn apply_low_priority_no_window_tokio(cmd: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
     }
 }
 

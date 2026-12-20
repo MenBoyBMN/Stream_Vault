@@ -964,6 +964,13 @@ fn format_upstream_error_detail(resp: &reqwest::Response) -> String {
     }
 }
 
+fn is_playlist_denied_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::GONE
+    )
+}
+
 async fn serve_hls_relay_playlist(
     State(state): State<PreviewServerState>,
     AxumPath(token): AxumPath<String>,
@@ -1011,7 +1018,7 @@ async fn serve_hls_relay_playlist(
     };
 
     if !status.is_success() {
-        if status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND {
+        if is_playlist_denied_status(status) {
             entry
                 .consecutive_playlist_denied
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1102,7 +1109,7 @@ async fn forward_relay_upstream_url(
             entry
                 .consecutive_playlist_denied
                 .store(0, std::sync::atomic::Ordering::Relaxed);
-        } else if status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND {
+        } else if is_playlist_denied_status(status) {
             entry
                 .consecutive_playlist_denied
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1321,6 +1328,38 @@ mod tests {
         assert!(is_valid_hls_filename("seg_00001.ts"));
         assert!(!is_valid_hls_filename("../index.m3u8"));
         assert!(!is_valid_hls_filename("secret.txt"));
+    }
+
+    #[test]
+    fn playlist_denied_status_includes_403_404_and_410_gone() {
+        let entry = HlsRelayEntry::from_url(
+            "https://edge1.live.mmcdn.com/live/playlist.m3u8",
+            HashMap::new(),
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        for status in [
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::GONE,
+        ] {
+            assert!(is_playlist_denied_status(status));
+            if is_playlist_denied_status(status) {
+                entry
+                    .consecutive_playlist_denied
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        assert!(!is_playlist_denied_status(StatusCode::BAD_GATEWAY));
+        assert!(!is_playlist_denied_status(StatusCode::INTERNAL_SERVER_ERROR));
+        assert_eq!(
+            entry
+                .consecutive_playlist_denied
+                .load(std::sync::atomic::Ordering::Relaxed),
+            3
+        );
     }
 
     #[test]
@@ -1604,6 +1643,8 @@ mod tests {
             screenshot_enabled_override: None,
             screenshot_interval_override: None,
             last_screenshot_at: None,
+            is_starred: false,
+            last_live_at: None,
         };
         let cfg = crate::models::PlatformConfig::default_for(crate::models::Platform::Chaturbate);
         let probe = crate::resolver::probe_channel(

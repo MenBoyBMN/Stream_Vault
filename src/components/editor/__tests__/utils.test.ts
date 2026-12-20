@@ -3,10 +3,37 @@ import {
   clamp,
   computeAspectCrop,
   defaultEditedDir,
+  defaultOutputStem,
   formatRulerTick,
   formatTimeSec,
   sortSegments,
 } from "../utils";
+import type { EditorClipState } from "../types";
+
+function makeClip(overrides: Partial<EditorClipState>): EditorClipState {
+  return {
+    uid: "u1",
+    recordingId: "r1",
+    filePath: "D:\\Videos\\raw.mp4",
+    fileName: "raw.mp4",
+    token: "tok",
+    proxyToken: null,
+    durationSecs: 60,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    hasAudio: true,
+    vcodec: "h264",
+    acodec: "aac",
+    audioSampleRate: 48000,
+    audioChannels: 2,
+    fileSizeBytes: 1024,
+    segments: [{ startSecs: 0, endSecs: 60 }],
+    historyPast: [],
+    historyFuture: [],
+    ...overrides,
+  };
+}
 
 describe("editor utils", () => {
   it("clamps numbers within bounds", () => {
@@ -46,5 +73,55 @@ describe("editor utils", () => {
   it("builds default Edited subdirectory", () => {
     expect(defaultEditedDir("D:\\Recordings\\")).toBe("D:\\Recordings\\Edited");
     expect(defaultEditedDir("/srv/recordings/")).toBe("/srv/recordings/Edited");
+  });
+
+  it("formats default output filename as Channel_DD-MM-YYYY_HH-mm_pN", () => {
+    const fixed = new Date(2026, 11, 20, 22, 55, 19); // 20-12-2026 22:55 local
+
+    expect(
+      defaultOutputStem([makeClip({ channelName: "iamasuka", partNumber: 3 })], fixed)
+    ).toBe("iamasuka_20-12-2026_22-55_p3");
+
+    // Multi-clip same channel contiguous parts -> p1-p3
+    expect(
+      defaultOutputStem(
+        [
+          makeClip({ uid: "1", channelName: "iamasuka", partNumber: 1 }),
+          makeClip({ uid: "2", channelName: "iamasuka", partNumber: 2 }),
+          makeClip({ uid: "3", channelName: "iamasuka", partNumber: 3 }),
+        ],
+        fixed
+      )
+    ).toBe("iamasuka_20-12-2026_22-55_p1-p3");
+
+    // Multi-clip same channel non-contiguous parts -> p1+p4
+    expect(
+      defaultOutputStem(
+        [
+          makeClip({ uid: "1", channelName: "iamasuka", partNumber: 4 }),
+          makeClip({ uid: "2", channelName: "iamasuka", partNumber: 1 }),
+        ],
+        fixed
+      )
+    ).toBe("iamasuka_20-12-2026_22-55_p1+p4");
+
+    // Multi-clip different channels -> _ghepNclip
+    expect(
+      defaultOutputStem(
+        [
+          makeClip({ uid: "1", channelName: "iamasuka", partNumber: 1 }),
+          makeClip({ uid: "2", channelName: "valerie", partNumber: 2 }),
+        ],
+        fixed
+      )
+    ).toBe("iamasuka_20-12-2026_22-55_ghep2clip");
+
+    // External video without channel/part -> original stem + timestamp
+    expect(
+      defaultOutputStem(
+        [makeClip({ fileName: "my_clip.mp4", isExternal: true, channelName: null, partNumber: null })],
+        fixed
+      )
+    ).toBe("my_clip_20-12-2026_22-55");
   });
 });

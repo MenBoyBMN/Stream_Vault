@@ -440,6 +440,14 @@ export function App() {
     }
   }, []);
 
+  const handleToggleStar = useCallback(async (ch: Channel) => {
+    try {
+      await api.setChannelStarred(ch.id, !ch.isStarred);
+    } catch (err) {
+      setBannerError(formatError(err));
+    }
+  }, []);
+
   const handleChangeResolution = useCallback(
     async (ch: Channel, res: ResolutionCap | null) => {
       try {
@@ -1585,6 +1593,7 @@ export function App() {
                       onDecline={handleDeclineChannel}
                       onCheckNow={handleCheckChannelNow}
                       onToggleEnabled={handleToggleEnabled}
+                      onToggleStar={handleToggleStar}
                       onChangeResolution={handleChangeResolution}
                       onChangeEngine={handleChangeEngine}
                       onChangeRecordMode={handleChangeRecordMode}
@@ -1649,6 +1658,7 @@ export function App() {
               previewPort={state.previewPort}
               saveDir={state.settings.saveDir}
               discreetMode={state.settings.discreetMode || state.settings.ghostMode}
+              exportQueue={exportQueue}
               onRefresh={handleRefreshRecordings}
               onOpenFolder={(id) =>
                 api.openRecordingInFolder(id).catch((err) => {

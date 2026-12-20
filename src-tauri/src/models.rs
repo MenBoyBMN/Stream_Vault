@@ -437,6 +437,10 @@ pub struct Channel {
     pub screenshot_interval_override: Option<u64>,
     #[serde(default)]
     pub last_screenshot_at: Option<String>,
+    #[serde(default)]
+    pub is_starred: bool,
+    #[serde(default)]
+    pub last_live_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

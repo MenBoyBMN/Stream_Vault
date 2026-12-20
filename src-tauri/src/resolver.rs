@@ -717,7 +717,100 @@ pub fn select_best_stream_from_json(
                     a.get("url").and_then(Value::as_str),
                 ) {
                     if !v_url.trim().is_empty() && !a_url.trim().is_empty() {
-                        let h = v.get("height").and_then(Value::as_u64).map(|x| x as u32);
+                        let req_height = v.get("height").and_then(Value::as_u64).map(|x| x as u32);
+                        let min_muxed_height = req_height.unwrap_or(0);
+
+                        // Prefer a single muxed H.264+audio stream if one exists at >= the
+                        // requested video height (and within max_height) to eliminate dual-input
+                        // A/V clock skew and double CDN requests.
+                        if let Some(formats) = json.get("formats").and_then(Value::as_array) {
+                            let mut muxed_candidates: Vec<CandidateVideo<'_>> = Vec::new();
+                            for fmt in formats {
+                                let Some(url) = fmt.get("url").and_then(Value::as_str) else {
+                                    continue;
+                                };
+                                if url.trim().is_empty() {
+                                    continue;
+                                }
+                                let vcodec = fmt
+                                    .get("vcodec")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("none");
+                                if vcodec == "none" || !is_h264_codec(vcodec) {
+                                    continue;
+                                }
+                                let acodec = fmt
+                                    .get("acodec")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("none");
+                                if acodec.eq_ignore_ascii_case("none")
+                                    || acodec.eq_ignore_ascii_case("unknown")
+                                    || acodec.trim().is_empty()
+                                {
+                                    continue;
+                                }
+                                let height = fmt
+                                    .get("height")
+                                    .and_then(Value::as_u64)
+                                    .map(|x| x as u32)
+                                    .unwrap_or(0);
+                                if height == 0 || height < min_muxed_height {
+                                    continue;
+                                }
+                                if max_height > 0 && height > max_height {
+                                    continue;
+                                }
+                                let fps = fmt.get("fps").and_then(Value::as_f64).unwrap_or(0.0);
+                                let tbr = fmt.get("tbr").and_then(Value::as_f64).unwrap_or(0.0);
+                                let protocol =
+                                    fmt.get("protocol").and_then(Value::as_str).unwrap_or("");
+                                let ext = fmt.get("ext").and_then(Value::as_str).unwrap_or("");
+                                let is_m3u8 = protocol.contains("m3u8")
+                                    || url.contains(".m3u8")
+                                    || ext == "m3u8";
+                                let headers = merge_headers(&top_headers, fmt);
+                                muxed_candidates.push(CandidateVideo {
+                                    url,
+                                    height,
+                                    fps,
+                                    tbr,
+                                    is_m3u8,
+                                    is_h264: true,
+                                    has_muxed_audio: true,
+                                    headers,
+                                });
+                            }
+                            if !muxed_candidates.is_empty() {
+                                muxed_candidates.sort_by(|a, b| {
+                                    b.height
+                                        .cmp(&a.height)
+                                        .then_with(|| b.is_m3u8.cmp(&a.is_m3u8))
+                                        .then_with(|| {
+                                            b.fps
+                                                .partial_cmp(&a.fps)
+                                                .unwrap_or(std::cmp::Ordering::Equal)
+                                        })
+                                        .then_with(|| {
+                                            b.tbr
+                                                .partial_cmp(&a.tbr)
+                                                .unwrap_or(std::cmp::Ordering::Equal)
+                                        })
+                                });
+                                let chosen = &muxed_candidates[0];
+                                let mut headers = chosen.headers.clone();
+                                ensure_platform_stream_headers(platform, &mut headers);
+                                return Ok(ResolvedStream {
+                                    stream_url: chosen.url.to_string(),
+                                    http_headers: headers,
+                                    audio_url: None,
+                                    audio_headers: HashMap::new(),
+                                    resolution_label: Some(format!("{}p", chosen.height)),
+                                    height: Some(chosen.height),
+                                    skip_browser_cookies: false,
+                                });
+                            }
+                        }
+
                         let mut v_headers = merge_headers(&top_headers, v);
                         let mut a_headers = merge_headers(&top_headers, a);
                         ensure_platform_stream_headers(platform, &mut v_headers);
@@ -727,8 +820,8 @@ pub fn select_best_stream_from_json(
                             http_headers: v_headers,
                             audio_url: Some(a_url.to_string()),
                             audio_headers: a_headers,
-                            resolution_label: h.map(|x| format!("{}p", x)),
-                            height: h,
+                            resolution_label: req_height.map(|x| format!("{}p", x)),
+                            height: req_height,
                             skip_browser_cookies: false,
                         });
                     }
@@ -1732,6 +1825,8 @@ mod tests {
             screenshot_enabled_override: None,
             screenshot_interval_override: None,
             last_screenshot_at: None,
+            is_starred: false,
+            last_live_at: None,
         };
         let mut cfg = PlatformConfig::default_for(Platform::Chaturbate);
         cfg.cookies_from_browser = Some("chrome".into());
@@ -1832,6 +1927,8 @@ mod tests {
             screenshot_enabled_override: None,
             screenshot_interval_override: None,
             last_screenshot_at: None,
+            is_starred: false,
+            last_live_at: None,
         };
         let (args, _) = build_ytdlp_probe_args(&ch, 1080, None, None, false, false);
         let len = args.len();
@@ -1877,5 +1974,42 @@ mod tests {
             classify_probe_error("ERROR: HTTP Error 404: Not Found"),
             ProbeResult::Error(ref m) if m.contains("404")
         ));
+    }
+
+    #[test]
+    fn prefers_same_resolution_muxed_h264_over_split_requested_formats() {
+        let with_1080_muxed = json!({
+            "is_live": true,
+            "requested_formats": [
+                { "format_id": "v1080", "url": "https://cdn/v1080.m3u8", "height": 1080, "vcodec": "avc1", "acodec": "none" },
+                { "format_id": "a128", "url": "https://cdn/a128.m3u8", "vcodec": "none", "acodec": "mp4a.40.2" }
+            ],
+            "formats": [
+                { "url": "https://cdn/muxed_1080.m3u8", "height": 1080, "fps": 30.0, "tbr": 4500.0, "protocol": "m3u8_native", "vcodec": "avc1.64002a", "acodec": "mp4a.40.2" },
+                { "url": "https://cdn/v1080.m3u8", "height": 1080, "vcodec": "avc1", "acodec": "none" },
+                { "url": "https://cdn/a128.m3u8", "vcodec": "none", "acodec": "mp4a.40.2" }
+            ]
+        });
+        let chosen = select_best_stream_from_json(&with_1080_muxed, Platform::Chaturbate, 1080).unwrap();
+        assert_eq!(chosen.stream_url, "https://cdn/muxed_1080.m3u8");
+        assert!(chosen.audio_url.is_none());
+        assert_eq!(chosen.resolution_label.as_deref(), Some("1080p"));
+
+        let only_360_muxed = json!({
+            "is_live": true,
+            "requested_formats": [
+                { "format_id": "v1080", "url": "https://cdn/v1080.m3u8", "height": 1080, "vcodec": "avc1", "acodec": "none" },
+                { "format_id": "a128", "url": "https://cdn/a128.m3u8", "vcodec": "none", "acodec": "mp4a.40.2" }
+            ],
+            "formats": [
+                { "url": "https://cdn/muxed_360.m3u8", "height": 360, "fps": 30.0, "tbr": 800.0, "protocol": "m3u8_native", "vcodec": "avc1.4d001e", "acodec": "mp4a.40.2" },
+                { "url": "https://cdn/v1080.m3u8", "height": 1080, "vcodec": "avc1", "acodec": "none" },
+                { "url": "https://cdn/a128.m3u8", "vcodec": "none", "acodec": "mp4a.40.2" }
+            ]
+        });
+        let kept_split = select_best_stream_from_json(&only_360_muxed, Platform::YouTube, 1080).unwrap();
+        assert_eq!(kept_split.stream_url, "https://cdn/v1080.m3u8");
+        assert_eq!(kept_split.audio_url.as_deref(), Some("https://cdn/a128.m3u8"));
+        assert_eq!(kept_split.resolution_label.as_deref(), Some("1080p"));
     }
 }

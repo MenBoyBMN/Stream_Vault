@@ -19,6 +19,7 @@ import {
   ScrollText,
   SlidersHorizontal,
   Square,
+  Star,
   Trash2,
   Video,
   X,
@@ -55,6 +56,7 @@ interface ChannelCardProps {
   onDecline: (id: string) => void;
   onCheckNow: (id: string) => void;
   onToggleEnabled: (channel: Channel) => void;
+  onToggleStar?: (channel: Channel) => void;
   onChangeResolution: (channel: Channel, res: ResolutionCap | null) => void;
   onChangeEngine: (channel: Channel, engine: EnginePreference | null) => void;
   onChangeRecordMode: (channel: Channel, mode: RecordMode | null) => void;
@@ -94,6 +96,65 @@ function formatSnapTime(iso: string | null): string {
   });
 }
 
+function getOfflineDurationBadge(
+  lastLiveAt: string | null | undefined,
+  nowMs: number = Date.now()
+): { label: string; className: string; tooltip: string } {
+  if (!lastLiveAt) {
+    return {
+      label: "Offline: Chưa ghi nhận",
+      className: "bg-white/[0.04] text-zinc-500 border-white/[0.08]",
+      tooltip: "Chưa có dữ liệu lần cuối kênh này phát trực tiếp.",
+    };
+  }
+  const ts = new Date(lastLiveAt).getTime();
+  if (Number.isNaN(ts)) {
+    return {
+      label: "Offline: Chưa ghi nhận",
+      className: "bg-white/[0.04] text-zinc-500 border-white/[0.08]",
+      tooltip: "Mốc thời gian lần cuối online không hợp lệ.",
+    };
+  }
+  const diffMs = Math.max(0, nowMs - ts);
+  const diffHours = Math.floor(diffMs / 3_600_000);
+  const diffDays = Math.floor(diffMs / 86_400_000);
+  const exactLabel = `Lần cuối online: ${formatDateTime(lastLiveAt)}`;
+
+  if (diffHours < 1) {
+    return {
+      label: "Vừa offline",
+      className: "bg-white/[0.05] text-zinc-300 border-white/[0.08]",
+      tooltip: exactLabel,
+    };
+  }
+  if (diffDays < 1) {
+    return {
+      label: `Offline ${diffHours} giờ`,
+      className: "bg-white/[0.05] text-zinc-300 border-white/[0.08]",
+      tooltip: exactLabel,
+    };
+  }
+  if (diffDays >= 30) {
+    return {
+      label: `Offline ${diffDays} ngày`,
+      className: "bg-rose-500/12 text-rose-300 border-rose-500/25",
+      tooltip: exactLabel,
+    };
+  }
+  if (diffDays >= 7) {
+    return {
+      label: `Offline ${diffDays} ngày`,
+      className: "bg-amber-500/12 text-amber-300 border-amber-500/25",
+      tooltip: exactLabel,
+    };
+  }
+  return {
+    label: `Offline ${diffDays} ngày`,
+    className: "bg-white/[0.05] text-zinc-300 border-white/[0.08]",
+    tooltip: exactLabel,
+  };
+}
+
 export const ChannelCard = memo(function ChannelCard({
   channel,
   previewPort,
@@ -109,6 +170,7 @@ export const ChannelCard = memo(function ChannelCard({
   onDecline,
   onCheckNow,
   onToggleEnabled,
+  onToggleStar,
   onChangeResolution,
   onChangeEngine,
   onChangeRecordMode,
@@ -347,6 +409,38 @@ export const ChannelCard = memo(function ChannelCard({
               </h3>
             )}
 
+            {onToggleStar && (
+              <button
+                type="button"
+                aria-pressed={channel.isStarred}
+                aria-label={
+                  channel.isStarred
+                    ? `Bỏ gắn sao ưu tiên cho ${channel.displayName}`
+                    : `Gắn sao ưu tiên cho ${channel.displayName}`
+                }
+                title={
+                  channel.isStarred
+                    ? "Bỏ gắn sao (hủy ưu tiên lên đầu)"
+                    : "Gắn sao ưu tiên (đẩy kênh lên đầu nhóm / ngoài nhóm)"
+                }
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleStar(channel);
+                }}
+                className={`p-1 rounded-md transition-colors cursor-pointer shrink-0 ${
+                  channel.isStarred
+                    ? "text-amber-400 hover:bg-amber-500/15"
+                    : "text-zinc-500 hover:text-amber-300 hover:bg-white/[0.06]"
+                }`}
+              >
+                <Star
+                  className={`w-3.5 h-3.5 ${
+                    channel.isStarred ? "fill-amber-400 text-amber-400" : ""
+                  }`}
+                />
+              </button>
+            )}
+
             <span
               className={`inline-flex items-center gap-1.5 text-[11px] font-medium px-2.5 py-0.5 rounded-full border ${sMeta.pillClass}`}
             >
@@ -426,11 +520,22 @@ export const ChannelCard = memo(function ChannelCard({
               </span>
             </div>
           ) : (
-            <div className="pt-0.5 flex items-center gap-3 text-[11px] text-zinc-500 font-mono tabular-nums flex-wrap">
+            <div className="pt-0.5 flex items-center gap-2.5 text-[11px] text-zinc-500 font-mono tabular-nums flex-wrap">
               <span>Kiểm tra: {formatDateTime(channel.lastCheckedAt)}</span>
               {channel.currentPart > 0 && (
                 <span>• Đã quay {channel.currentPart} phần</span>
               )}
+              {channel.status !== "pendingApproval" && (() => {
+                const offlineBadge = getOfflineDurationBadge(channel.lastLiveAt);
+                return (
+                  <span
+                    title={offlineBadge.tooltip}
+                    className={`inline-flex items-center px-2 py-0.5 rounded-md border font-sans text-[11px] font-medium ${offlineBadge.className}`}
+                  >
+                    {offlineBadge.label}
+                  </span>
+                );
+              })()}
             </div>
           )}
         </div>

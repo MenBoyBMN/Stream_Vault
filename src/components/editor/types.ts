@@ -17,6 +17,9 @@ export interface EditorClipState {
   audioSampleRate: number | null;
   audioChannels: number | null;
   fileSizeBytes: number;
+  channelName?: string | null;
+  partNumber?: number | null;
+  isExternal?: boolean;
   segments: TrimSegment[];
   historyPast: TrimSegment[][];
   historyFuture: TrimSegment[][];

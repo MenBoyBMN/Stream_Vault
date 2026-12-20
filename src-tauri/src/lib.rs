@@ -413,6 +413,7 @@ pub fn run() {
             commands::add_channel,
             commands::add_channels_bulk,
             commands::update_channel,
+            commands::set_channel_starred,
             commands::delete_channel,
             commands::add_channel_images,
             commands::remove_channel_image,

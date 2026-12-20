@@ -6,6 +6,7 @@ import {
   Film,
   FolderOpen,
   HardDrive,
+  Loader2,
   Play,
   RefreshCw,
   Scissors,
@@ -25,15 +26,39 @@ import {
 import { ConfirmDialog } from "./ConfirmDialog";
 import { DateGroupSection, DateGroupToggleAllButton } from "./DateGroupSection";
 import { VideoThumbnail } from "./VideoThumbnail";
-import type { Platform, RecordingEntry } from "../types";
+import type { EditorExportQueueJob, Platform, RecordingEntry } from "../types";
 
 type SourceFilter = "all" | "recorded" | "edited" | "external";
+
+interface RecordingExportLock {
+  status: "running" | "queued";
+  percent: number;
+  jobCount: number;
+  outputNames: string[];
+  tooltip: string;
+}
+
+function normalizePathKey(raw: string): string {
+  const trimmed = raw.trim();
+  let normalized = trimmed;
+  if (normalized.startsWith("\\\\?\\UNC\\")) {
+    normalized = "\\\\" + normalized.slice(8);
+  } else if (normalized.startsWith("\\\\?\\")) {
+    normalized = normalized.slice(4);
+  }
+  normalized = normalized.replace(/\//g, "\\").toLowerCase().replace(/\\+$/, "");
+  if (normalized.length === 2 && normalized[1] === ":") {
+    return normalized + "\\";
+  }
+  return normalized;
+}
 
 interface LibraryViewProps {
   recordings: RecordingEntry[];
   previewPort: number;
   saveDir: string;
   discreetMode: boolean;
+  exportQueue?: EditorExportQueueJob[];
   onRefresh: () => Promise<void> | void;
   onOpenFolder: (id: string) => void;
   onEdit: (entry: RecordingEntry) => void;
@@ -46,6 +71,7 @@ export function LibraryView({
   previewPort,
   saveDir,
   discreetMode,
+  exportQueue = [],
   onRefresh,
   onOpenFolder,
   onEdit,
@@ -68,14 +94,68 @@ export function LibraryView({
     setPlaybackError(false);
   }, [playingEntry]);
 
+  const exportLocksByPath = useMemo(() => {
+    const map = new Map<string, RecordingExportLock>();
+    for (const job of exportQueue) {
+      if (job.status !== "running" && job.status !== "queued") continue;
+      const seenInJob = new Set<string>();
+      for (const rawPath of job.sourcePaths ?? []) {
+        const key = normalizePathKey(rawPath);
+        if (!key || seenInJob.has(key)) continue;
+        seenInJob.add(key);
+
+        const existing = map.get(key);
+        if (!existing) {
+          const pct = Math.max(0, Math.min(100, Math.round(job.percent || 0)));
+          map.set(key, {
+            status: job.status,
+            percent: pct,
+            jobCount: 1,
+            outputNames: [job.outputFileName],
+            tooltip: "",
+          });
+        } else {
+          existing.jobCount += 1;
+          if (!existing.outputNames.includes(job.outputFileName)) {
+            existing.outputNames.push(job.outputFileName);
+          }
+          if (job.status === "running") {
+            existing.status = "running";
+            existing.percent = Math.max(0, Math.min(100, Math.round(job.percent || 0)));
+          }
+        }
+      }
+    }
+    for (const lock of map.values()) {
+      const label =
+        lock.status === "running"
+          ? `Đang xuất sau chỉnh sửa (${lock.percent}%)`
+          : "Đang chờ xuất sau chỉnh sửa";
+      const filePreview = lock.outputNames.slice(0, 2).join(", ");
+      const extra =
+        lock.outputNames.length > 2 ? ` và ${lock.outputNames.length - 2} file khác` : "";
+      const countNote = lock.jobCount > 1 ? ` — ${lock.jobCount} tác vụ` : "";
+      lock.tooltip = `${label}${countNote}: ${filePreview}${extra}. Không thể xóa cho tới khi xuất xong hoặc hủy tác vụ.`;
+    }
+    return map;
+  }, [exportQueue]);
+
+  const getExportLock = useCallback(
+    (entry: RecordingEntry): RecordingExportLock | undefined =>
+      exportLocksByPath.get(normalizePathKey(entry.filePath)),
+    [exportLocksByPath]
+  );
+
   useEffect(() => {
-    const valid = new Set(recordings.map((r) => r.id));
+    const valid = new Set(
+      recordings.filter((r) => !getExportLock(r)).map((r) => r.id)
+    );
     setSelectedIds((prev) => {
       if (prev.size === 0) return prev;
       const next = new Set(Array.from(prev).filter((id) => valid.has(id)));
       return next.size === prev.size ? prev : next;
     });
-  }, [recordings]);
+  }, [recordings, getExportLock]);
 
   const closePlayer = useCallback(() => setPlayingEntry(null), []);
   useEscapeKey(playingEntry !== null, closePlayer);
@@ -157,6 +237,8 @@ export function LibraryView({
   };
 
   const toggleSelectId = (id: string) => {
+    const target = recordings.find((r) => r.id === id);
+    if (target && getExportLock(target)) return;
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -165,20 +247,26 @@ export function LibraryView({
     });
   };
 
+  const selectableFiltered = useMemo(
+    () => filtered.filter((r) => !getExportLock(r)),
+    [filtered, getExportLock]
+  );
+
   const allFilteredSelected =
-    filtered.length > 0 && filtered.every((r) => selectedIds.has(r.id));
+    selectableFiltered.length > 0 &&
+    selectableFiltered.every((r) => selectedIds.has(r.id));
 
   const toggleSelectAllFiltered = () => {
     if (allFilteredSelected) {
       setSelectedIds(new Set());
     } else {
-      setSelectedIds(new Set(filtered.map((r) => r.id)));
+      setSelectedIds(new Set(selectableFiltered.map((r) => r.id)));
     }
   };
 
   const selectedEntries = useMemo(
-    () => recordings.filter((r) => selectedIds.has(r.id)),
-    [recordings, selectedIds]
+    () => recordings.filter((r) => selectedIds.has(r.id) && !getExportLock(r)),
+    [recordings, selectedIds, getExportLock]
   );
 
   const selectedTotalBytes = useMemo(
@@ -357,7 +445,7 @@ export function LibraryView({
               />
             )}
 
-            {selectionMode && filtered.length > 0 && (
+            {selectionMode && selectableFiltered.length > 0 && (
               <button
                 type="button"
                 onClick={toggleSelectAllFiltered}
@@ -366,7 +454,7 @@ export function LibraryView({
                 <span>
                   {allFilteredSelected
                     ? "Bỏ chọn tất cả"
-                    : `Chọn tất cả (${filtered.length})`}
+                    : `Chọn tất cả (${selectableFiltered.length})`}
                 </span>
               </button>
             )}
@@ -394,19 +482,22 @@ export function LibraryView({
       ) : (
         <div className="space-y-3">
           {dateGroups.map((group) => {
+            const selectableGroupItems = group.items.filter(
+              (item) => !getExportLock(item)
+            );
             const groupAllSelected =
-              group.items.length > 0 &&
-              group.items.every((item) => selectedIds.has(item.id));
+              selectableGroupItems.length > 0 &&
+              selectableGroupItems.every((item) => selectedIds.has(item.id));
             const groupSomeSelected =
               !groupAllSelected &&
-              group.items.some((item) => selectedIds.has(item.id));
+              selectableGroupItems.some((item) => selectedIds.has(item.id));
             const toggleGroupSelection = () => {
               setSelectedIds((prev) => {
                 const next = new Set(prev);
                 if (groupAllSelected) {
-                  for (const item of group.items) next.delete(item.id);
+                  for (const item of selectableGroupItems) next.delete(item.id);
                 } else {
-                  for (const item of group.items) next.add(item.id);
+                  for (const item of selectableGroupItems) next.add(item.id);
                 }
                 return next;
               });
@@ -429,18 +520,19 @@ export function LibraryView({
                 const cornerClass = entry.isExternal
                   ? "bg-amber-500/20 text-amber-300 border-amber-500/35"
                   : pMeta.badgeClass;
-                const isSelected = selectedIds.has(entry.id);
+                const exportLock = getExportLock(entry);
+                const isSelected = !exportLock && selectedIds.has(entry.id);
                 return (
                   <article
                     key={entry.id}
                     onClick={(e) => {
-                      if (!selectionMode) return;
+                      if (!selectionMode || exportLock) return;
                       const target = e.target as HTMLElement | null;
                       if (target?.closest("button, a, input")) return;
                       toggleSelectId(entry.id);
                     }}
                     className={`group rounded-xl sv-card sv-card-interactive p-3.5 flex items-center justify-between gap-4 flex-wrap transition-all ${
-                      selectionMode ? "cursor-pointer" : ""
+                      selectionMode && !exportLock ? "cursor-pointer" : ""
                     } ${
                       selectionMode && isSelected
                         ? "border-teal-400/70 ring-1 ring-teal-400/40 bg-teal-500/[0.06]"
@@ -452,16 +544,25 @@ export function LibraryView({
                         <button
                           type="button"
                           role="checkbox"
+                          disabled={Boolean(exportLock)}
                           aria-checked={isSelected}
-                          aria-label={`Chọn video ${entry.fileName}`}
+                          aria-label={
+                            exportLock
+                              ? `Không thể chọn video ${entry.fileName} (${exportLock.status === "running" ? "đang xuất" : "chờ xuất"})`
+                              : `Chọn video ${entry.fileName}`
+                          }
+                          title={exportLock?.tooltip}
                           onClick={(e) => {
                             e.stopPropagation();
+                            if (exportLock) return;
                             toggleSelectId(entry.id);
                           }}
-                          className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
-                            isSelected
-                              ? "bg-teal-500 border-teal-400 text-zinc-950"
-                              : "bg-white/[0.04] border-white/[0.25] hover:border-teal-400/70"
+                          className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 transition-colors ${
+                            exportLock
+                              ? "bg-white/[0.02] border-white/[0.12] opacity-40 cursor-not-allowed"
+                              : isSelected
+                              ? "bg-teal-500 border-teal-400 text-zinc-950 cursor-pointer"
+                              : "bg-white/[0.04] border-white/[0.25] hover:border-teal-400/70 cursor-pointer"
                           }`}
                         >
                           {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
@@ -530,6 +631,28 @@ export function LibraryView({
                               {entry.resolution}
                             </span>
                           )}
+                          {exportLock && (
+                            <span
+                              title={exportLock.tooltip}
+                              className={`inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-md border font-medium tabular-nums ${
+                                exportLock.status === "running"
+                                  ? "bg-sky-500/15 text-sky-300 border-sky-500/30"
+                                  : "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                              }`}
+                            >
+                              {exportLock.status === "running" ? (
+                                <>
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                  <span>Đang xuất {exportLock.percent}%</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Clock className="w-3 h-3" />
+                                  <span>Chờ xuất</span>
+                                </>
+                              )}
+                            </span>
+                          )}
                         </div>
 
                         <div className="flex items-center gap-3 text-xs text-zinc-400 flex-wrap font-mono tabular-nums">
@@ -578,10 +701,26 @@ export function LibraryView({
                       </button>
                       <button
                         type="button"
-                        onClick={() => onDelete(entry, true)}
-                        title="Xóa thẻ và xóa file video trên đĩa"
-                        aria-label="Xóa thẻ và xóa file video trên đĩa"
-                        className="p-1.5 rounded-lg bg-white/[0.04] border border-white/[0.07] hover:bg-rose-500/15 hover:border-rose-500/30 hover:text-rose-300 text-zinc-500 transition-colors cursor-pointer"
+                        disabled={Boolean(exportLock)}
+                        onClick={() => {
+                          if (exportLock) return;
+                          onDelete(entry, true);
+                        }}
+                        title={
+                          exportLock
+                            ? exportLock.tooltip
+                            : "Xóa thẻ và xóa file video trên đĩa"
+                        }
+                        aria-label={
+                          exportLock
+                            ? `Không thể xóa video ${entry.fileName} khi đang xuất`
+                            : "Xóa thẻ và xóa file video trên đĩa"
+                        }
+                        className={`p-1.5 rounded-lg border transition-colors ${
+                          exportLock
+                            ? "bg-white/[0.02] border-white/[0.06] text-zinc-600 opacity-45 cursor-not-allowed"
+                            : "bg-white/[0.04] border-white/[0.07] hover:bg-rose-500/15 hover:border-rose-500/30 hover:text-rose-300 text-zinc-500 cursor-pointer"
+                        }`}
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>

@@ -39,10 +39,70 @@ export function formatRulerTick(secs: number): string {
   return `${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
 }
 
-export function defaultOutputStem(clips: EditorClipState[]): string {
+function sanitizeFileStemPart(raw: string): string {
+  const cleaned = Array.from(raw.trim(), (ch) =>
+    ch.charCodeAt(0) <= 0x1f || '<>:"/\\|?*'.includes(ch) ? "_" : ch
+  ).join("");
+  return cleaned
+    .replace(/\s+/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^[_.-]+|[_.-]+$/g, "");
+}
+
+export function formatExportTimestampVN(date: Date = new Date()): string {
+  const dd = String(date.getDate()).padStart(2, "0");
+  const mm = String(date.getMonth() + 1).padStart(2, "0");
+  const yyyy = date.getFullYear();
+  const hh = String(date.getHours()).padStart(2, "0");
+  const min = String(date.getMinutes()).padStart(2, "0");
+  return `${dd}-${mm}-${yyyy}_${hh}-${min}`;
+}
+
+function formatPartTag(parts: number[]): string | null {
+  const unique = Array.from(new Set(parts.filter((p) => p > 0))).sort((a, b) => a - b);
+  if (unique.length === 0) return null;
+  if (unique.length === 1) return `p${unique[0]}`;
+  const isContiguous = unique.every((p, idx) => idx === 0 || p === unique[idx - 1] + 1);
+  if (isContiguous) {
+    return `p${unique[0]}-p${unique[unique.length - 1]}`;
+  }
+  return unique.map((p) => `p${p}`).join("+");
+}
+
+export function defaultOutputStem(
+  clips: EditorClipState[],
+  now: Date = new Date()
+): string {
   if (clips.length === 0) return "video_chinh_sua";
-  const base = clips[0].fileName.replace(/\.[^.]+$/, "");
-  return `${base}_edited`;
+  const ts = formatExportTimestampVN(now);
+  const first = clips[0];
+  const baseFromFile = sanitizeFileStemPart(first.fileName.replace(/\.[^.]+$/, ""));
+
+  if (first.isExternal || !first.channelName || !first.channelName.trim()) {
+    const stem = baseFromFile || "video";
+    return clips.length > 1 ? `${stem}_${ts}_ghep${clips.length}clip` : `${stem}_${ts}`;
+  }
+
+  const channelSlug = sanitizeFileStemPart(first.channelName) || baseFromFile || "video";
+  if (clips.length === 1) {
+    const partTag = formatPartTag(first.partNumber ? [first.partNumber] : []);
+    return partTag ? `${channelSlug}_${ts}_${partTag}` : `${channelSlug}_${ts}`;
+  }
+
+  const firstKey = first.channelName.trim().toLowerCase();
+  const sameChannel = clips.every(
+    (c) =>
+      !c.isExternal &&
+      Boolean(c.channelName?.trim()) &&
+      c.channelName!.trim().toLowerCase() === firstKey
+  );
+  if (sameChannel) {
+    const partTag = formatPartTag(clips.map((c) => c.partNumber ?? 0));
+    return partTag
+      ? `${channelSlug}_${ts}_${partTag}`
+      : `${channelSlug}_${ts}_ghep${clips.length}clip`;
+  }
+  return `${channelSlug}_${ts}_ghep${clips.length}clip`;
 }
 
 export function defaultEditedDir(saveDir: string): string {

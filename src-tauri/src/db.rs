@@ -65,7 +65,9 @@ impl Database {
                 created_at TEXT NOT NULL,
                 avatar_images TEXT NOT NULL DEFAULT '[]',
                 screenshot_enabled_override INTEGER,
-                screenshot_interval_override INTEGER
+                screenshot_interval_override INTEGER,
+                is_starred INTEGER NOT NULL DEFAULT 0,
+                last_live_at TEXT
             );
 
             CREATE TABLE IF NOT EXISTS recordings (
@@ -157,6 +159,17 @@ impl Database {
                 )
             })?;
         }
+        if !cols.iter().any(|c| c == "is_starred") {
+            conn.execute(
+                "ALTER TABLE channels ADD COLUMN is_starred INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| format!("Lỗi nâng cấp schema channels (is_starred): {}", e))?;
+        }
+        if !cols.iter().any(|c| c == "last_live_at") {
+            conn.execute("ALTER TABLE channels ADD COLUMN last_live_at TEXT", [])
+                .map_err(|e| format!("Lỗi nâng cấp schema channels (last_live_at): {}", e))?;
+        }
 
         // Safe migration for `recordings.is_edited`
         let rec_cols = {
@@ -191,6 +204,21 @@ impl Database {
              CREATE INDEX IF NOT EXISTS idx_recordings_file_path ON recordings(file_path);",
         )
         .map_err(|e| format!("Lỗi tạo index SQLite: {}", e))?;
+
+        // One-time backfill for existing channels lacking `last_live_at` using latest recording `ended_at`.
+        let _ = conn.execute(
+            "UPDATE channels
+             SET last_live_at = (
+                 SELECT MAX(r.ended_at) FROM recordings r
+                 WHERE r.channel_id = channels.id AND r.is_external = 0
+             )
+             WHERE last_live_at IS NULL
+               AND EXISTS (
+                   SELECT 1 FROM recordings r
+                   WHERE r.channel_id = channels.id AND r.is_external = 0
+               )",
+            [],
+        );
 
         Ok(())
     }
@@ -396,7 +424,7 @@ impl Database {
             .prepare(
                 "SELECT id, url, platform, streamer_slug, display_name, enabled, resolution_override,
                         engine_override, record_mode_override, status, status_detail, current_part, last_checked_at, created_at, avatar_images,
-                        screenshot_enabled_override, screenshot_interval_override
+                        screenshot_enabled_override, screenshot_interval_override, is_starred, last_live_at
                  FROM channels
                  ORDER BY created_at ASC",
             )
@@ -421,6 +449,8 @@ impl Database {
                     .get::<_, Option<i64>>(16)
                     .unwrap_or(None)
                     .and_then(|v| if v >= 4 { Some(v as u64) } else { None });
+                let is_starred: bool = row.get::<_, i64>(17).unwrap_or(0) != 0;
+                let last_live_at: Option<String> = row.get(18).unwrap_or(None);
                 let stored_status = ChannelStatus::from_str_lossy(&status_str);
                 let startup_status = if enabled_i == 0 {
                     ChannelStatus::Idle
@@ -462,6 +492,8 @@ impl Database {
                     screenshot_enabled_override,
                     screenshot_interval_override,
                     last_screenshot_at: None,
+                    is_starred,
+                    last_live_at,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -484,8 +516,8 @@ impl Database {
         conn.execute(
             "INSERT INTO channels (id, url, platform, streamer_slug, display_name, enabled, resolution_override,
                                    engine_override, record_mode_override, status, status_detail, current_part, last_checked_at, created_at, avatar_images,
-                                   screenshot_enabled_override, screenshot_interval_override)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                                   screenshot_enabled_override, screenshot_interval_override, is_starred, last_live_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(id) DO UPDATE SET
                 url = excluded.url,
                 platform = excluded.platform,
@@ -501,7 +533,9 @@ impl Database {
                 last_checked_at = excluded.last_checked_at,
                 avatar_images = excluded.avatar_images,
                 screenshot_enabled_override = excluded.screenshot_enabled_override,
-                screenshot_interval_override = excluded.screenshot_interval_override",
+                screenshot_interval_override = excluded.screenshot_interval_override,
+                is_starred = excluded.is_starred,
+                last_live_at = excluded.last_live_at",
             params![
                 ch.id,
                 ch.url,
@@ -520,6 +554,8 @@ impl Database {
                 avatar_json,
                 screenshot_enabled_int,
                 screenshot_interval_int,
+                if ch.is_starred { 1 } else { 0 },
+                ch.last_live_at,
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -752,6 +788,8 @@ mod tests {
             screenshot_enabled_override: Some(false),
             screenshot_interval_override: Some(30),
             last_screenshot_at: None,
+            is_starred: true,
+            last_live_at: Some("2026-12-10T12:00:00Z".into()),
         };
         db.upsert_channel(&ch).unwrap();
         let list = db.list_channels().unwrap();
@@ -761,6 +799,11 @@ mod tests {
         assert_eq!(list[0].avatar_images, vec!["a.jpg".to_string()]);
         assert_eq!(list[0].screenshot_enabled_override, Some(false));
         assert_eq!(list[0].screenshot_interval_override, Some(30));
+        assert!(list[0].is_starred);
+        assert_eq!(
+            list[0].last_live_at.as_deref(),
+            Some("2026-12-10T12:00:00Z")
+        );
     }
 
     #[test]

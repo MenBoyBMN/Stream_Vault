@@ -145,6 +145,16 @@ export interface PartitionedChannels {
   channelToGroup: Map<string, ChannelGroup>;
 }
 
+export function sortChannelsStarredFirst(channels: readonly Channel[]): Channel[] {
+  const starred: Channel[] = [];
+  const normal: Channel[] = [];
+  for (const ch of channels) {
+    if (ch.isStarred) starred.push(ch);
+    else normal.push(ch);
+  }
+  return [...starred, ...normal];
+}
+
 export function partitionChannelsByGroups(
   channels: readonly Channel[],
   groups: readonly ChannelGroup[]
@@ -168,10 +178,12 @@ export function partitionChannelsByGroups(
         groupChannels.push(ch);
       }
     }
-    return { group, channels: groupChannels };
+    return { group, channels: sortChannelsStarredFirst(groupChannels) };
   });
 
-  const ungrouped = channels.filter((ch) => !assignedIds.has(ch.id));
+  const ungrouped = sortChannelsStarredFirst(
+    channels.filter((ch) => !assignedIds.has(ch.id))
+  );
 
   return { grouped, ungrouped, channelToGroup };
 }

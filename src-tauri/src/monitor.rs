@@ -778,6 +778,7 @@ impl AppCore {
                         stop_requested_by_user: false,
                         grace_deadline: None,
                         grace_reason: None,
+                        grace_target_status: None,
                         consecutive_zero_byte_exits: 0,
                         last_recorded_bytes: 0,
                         last_progress_bytes: 0,
@@ -817,6 +818,7 @@ impl AppCore {
                         c.grace_until = None;
                         c.last_checked_at = Some(now_str);
                         c.last_screenshot_at = None;
+                        c.last_live_at = Some(started_at.to_rfc3339());
                     });
                     self.emit_state(app);
                     self.sync_alert_window(app);
@@ -920,6 +922,8 @@ impl AppCore {
         }
 
         // Mark finalizing immediately so monitor loop / UI stay responsive while remux runs in background
+        let last_live_ts = (session.last_recorded_bytes > 0)
+            .then(|| session.last_progress_at.to_rfc3339());
         self.update_channel_state(channel_id, |ch| {
             ch.status = ChannelStatus::Finalizing;
             ch.status_detail = Some("Đang dừng ghi & chờ đóng gói MP4...".to_string());
@@ -927,6 +931,9 @@ impl AppCore {
             ch.recording_started_at = None;
             ch.grace_until = None;
             ch.last_screenshot_at = None;
+            if let Some(ts) = last_live_ts {
+                ch.last_live_at = Some(ts);
+            }
         });
         if let Some(ref a) = app {
             self.emit_state(a);
@@ -1232,6 +1239,15 @@ impl AppCore {
                 });
             }
             inserted.push(entry);
+        }
+
+        if inserted.len() > 1 {
+            let highest = meta.part_number.saturating_add((inserted.len() - 1) as u32);
+            self.update_channel_state(&meta.channel_id, |ch| {
+                if highest > ch.current_part {
+                    ch.current_part = highest;
+                }
+            });
         }
 
         if let Some(a) = app {
@@ -1737,7 +1753,7 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
             );
             let mut stalled_sessions: Vec<StalledSessionItem> = Vec::new();
             let mut committed_parts: Vec<(String, u32)> = Vec::new();
-            let mut expired_grace: Vec<String> = Vec::new();
+            let mut expired_grace: Vec<(String, ChannelStatus, String)> = Vec::new();
             type MetricUpdate = (String, u64, u64, Option<String>, Option<String>);
             let mut metrics_updates: Vec<MetricUpdate> = Vec::new();
 
@@ -1818,6 +1834,7 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                         sess.offline_or_private_streak = 0;
                         sess.grace_deadline = None;
                         sess.grace_reason = None;
+                        sess.grace_target_status = None;
                     }
                     if bytes > 0 && !sess.part_committed {
                         sess.part_committed = true;
@@ -1964,7 +1981,14 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                         }
                     } else if let Some(deadline) = sess.grace_deadline {
                         if now >= deadline {
-                            expired_grace.push(cid.clone());
+                            let target_status = sess
+                                .grace_target_status
+                                .unwrap_or(ChannelStatus::Monitoring);
+                            let detail = sess
+                                .grace_reason
+                                .clone()
+                                .unwrap_or_else(|| "Phiên live đã kết thúc".to_string());
+                            expired_grace.push((cid.clone(), target_status, detail));
                         }
                     }
 
@@ -2208,12 +2232,12 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                 });
             }
 
-            for cid in expired_grace {
+            for (cid, target_status, detail) in expired_grace {
                 core.enqueue_finalize_session(
                     Some(app.clone()),
                     &cid,
-                    ChannelStatus::Monitoring,
-                    Some("Phiên live đã kết thúc".to_string()),
+                    target_status,
+                    Some(detail),
                 )
                 .await;
             }
@@ -2519,38 +2543,110 @@ async fn verify_active_recording_on_relay_denied_inner(
             }
 
             let second_status = check_once(&ch).await;
-            match second_status {
-                FastRoomStatus::Private(reason) => {
-                    crate::logger::info(&format!(
-                        "Confirmed Private [{}] (2/2 checks) — finalizing recording immediately",
-                        ch.display_name
-                    ));
+            let (target_status, reason_text) = match second_status {
+                FastRoomStatus::Private(reason) => (ChannelStatus::Private, reason),
+                FastRoomStatus::Offline => (
+                    ChannelStatus::Monitoring,
+                    "Phiên live đã kết thúc (Offline)".to_string(),
+                ),
+                _ => return,
+            };
+
+            let grace_secs = settings.grace_period_secs;
+            enum RelayConfirmAction {
+                Ignore,
+                FinalizeNow,
+                EnterGrace {
+                    deadline: DateTime<Utc>,
+                    child: Option<tokio::process::Child>,
+                    stdin: Option<tokio::process::ChildStdin>,
+                    feeder: Option<tokio::process::Child>,
+                },
+            }
+
+            let action = {
+                let mut sessions = core.sessions.lock().await;
+                match sessions.get_mut(channel_id) {
+                    Some(sess)
+                        if sess.session_id == expected_session_id
+                            && !sess.stop_requested_by_user =>
                     {
+                        if grace_secs == 0 || sess.last_recorded_bytes == 0 {
+                            RelayConfirmAction::FinalizeNow
+                        } else {
+                            let deadline = sess
+                                .grace_deadline
+                                .unwrap_or_else(|| Utc::now() + Duration::seconds(grace_secs as i64));
+                            sess.grace_deadline = Some(deadline);
+                            sess.grace_target_status = Some(target_status);
+                            sess.grace_reason = Some(reason_text.clone());
+                            let child = sess.child.take();
+                            let stdin = sess.stdin.take();
+                            let feeder = sess.feeder_child.take();
+                            RelayConfirmAction::EnterGrace {
+                                deadline,
+                                child,
+                                stdin,
+                                feeder,
+                            }
+                        }
+                    }
+                    _ => RelayConfirmAction::Ignore,
+                }
+            };
+
+            match action {
+                RelayConfirmAction::Ignore => {}
+                RelayConfirmAction::FinalizeNow => {
+                    crate::logger::info(&format!(
+                        "Confirmed {:?} [{}] (2/2 checks, grace=0/0B) — finalizing recording immediately",
+                        target_status, ch.display_name
+                    ));
+                    if target_status == ChannelStatus::Private {
                         let mut np = core.next_poll_at.lock().await;
                         np.insert(channel_id.to_string(), Utc::now() + Duration::seconds(15));
                     }
                     core.enqueue_finalize_session(
                         Some(app.clone()),
                         channel_id,
-                        ChannelStatus::Private,
-                        Some(reason),
+                        target_status,
+                        Some(reason_text),
                     )
                     .await;
                 }
-                FastRoomStatus::Offline => {
+                RelayConfirmAction::EnterGrace {
+                    deadline,
+                    child,
+                    stdin,
+                    feeder,
+                } => {
                     crate::logger::info(&format!(
-                        "Confirmed Offline [{}] (2/2 checks) — finalizing recording immediately",
-                        ch.display_name
+                        "Confirmed {:?} [{}] (2/2 checks) — entering GraceWait until {} ({}s)",
+                        target_status,
+                        ch.display_name,
+                        deadline.to_rfc3339(),
+                        grace_secs
                     ));
-                    core.enqueue_finalize_session(
-                        Some(app.clone()),
-                        channel_id,
-                        ChannelStatus::Monitoring,
-                        Some("Phiên live đã kết thúc (Offline)".to_string()),
-                    )
-                    .await;
+                    core.update_channel_state(channel_id, |c| {
+                        c.status = ChannelStatus::GraceWait;
+                        c.status_detail = Some(format!("{} — chờ nối lại...", reason_text));
+                        if c.grace_until.is_none() {
+                            c.grace_until = Some(deadline.to_rfc3339());
+                        }
+                    });
+                    {
+                        let mut np = core.next_poll_at.lock().await;
+                        np.insert(channel_id.to_string(), Utc::now() + Duration::seconds(15));
+                    }
+                    core.emit_state(app);
+
+                    if let Some(child_proc) = child {
+                        graceful_stop_session_processes(child_proc, stdin, feeder).await;
+                    } else if let Some(mut feeder_proc) = feeder {
+                        let _ = feeder_proc.kill().await;
+                        let _ = feeder_proc.wait().await;
+                    }
                 }
-                _ => {}
             }
         }
         FastRoomStatus::Public => {
@@ -2850,6 +2946,7 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                                     sess.recent_stderr = recent_stderr;
                                     sess.feeder_stderr = feeder_stderr;
                                     sess.grace_reason = None;
+                                    sess.grace_target_status = None;
                                     sess.offline_or_private_streak = 0;
                                     sess.last_relay_verify_at = None;
                                     sess.metrics_tracker.last_full_scan_at = None;
@@ -2900,6 +2997,7 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                                 });
                                 c.grace_until = None;
                                 c.last_checked_at = Some(now_str.clone());
+                                c.last_live_at = Some(now_str.clone());
                                 if c.resolved_resolution.is_none() {
                                     c.resolved_resolution = stream.resolution_label.clone();
                                 }
@@ -3019,6 +3117,7 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                     c.status_detail =
                         Some("Đang livestream — chờ bạn duyệt ghi hình".to_string());
                     c.live_detected_at = Some(now_str.clone());
+                    c.last_live_at = Some(now_str.clone());
                     c.resolved_resolution = stream.resolution_label.clone();
                     c.last_checked_at = Some(now_str);
                 });
@@ -3059,36 +3158,48 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                 );
             }
             if was_grace {
-                let streak = {
+                let reason_text = "Phiên live đã kết thúc (Offline)".to_string();
+                let (streak, should_finalize_now) = {
                     let mut lock = core.sessions.lock().await;
                     if let Some(sess) = lock.get_mut(&channel_id) {
                         sess.offline_or_private_streak =
                             sess.offline_or_private_streak.saturating_add(1);
-                        sess.offline_or_private_streak
+                        sess.grace_target_status = Some(ChannelStatus::Monitoring);
+                        sess.grace_reason = Some(reason_text.clone());
+                        let deadline_expired = sess
+                            .grace_deadline
+                            .map(|d| Utc::now() >= d)
+                            .unwrap_or(true);
+                        let immediate_empty = sess.offline_or_private_streak >= 2
+                            && (sess.last_recorded_bytes == 0 || settings.grace_period_secs == 0);
+                        (
+                            sess.offline_or_private_streak,
+                            deadline_expired || immediate_empty,
+                        )
                     } else {
-                        0
+                        (0, true)
                     }
                 };
-                if streak >= 2 {
+                if should_finalize_now {
                     crate::logger::info(&format!(
-                        "GraceWait confirmed Offline [{}] ({} checks) — finalizing immediately",
+                        "GraceWait finalized Offline [{}] (streak={}) — finalizing recording",
                         current_ch.display_name, streak
                     ));
                     core.enqueue_finalize_session(
                         Some(app.clone()),
                         &channel_id,
                         ChannelStatus::Monitoring,
-                        Some("Phiên live đã kết thúc (Offline)".to_string()),
+                        Some(reason_text),
                     )
                     .await;
                     return;
                 }
                 {
                     let mut np = core.next_poll_at.lock().await;
-                    np.insert(channel_id.clone(), Utc::now() + Duration::seconds(8));
+                    np.insert(channel_id.clone(), Utc::now() + Duration::seconds(15));
                 }
                 core.update_channel_state(&channel_id, |c| {
-                    c.status_detail = Some("Nghi ngờ đã Offline — đang xác nhận lại...".to_string());
+                    c.status_detail = Some("Nghi ngờ đã Offline — chờ nối lại...".to_string());
                     c.last_checked_at = Some(now_str);
                 });
             } else if is_pending_now {
@@ -3151,19 +3262,30 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                 );
             }
             if was_grace {
-                let streak = {
+                let (streak, should_finalize_now) = {
                     let mut lock = core.sessions.lock().await;
                     if let Some(sess) = lock.get_mut(&channel_id) {
                         sess.offline_or_private_streak =
                             sess.offline_or_private_streak.saturating_add(1);
-                        sess.offline_or_private_streak
+                        sess.grace_target_status = Some(ChannelStatus::Private);
+                        sess.grace_reason = Some(reason.clone());
+                        let deadline_expired = sess
+                            .grace_deadline
+                            .map(|d| Utc::now() >= d)
+                            .unwrap_or(true);
+                        let immediate_empty = sess.offline_or_private_streak >= 2
+                            && (sess.last_recorded_bytes == 0 || settings.grace_period_secs == 0);
+                        (
+                            sess.offline_or_private_streak,
+                            deadline_expired || immediate_empty,
+                        )
                     } else {
-                        0
+                        (0, true)
                     }
                 };
-                if streak >= 2 {
+                if should_finalize_now {
                     crate::logger::info(&format!(
-                        "GraceWait confirmed Private/Away [{}] ({} checks) — finalizing immediately",
+                        "GraceWait finalized Private/Away [{}] (streak={}) — finalizing recording",
                         current_ch.display_name, streak
                     ));
                     {
@@ -3181,10 +3303,10 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                 }
                 {
                     let mut np = core.next_poll_at.lock().await;
-                    np.insert(channel_id.clone(), Utc::now() + Duration::seconds(8));
+                    np.insert(channel_id.clone(), Utc::now() + Duration::seconds(15));
                 }
                 core.update_channel_state(&channel_id, |c| {
-                    c.status_detail = Some(format!("{} — đang xác nhận lại...", reason));
+                    c.status_detail = Some(format!("{} — chờ nối lại...", reason));
                     c.last_checked_at = Some(now_str);
                 });
             } else if is_pending_now {
@@ -3398,6 +3520,8 @@ mod tests {
             screenshot_enabled_override: None,
             screenshot_interval_override: None,
             last_screenshot_at: None,
+            is_starred: false,
+            last_live_at: None,
         }
     }
 

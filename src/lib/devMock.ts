@@ -125,6 +125,8 @@ const MOCK_STATE: AppStateSnapshot = {
       screenshotEnabledOverride: null,
       screenshotIntervalOverride: null,
       lastScreenshotAt: "data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 320 180'%3E%3Cdefs%3E%3ClinearGradient id='bg' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%230f172a'/%3E%3Cstop offset='1' stop-color='%23134e4a'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='320' height='180' fill='url(%23bg)'/%3E%3Ccircle cx='160' cy='80' r='28' fill='%2314b8a6' opacity='0.35'/%3E%3Ctext x='160' y='96' text-anchor='middle' fill='%23e4e4e7' font-family='monospace' font-size='14'%3ELIVE SNAPSHOT%3C/text%3E%3C/svg%3E",
+      isStarred: true,
+      lastLiveAt: nowIso(),
     },
     {
       id: "ch-2",
@@ -152,6 +154,8 @@ const MOCK_STATE: AppStateSnapshot = {
       screenshotEnabledOverride: null,
       screenshotIntervalOverride: null,
       lastScreenshotAt: null,
+      isStarred: false,
+      lastLiveAt: nowIso(),
     },
     {
       id: "ch-3",
@@ -179,6 +183,8 @@ const MOCK_STATE: AppStateSnapshot = {
       screenshotEnabledOverride: null,
       screenshotIntervalOverride: null,
       lastScreenshotAt: null,
+      isStarred: false,
+      lastLiveAt: new Date(Date.now() - 3 * 86_400_000).toISOString(),
     },
     {
       id: "ch-4",
@@ -206,6 +212,8 @@ const MOCK_STATE: AppStateSnapshot = {
       screenshotEnabledOverride: null,
       screenshotIntervalOverride: null,
       lastScreenshotAt: null,
+      isStarred: false,
+      lastLiveAt: new Date(Date.now() - 35 * 86_400_000).toISOString(),
     },
   ],
 };
@@ -331,6 +339,8 @@ export function createMockChannel(url: string, displayName?: string | null): Cha
     screenshotEnabledOverride: null,
     screenshotIntervalOverride: null,
     lastScreenshotAt: null,
+    isStarred: false,
+    lastLiveAt: null,
   };
 }
 

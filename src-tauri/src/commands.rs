@@ -100,6 +100,8 @@ pub async fn add_channel(
         screenshot_enabled_override: None,
         screenshot_interval_override: None,
         last_screenshot_at: None,
+        is_starred: false,
+        last_live_at: None,
     };
 
     core.db.upsert_channel(&channel)?;
@@ -173,6 +175,8 @@ pub async fn add_channels_bulk(
             screenshot_enabled_override: None,
             screenshot_interval_override: None,
             last_screenshot_at: None,
+            is_starred: false,
+            last_live_at: None,
         };
 
         if let Err(err) = core.db.upsert_channel(&channel) {
@@ -835,12 +839,42 @@ async fn remove_recording_thumbnail(core: &AppCore, recording_id: &str) {
 }
 
 #[tauri::command]
+pub async fn set_channel_starred(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+    id: String,
+    starred: bool,
+) -> Result<(), String> {
+    let exists = {
+        let map = core.channels.read_unpoisoned();
+        map.contains_key(&id)
+    };
+    if !exists {
+        return Err("Không tìm thấy kênh.".to_string());
+    }
+    core.update_channel_state(&id, |ch| {
+        ch.is_starred = starred;
+    });
+    core.emit_state(&app);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn delete_recording(
     app: AppHandle,
     core: State<'_, Arc<AppCore>>,
     id: String,
     delete_file: bool,
 ) -> Result<(), String> {
+    if let Some(rec) = core.db.get_recording(&id)? {
+        if let Some(lock_msg) = core
+            .editor_export_queue
+            .active_source_lock_for_path(Path::new(&rec.file_path))
+            .await
+        {
+            return Err(lock_msg);
+        }
+    }
     let path_opt = core.db.delete_recording(&id)?;
     remove_recording_thumbnail(&core, &id).await;
     if delete_file {
@@ -1940,6 +1974,8 @@ pub async fn import_channels_bundle(
             screenshot_enabled_override: item.screenshot_enabled_override,
             screenshot_interval_override: item.screenshot_interval_override,
             last_screenshot_at: None,
+            is_starred: false,
+            last_live_at: None,
         };
 
         if let Err(err) = core.db.upsert_channel(&channel) {
@@ -2415,6 +2451,16 @@ pub async fn delete_recordings_bulk(
     let mut errors = Vec::new();
 
     for id in &target_ids {
+        if let Ok(Some(rec)) = core.db.get_recording(id) {
+            if let Some(lock_msg) = core
+                .editor_export_queue
+                .active_source_lock_for_path(Path::new(&rec.file_path))
+                .await
+            {
+                errors.push(format!("{}: {}", rec.file_name, lock_msg));
+                continue;
+            }
+        }
         let path_opt = match core.db.delete_recording(id) {
             Ok(p) => p,
             Err(err) => {

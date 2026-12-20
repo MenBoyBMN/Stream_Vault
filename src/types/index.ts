@@ -86,6 +86,8 @@ export interface Channel {
   screenshotEnabledOverride: boolean | null;
   screenshotIntervalOverride: number | null;
   lastScreenshotAt: string | null;
+  isStarred: boolean;
+  lastLiveAt: string | null;
 }
 
 export interface RecordingEntry {

@@ -136,6 +136,9 @@ export const api = {
 
   deleteChannel: (id: string) => invoke<void>("delete_channel", { id }),
 
+  setChannelStarred: (id: string, starred: boolean) =>
+    invoke<void>("set_channel_starred", { id, starred }),
+
   addChannelImages: (channelId: string, sourcePaths: string[]) =>
     invoke<Channel>("add_channel_images", { channelId, sourcePaths }),
 

@@ -48,6 +48,8 @@ function makeChannel(id: string, name: string, url: string): Channel {
     screenshotEnabledOverride: null,
     screenshotIntervalOverride: null,
     lastScreenshotAt: null,
+    isStarred: false,
+    lastLiveAt: null,
   };
 }
 
