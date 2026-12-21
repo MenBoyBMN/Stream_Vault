@@ -251,7 +251,9 @@ pub fn validate_stream_url_arg(url: &str) -> Result<(), String> {
     if !(lower.starts_with("http://")
         || lower.starts_with("https://")
         || lower.starts_with("rtmp://")
-        || lower.starts_with("rtmps://"))
+        || lower.starts_with("rtmps://")
+        || lower.starts_with("rtsp://")
+        || lower.starts_with("rtsps://"))
     {
         return Err("Giao thức URL luồng không được hỗ trợ.".to_string());
     }
@@ -363,6 +365,8 @@ mod tests {
         assert!(validate_stream_url_arg("http://127.0.0.1:9000/hls-relay/abc/playlist.m3u8").is_ok());
         assert!(validate_stream_url_arg("https://twitch.tv/shroud").is_ok());
         assert!(validate_stream_url_arg("rtmp://live.example.com/app/key").is_ok());
+        assert!(validate_stream_url_arg("rtsp://cam.example.com/live/stream1").is_ok());
+        assert!(validate_stream_url_arg("rtsps://cam.example.com/live/stream1").is_ok());
     }
 
     #[test]

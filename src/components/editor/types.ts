@@ -1,4 +1,4 @@
-import type { TrimSegment } from "../../types";
+import type { TrimSegment, VideoAnalysisResult } from "../../types";
 
 export interface EditorClipState {
   uid: string;
@@ -23,9 +23,14 @@ export interface EditorClipState {
   segments: TrimSegment[];
   historyPast: TrimSegment[][];
   historyFuture: TrimSegment[][];
+  analysis?: VideoAnalysisResult | null;
+  analysisStatus?: "idle" | "scanning" | "ready" | "error";
+  analysisProgress?: number;
+  analysisStatusText?: string;
+  analysisError?: string | null;
 }
 
-export type ToolTab = "trim" | "frame" | "audio" | "overlay" | "export";
+export type ToolTab = "trim" | "smart" | "frame" | "audio" | "overlay" | "export";
 export type CropPreset = "original" | "16:9" | "9:16" | "1:1" | "4:3" | "free";
 
 export interface ContextMenuState {

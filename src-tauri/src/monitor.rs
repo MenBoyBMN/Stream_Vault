@@ -52,6 +52,11 @@ pub struct AppCore {
     pub channels: Arc<RwLock<HashMap<String, Channel>>>,
     pub sessions: Arc<Mutex<HashMap<String, ActiveSession>>>,
     pub starting_channels: Arc<Mutex<HashSet<String>>>,
+    pub starting_session_ids: Arc<Mutex<HashSet<String>>>,
+    pub polling_in_flight: Arc<Mutex<HashSet<String>>>,
+    pub is_shutting_down: Arc<std::sync::atomic::AtomicBool>,
+    pub recovery_done: Arc<Notify>,
+    pub recovery_completed: Arc<std::sync::atomic::AtomicBool>,
     pub pending_approvals: Arc<Mutex<HashMap<String, PendingApprovalEntry>>>,
     pub declined_offline_streak: Arc<Mutex<HashMap<String, u8>>>,
     pub next_poll_at: Arc<Mutex<HashMap<String, DateTime<Utc>>>>,
@@ -63,6 +68,7 @@ pub struct AppCore {
     pub wake_notify: Arc<Notify>,
     pub editor_media: Arc<RwLock<HashMap<String, PathBuf>>>,
     pub editor_export_queue: Arc<crate::editor::EditorExportQueue>,
+    pub editor_analysis_cancels: Arc<Mutex<HashMap<String, (String, tokio::sync::watch::Sender<bool>)>>>,
     pub thumb_semaphore: Arc<Semaphore>,
     pub thumb_locks: ThumbLockMap,
     pub screenshot_in_flight: Arc<Mutex<HashSet<String>>>,
@@ -308,12 +314,13 @@ impl AppCore {
         stream: &ResolvedStream,
         ytdlp_available: bool,
         prefer_fallback_pipe: bool,
+        is_socks_proxy: bool,
     ) -> RecordingTransport {
         let pref = channel.engine_override.unwrap_or(EnginePreference::Auto);
         if channel.platform == Platform::DirectStream || pref == EnginePreference::DirectFfmpeg {
             return RecordingTransport::DirectFfmpeg;
         }
-        let is_hls = stream.stream_url.contains(".m3u8");
+        let is_hls = stream.is_hls || stream.stream_url.contains(".m3u8");
         if pref == EnginePreference::Streamlink {
             return if is_hls {
                 RecordingTransport::HlsRelay
@@ -332,6 +339,17 @@ impl AppCore {
             return RecordingTransport::HlsRelay;
         }
         if channel.platform.is_adult() && ytdlp_available && stream.audio_url.is_none() {
+            return RecordingTransport::YtDlpPipe;
+        }
+        if stream.is_dash_segments && ytdlp_available && !stream.resolved_by_streamlink {
+            return RecordingTransport::YtDlpPipe;
+        }
+        if is_socks_proxy
+            && !is_hls
+            && ytdlp_available
+            && stream.audio_url.is_none()
+            && !stream.resolved_by_streamlink
+        {
             return RecordingTransport::YtDlpPipe;
         }
         RecordingTransport::DirectFfmpeg
@@ -356,14 +374,22 @@ impl AppCore {
             || platform.is_adult()
             || matches!(
                 platform,
-                Platform::Kick | Platform::TikTok | Platform::Douyin
+                Platform::Kick
+                    | Platform::TikTok
+                    | Platform::Douyin
+                    | Platform::Facebook
+                    | Platform::Instagram
+                    | Platform::Bilibili
+                    | Platform::Soop
+                    | Platform::Bigo
+                    | Platform::Rumble
             );
-        let is_hls = stream.stream_url.contains(".m3u8");
+        let is_hls = stream.is_hls || stream.stream_url.contains(".m3u8");
         if self.preview_port == 0 || !should_relay_platform || !is_hls {
             return (stream.clone(), Vec::new(), false);
         }
 
-        let prefer_tls12 = platform.is_adult()
+        let prefer_http1 = platform.is_adult()
             || stream.stream_url.contains("mmcdn.com")
             || stream.stream_url.contains("doppiocdn.");
 
@@ -375,7 +401,7 @@ impl AppCore {
             stream.http_headers.clone(),
             proxy_owned.clone(),
             force_ipv4,
-            prefer_tls12,
+            prefer_http1,
         ) else {
             return (stream.clone(), Vec::new(), false);
         };
@@ -393,41 +419,62 @@ impl AppCore {
             self.preview_port, video_tok
         );
 
+        let mut audio_was_relayed = false;
         let audio_url = match &stream.audio_url {
-            Some(a_url) if a_url.contains(".m3u8") => {
-                if let Some(entry) = HlsRelayEntry::from_url_with_client(
-                    a_url,
-                    stream.audio_headers.clone(),
-                    proxy_owned,
-                    force_ipv4,
-                    shared_tls_profile,
-                    shared_client,
-                ) {
-                    let tok = Uuid::new_v4().to_string();
-                    {
-                        let mut map = self.hls_relays.write_unpoisoned();
-                        map.insert(tok.clone(), entry);
+            Some(a_url) => {
+                let a_lower = a_url.to_ascii_lowercase();
+                let audio_looks_hls = a_lower.contains(".m3u8")
+                    || (stream.is_hls
+                        && !a_lower.ends_with(".mp4")
+                        && !a_lower.ends_with(".m4a")
+                        && !a_lower.ends_with(".webm")
+                        && !a_lower.ends_with(".flv")
+                        && !a_lower.ends_with(".ts"));
+                if audio_looks_hls {
+                    if let Some(entry) = HlsRelayEntry::from_url_with_client(
+                        a_url,
+                        stream.audio_headers.clone(),
+                        proxy_owned,
+                        force_ipv4,
+                        shared_tls_profile,
+                        shared_client,
+                    ) {
+                        let tok = Uuid::new_v4().to_string();
+                        {
+                            let mut map = self.hls_relays.write_unpoisoned();
+                            map.insert(tok.clone(), entry);
+                        }
+                        tokens.push(tok.clone());
+                        audio_was_relayed = true;
+                        Some(format!(
+                            "http://127.0.0.1:{}/hls-relay/{}/playlist.m3u8",
+                            self.preview_port, tok
+                        ))
+                    } else {
+                        Some(a_url.clone())
                     }
-                    tokens.push(tok.clone());
-                    Some(format!(
-                        "http://127.0.0.1:{}/hls-relay/{}/playlist.m3u8",
-                        self.preview_port, tok
-                    ))
                 } else {
                     Some(a_url.clone())
                 }
             }
-            other => other.clone(),
+            None => None,
         };
 
         let relayed = ResolvedStream {
             stream_url: video_url,
             http_headers: HashMap::new(),
             audio_url,
-            audio_headers: HashMap::new(),
+            audio_headers: if audio_was_relayed {
+                HashMap::new()
+            } else {
+                stream.audio_headers.clone()
+            },
             resolution_label: stream.resolution_label.clone(),
             height: stream.height,
             skip_browser_cookies: stream.skip_browser_cookies,
+            is_hls: true,
+            is_dash_segments: false,
+            resolved_by_streamlink: stream.resolved_by_streamlink,
         };
         (relayed, tokens, true)
     }
@@ -454,13 +501,21 @@ impl AppCore {
         String,
     > {
         let ytdlp_opt = resolve_ytdlp_path(settings, &self.app_data_dir);
-        let transport = force_transport.unwrap_or_else(|| {
-            Self::choose_recording_transport(channel, stream, ytdlp_opt.is_some(), false)
-        });
-
         let platform_cfg = settings.platforms.get(&channel.platform);
         let effective_proxy = resolve_effective_proxy(settings, channel.platform);
         let proxy_ref = effective_proxy.as_deref();
+        let is_socks_proxy = proxy_ref
+            .map(|p| p.trim().to_ascii_lowercase().starts_with("socks"))
+            .unwrap_or(false);
+        let transport = force_transport.unwrap_or_else(|| {
+            Self::choose_recording_transport(
+                channel,
+                stream,
+                ytdlp_opt.is_some(),
+                false,
+                is_socks_proxy,
+            )
+        });
         let max_height = channel
             .resolution_override
             .unwrap_or(settings.default_resolution)
@@ -659,11 +714,29 @@ impl AppCore {
             return Err(msg);
         }
 
+        if self.is_shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("Ứng dụng đang tắt, không khởi chạy phiên ghi hình mới.".to_string());
+        }
+
         // Reserve concurrency slot atomically before spawning FFmpeg (TOCTOU fix)
         let reserved_slot = {
             let sessions = self.sessions.lock().await;
             let mut starting = self.starting_channels.lock().await;
             if sessions.contains_key(channel_id) || starting.contains(channel_id) {
+                let in_sessions = sessions.contains_key(channel_id);
+                drop(starting);
+                drop(sessions);
+                // Prevent channels from staying stuck in `Checking` when skipped transiently
+                self.update_channel_state(channel_id, |c| {
+                    if c.status == ChannelStatus::Checking {
+                        c.status = if in_sessions {
+                            ChannelStatus::Recording
+                        } else {
+                            ChannelStatus::Monitoring
+                        };
+                    }
+                });
+                self.emit_state(app);
                 return Ok(());
             }
             let active_total = (sessions.len() + starting.len()) as u32;
@@ -705,12 +778,16 @@ impl AppCore {
             };
 
             let session_id = Uuid::new_v4().to_string();
+            {
+                let mut ssid = self.starting_session_ids.lock().await;
+                ssid.insert(session_id.clone());
+            }
             let session_dir = PathBuf::from(&settings.save_dir)
                 .join(".tmp_sessions")
                 .join(&session_id);
             let provisional_part = current_ch.current_part.saturating_add(1);
 
-            match self
+            let res = match self
                 .spawn_session_pipeline(
                     &settings,
                     &current_ch,
@@ -730,114 +807,119 @@ impl AppCore {
                     feeder_stderr,
                     relay_tokens,
                 )) => {
-                    // Guard against channel deletion/disable while FFmpeg was spawning
-                    let still_enabled = {
-                        let map = self.channels.read_unpoisoned();
-                        map.get(channel_id).map(|c| c.enabled).unwrap_or(false)
-                    };
-                    if !still_enabled {
+                    // Guard against channel deletion/disable/pause or app shutdown while FFmpeg was spawning
+                    let still_allowed = !self
+                        .is_shutting_down
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        && {
+                            let map = self.channels.read_unpoisoned();
+                            map.get(channel_id)
+                                .map(|c| c.enabled && c.status != ChannelStatus::PausedByUser)
+                                .unwrap_or(false)
+                        };
+                    if !still_allowed {
                         graceful_stop_session_processes(child, stdin, feeder_child).await;
                         self.release_hls_relays(&relay_tokens);
                         let _ = tokio::fs::remove_dir_all(&session_dir).await;
-                        return Ok(());
-                    }
-
-                    let started_at = Utc::now();
-                    let recovery_meta = SessionRecoveryMeta {
-                        session_id: session_id.clone(),
-                        channel_id: channel_id.to_string(),
-                        channel_name: current_ch.display_name.clone(),
-                        platform: current_ch.platform,
-                        streamer_slug: current_ch.streamer_slug.clone(),
-                        part_number: provisional_part,
-                        started_at: started_at.to_rfc3339(),
-                        resolved_resolution: stream.resolution_label.clone(),
-                    };
-                    if let Err(err) = write_session_meta(&session_dir, &recovery_meta).await {
-                        crate::logger::warn(&format!(
-                            "Could not write session_meta.json for {}: {}",
-                            session_id, err
-                        ));
-                    }
-                    let active = ActiveSession {
-                        session_id: session_id.clone(),
-                        channel_id: channel_id.to_string(),
-                        session_dir,
-                        part_number: provisional_part,
-                        part_committed: false,
-                        started_at,
-                        resolved_resolution: stream.resolution_label.clone(),
-                        transport,
-                        stream_cache: stream.clone(),
-                        child: Some(child),
-                        feeder_child,
-                        stdin,
-                        recent_stderr,
-                        feeder_stderr,
-                        relay_tokens,
-                        stop_requested_by_user: false,
-                        grace_deadline: None,
-                        grace_reason: None,
-                        grace_target_status: None,
-                        consecutive_zero_byte_exits: 0,
-                        last_recorded_bytes: 0,
-                        last_progress_bytes: 0,
-                        last_progress_at: started_at,
-                        metrics_tracker: SessionMetricsTracker::default(),
-                        last_screenshot_attempt_at: None,
-                        last_screenshot_segment: None,
-                        last_relay_verify_at: None,
-                        offline_or_private_streak: 0,
-                    };
-                    {
-                        let mut lock = self.sessions.lock().await;
-                        lock.insert(channel_id.to_string(), active);
-                    }
-                    {
-                        let mut pa = self.pending_approvals.lock().await;
-                        pa.remove(channel_id);
-                    }
-                    {
-                        let mut ds = self.declined_offline_streak.lock().await;
-                        ds.remove(channel_id);
-                    }
-                    self.update_channel_state(channel_id, |c| {
-                        c.status = ChannelStatus::Recording;
-                        c.status_detail = Some(match transport {
-                            RecordingTransport::YtDlpPipe => {
-                                "Đang kết nối & ghi hình (yt-dlp pipe)".to_string()
-                            }
-                            _ => "Đang ghi hình".to_string(),
+                        Ok(())
+                    } else {
+                        let started_at = Utc::now();
+                        let recovery_meta = SessionRecoveryMeta {
+                            session_id: session_id.clone(),
+                            channel_id: channel_id.to_string(),
+                            channel_name: current_ch.display_name.clone(),
+                            platform: current_ch.platform,
+                            streamer_slug: current_ch.streamer_slug.clone(),
+                            part_number: provisional_part,
+                            started_at: started_at.to_rfc3339(),
+                            resolved_resolution: stream.resolution_label.clone(),
+                        };
+                        if let Err(err) = write_session_meta(&session_dir, &recovery_meta).await {
+                            crate::logger::warn(&format!(
+                                "Could not write session_meta.json for {}: {}",
+                                session_id, err
+                            ));
+                        }
+                        let active = ActiveSession {
+                            session_id: session_id.clone(),
+                            channel_id: channel_id.to_string(),
+                            session_dir,
+                            part_number: provisional_part,
+                            part_committed: false,
+                            started_at,
+                            resolved_resolution: stream.resolution_label.clone(),
+                            transport,
+                            stream_cache: stream.clone(),
+                            child: Some(child),
+                            feeder_child,
+                            stdin,
+                            recent_stderr,
+                            feeder_stderr,
+                            relay_tokens,
+                            stop_requested_by_user: false,
+                            grace_deadline: None,
+                            grace_reason: None,
+                            grace_target_status: None,
+                            consecutive_zero_byte_exits: 0,
+                            last_recorded_bytes: 0,
+                            last_progress_bytes: 0,
+                            last_progress_at: started_at,
+                            metrics_tracker: SessionMetricsTracker::default(),
+                            last_screenshot_attempt_at: None,
+                            last_screenshot_segment: None,
+                            last_relay_verify_at: None,
+                            offline_or_private_streak: 0,
+                        };
+                        {
+                            let mut lock = self.sessions.lock().await;
+                            lock.insert(channel_id.to_string(), active);
+                        }
+                        {
+                            let mut pa = self.pending_approvals.lock().await;
+                            pa.remove(channel_id);
+                        }
+                        {
+                            let mut ds = self.declined_offline_streak.lock().await;
+                            ds.remove(channel_id);
+                        }
+                        self.update_channel_state(channel_id, |c| {
+                            c.status = ChannelStatus::Recording;
+                            c.status_detail = Some(match transport {
+                                RecordingTransport::YtDlpPipe => {
+                                    "Đang kết nối & ghi hình (yt-dlp pipe)".to_string()
+                                }
+                                _ => "Đang ghi hình".to_string(),
+                            });
+                            c.active_session_id = Some(session_id.clone());
+                            c.recording_started_at = Some(started_at.to_rfc3339());
+                            c.live_detected_at = None;
+                            c.recorded_bytes = 0;
+                            c.recorded_duration_secs = 0;
+                            c.resolved_resolution = stream.resolution_label.clone();
+                            c.grace_until = None;
+                            c.last_checked_at = Some(now_str);
+                            c.last_screenshot_at = None;
+                            c.last_live_at = Some(started_at.to_rfc3339());
                         });
-                        c.active_session_id = Some(session_id.clone());
-                        c.recording_started_at = Some(started_at.to_rfc3339());
-                        c.live_detected_at = None;
-                        c.recorded_bytes = 0;
-                        c.recorded_duration_secs = 0;
-                        c.resolved_resolution = stream.resolution_label.clone();
-                        c.grace_until = None;
-                        c.last_checked_at = Some(now_str);
-                        c.last_screenshot_at = None;
-                        c.last_live_at = Some(started_at.to_rfc3339());
-                    });
-                    self.emit_state(app);
-                    self.sync_alert_window(app);
-                    crate::activity_log::record(
-                        crate::activity_log::ActivityLogInput::new(
-                            crate::activity_log::LogLevel::Info,
-                            crate::activity_log::LogCategory::Recording,
-                            "recording_started",
-                            format!(
-                                "Bắt đầu ghi hình Part #{} ({:?}, {})",
-                                provisional_part,
-                                transport,
-                                stream.resolution_label.as_deref().unwrap_or("gốc")
-                            ),
-                        )
-                        .channel(current_ch.id.clone(), current_ch.display_name.clone(), current_ch.platform.as_str())
-                        .session(session_id.clone()),
-                    );
-                    Ok(())
+                        self.emit_state(app);
+                        self.sync_alert_window(app);
+                        crate::activity_log::record(
+                            crate::activity_log::ActivityLogInput::new(
+                                crate::activity_log::LogLevel::Info,
+                                crate::activity_log::LogCategory::Recording,
+                                "recording_started",
+                                format!(
+                                    "Bắt đầu ghi hình Part #{} ({:?}, {})",
+                                    provisional_part,
+                                    transport,
+                                    stream.resolution_label.as_deref().unwrap_or("gốc")
+                                ),
+                            )
+                            .channel(current_ch.id.clone(), current_ch.display_name.clone(), current_ch.platform.as_str())
+                            .session(session_id.clone()),
+                        );
+                        Ok(())
+                    }
                 }
                 Err(err) => {
                     crate::activity_log::record(
@@ -862,7 +944,12 @@ impl AppCore {
                     }
                     Err(err)
                 }
+            };
+            {
+                let mut ssid = self.starting_session_ids.lock().await;
+                ssid.remove(&session_id);
             }
+            res
         }
         .await;
 
@@ -950,8 +1037,7 @@ impl AppCore {
                 )
                 .await;
             } else if let Some(mut feeder) = session.feeder_child.take() {
-                let _ = feeder.kill().await;
-                let _ = feeder.wait().await;
+                crate::tools::kill_process_tree(&mut feeder).await;
             }
             core.release_hls_relays(&session.relay_tokens);
 
@@ -962,7 +1048,7 @@ impl AppCore {
             let ffmpeg_opt = resolve_ffmpeg_path(&settings, &core.app_data_dir);
             let mut finalize_err_msg: Option<String> = None;
 
-            if let (Some(ffmpeg), Some(ch)) = (ffmpeg_opt, channel_snap) {
+            if let (Some(ffmpeg), Some(ch)) = (ffmpeg_opt, channel_snap.as_ref()) {
                 if core.finalize_semaphore.available_permits() == 0 {
                     let mut updated = false;
                     core.update_channel_state(&channel_id_owned, |c| {
@@ -1038,7 +1124,28 @@ impl AppCore {
                     finalize_err_msg = Some(err);
                 }
             } else {
-                let _ = tokio::fs::remove_dir_all(&session.session_dir).await;
+                let (_, _, seg_count) = get_session_metrics(&session.session_dir);
+                if seg_count == 0 && bytes_before == 0 {
+                    let _ = tokio::fs::remove_dir_all(&session.session_dir).await;
+                } else {
+                    let msg = "Chưa tìm thấy FFmpeg hoặc thông tin kênh để đóng gói MP4 (đã giữ file tạm để khôi phục)".to_string();
+                    crate::activity_log::record(
+                        crate::activity_log::ActivityLogInput::new(
+                            crate::activity_log::LogLevel::Error,
+                            crate::activity_log::LogCategory::Finalize,
+                            "finalize_skipped_keep_tmp",
+                            msg.clone(),
+                        )
+                        .channel_opt(
+                            channel_snap.as_ref().map(|c| c.id.clone()),
+                            channel_snap.as_ref().map(|c| c.display_name.clone()),
+                            channel_snap.as_ref().map(|c| c.platform.as_str().to_string()),
+                        )
+                        .session(session.session_id.clone())
+                        .error_code("FINALIZE_SKIPPED_KEEP_TMP"),
+                    );
+                    finalize_err_msg = Some(msg);
+                }
             }
 
             {
@@ -1241,7 +1348,7 @@ impl AppCore {
             inserted.push(entry);
         }
 
-        if inserted.len() > 1 {
+        if meta.channel_id != "recovered" && !inserted.is_empty() {
             let highest = meta.part_number.saturating_add((inserted.len() - 1) as u32);
             self.update_channel_state(&meta.channel_id, |ch| {
                 if highest > ch.current_part {
@@ -1300,6 +1407,10 @@ impl AppCore {
             let fin = self.finalizing_sessions.lock().await;
             active_session_ids.extend(fin.iter().cloned());
         }
+        {
+            let starting = self.starting_session_ids.lock().await;
+            active_session_ids.extend(starting.iter().cloned());
+        }
 
         let Ok(entries) = std::fs::read_dir(&tmp_root) else {
             return 0;
@@ -1333,6 +1444,12 @@ impl AppCore {
             {
                 let fin = self.finalizing_sessions.lock().await;
                 if fin.contains(&session_id) {
+                    continue;
+                }
+            }
+            {
+                let starting = self.starting_session_ids.lock().await;
+                if starting.contains(&session_id) {
                     continue;
                 }
             }
@@ -1444,6 +1561,10 @@ impl AppCore {
         {
             let fin = self.finalizing_sessions.lock().await;
             active_session_ids.extend(fin.iter().cloned());
+        }
+        {
+            let starting = self.starting_session_ids.lock().await;
+            active_session_ids.extend(starting.iter().cloned());
         }
         let export_active = self.editor_export_queue.has_active_work().await;
         let mem_channel_ids: HashSet<String> = {
@@ -1565,33 +1686,45 @@ impl AppCore {
     }
 
     pub async fn shutdown_all_recordings(&self) {
+        self.is_shutting_down
+            .store(true, std::sync::atomic::Ordering::Release);
         let drained: Vec<ActiveSession> = {
             let mut lock = self.sessions.lock().await;
             lock.drain().map(|(_, s)| s).collect()
         };
-        if drained.is_empty() {
-            return;
-        }
         let count = drained.len();
-        futures_util::future::join_all(drained.into_iter().map(|mut session| async move {
-            if let Some(child) = session.child.take() {
-                graceful_stop_session_processes(
-                    child,
-                    session.stdin.take(),
-                    session.feeder_child.take(),
-                )
-                .await;
-            } else if let Some(mut feeder) = session.feeder_child.take() {
-                let _ = feeder.kill().await;
-                let _ = feeder.wait().await;
+        if !drained.is_empty() {
+            futures_util::future::join_all(drained.into_iter().map(|mut session| async move {
+                if let Some(child) = session.child.take() {
+                    graceful_stop_session_processes(
+                        child,
+                        session.stdin.take(),
+                        session.feeder_child.take(),
+                    )
+                    .await;
+                } else if let Some(mut feeder) = session.feeder_child.take() {
+                    crate::tools::kill_process_tree(&mut feeder).await;
+                }
+                self.release_hls_relays(&session.relay_tokens);
+            }))
+            .await;
+        }
+        // Wait briefly for any in-flight spawns or finalizations to finish cleanly
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < wait_deadline {
+            let starting_empty = self.starting_channels.lock().await.is_empty();
+            let finalizing_empty = self.finalizing_sessions.lock().await.is_empty();
+            if starting_empty && finalizing_empty {
+                break;
             }
-            self.release_hls_relays(&session.relay_tokens);
-        }))
-        .await;
-        crate::logger::info(&format!(
-            "Gracefully stopped {} active recording(s) on app exit; remux deferred to next startup recovery.",
-            count
-        ));
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        if count > 0 {
+            crate::logger::info(&format!(
+                "Gracefully stopped {} active recording(s) on app exit; remux deferred to next startup recovery.",
+                count
+            ));
+        }
     }
 
     pub fn update_channel_state<F>(&self, channel_id: &str, f: F)
@@ -1729,6 +1862,17 @@ impl AppCore {
 
 pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
     tauri::async_runtime::spawn(async move {
+        // Wait briefly for startup orphan recovery so new recordings never race it
+        if !core
+            .recovery_completed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                core.recovery_done.notified(),
+            )
+            .await;
+        }
         let mut tick_counter: u64 = 0;
         loop {
             tokio::select! {
@@ -1739,9 +1883,11 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
 
             // 1. Check active sessions: process exit, stall watchdog, real-time relay 403/404 & live metrics
             const RECORDING_STALL_TIMEOUT_SECS: i64 = 40;
+            const RECORDING_INITIAL_STALL_TIMEOUT_SECS: i64 = 65;
             const RELAY_DENIED_TRIGGER_THRESHOLD: u32 = 3;
             let mut unexpected_exits: Vec<(String, String, Option<String>, Option<i32>)> = Vec::new();
             let mut fatal_zero_byte_exits: Vec<(String, String, Option<String>, Option<i32>)> = Vec::new();
+            let mut exited_feeders: Vec<tokio::process::Child> = Vec::new();
             let mut relay_verify_targets: Vec<(String, String)> = Vec::new();
             type StalledSessionItem = (
                 String,
@@ -1846,9 +1992,8 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                             Ok(Some(exit_status)) => {
                                 sess.child = None;
                                 sess.stdin = None;
-                                if let Some(mut feeder) = sess.feeder_child.take() {
-                                    let _ = feeder.kill().await;
-                                    let _ = feeder.wait().await;
+                                if let Some(feeder) = sess.feeder_child.take() {
+                                    exited_feeders.push(feeder);
                                 }
                                 if !sess.stop_requested_by_user {
                                     let exit_code = exit_status.code();
@@ -1884,53 +2029,49 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                             }
                             Ok(None) => {
                                 // Still running — check if FFmpeg stalled with zero new bytes
+                                let stall_limit = if sess.last_progress_bytes == 0 {
+                                    RECORDING_INITIAL_STALL_TIMEOUT_SECS
+                                } else {
+                                    RECORDING_STALL_TIMEOUT_SECS
+                                };
                                 if !sess.stop_requested_by_user
-                                    && (now - sess.last_progress_at).num_seconds()
-                                        >= RECORDING_STALL_TIMEOUT_SECS
+                                    && (now - sess.last_progress_at).num_seconds() >= stall_limit
                                 {
-                                    if let Some(hung_child) = sess.child.take() {
+                                    let ff_err = summarize_session_stderr(
+                                        &sess.recent_stderr,
+                                        &sess.feeder_stderr,
+                                    );
+                                    if bytes == 0 {
+                                        sess.consecutive_zero_byte_exits =
+                                            sess.consecutive_zero_byte_exits.saturating_add(1);
+                                    }
+                                    if bytes == 0 && sess.consecutive_zero_byte_exits >= 3 {
+                                        // Leave child/stdin/feeder inside `sess` so `enqueue_finalize_session`
+                                        // stops them cleanly BEFORE releasing relays and touching `session_dir`.
+                                        fatal_zero_byte_exits.push((
+                                            cid.clone(),
+                                            sess.session_id.clone(),
+                                            ff_err,
+                                            None,
+                                        ));
+                                    } else if let Some(hung_child) = sess.child.take() {
                                         let hung_stdin = sess.stdin.take();
                                         let hung_feeder = sess.feeder_child.take();
-                                        let ff_err = summarize_session_stderr(
-                                            &sess.recent_stderr,
-                                            &sess.feeder_stderr,
-                                        );
-                                        if bytes == 0 {
-                                            sess.consecutive_zero_byte_exits =
-                                                sess.consecutive_zero_byte_exits.saturating_add(1);
+                                        if sess.grace_deadline.is_none() {
+                                            sess.grace_deadline =
+                                                Some(now + Duration::seconds(grace_secs as i64));
                                         }
-                                        if bytes == 0 && sess.consecutive_zero_byte_exits >= 3 {
-                                            fatal_zero_byte_exits.push((
-                                                cid.clone(),
-                                                sess.session_id.clone(),
-                                                ff_err,
-                                                None,
-                                            ));
-                                            tauri::async_runtime::spawn(async move {
-                                                graceful_stop_session_processes(
-                                                    hung_child,
-                                                    hung_stdin,
-                                                    hung_feeder,
-                                                )
-                                                .await;
-                                            });
-                                        } else {
-                                            if sess.grace_deadline.is_none() {
-                                                sess.grace_deadline =
-                                                    Some(now + Duration::seconds(grace_secs as i64));
-                                            }
-                                            sess.grace_reason = ff_err
-                                                .clone()
-                                                .or_else(|| Some("Luồng bị đứng".to_string()));
-                                            stalled_sessions.push((
-                                                cid.clone(),
-                                                sess.session_id.clone(),
-                                                hung_child,
-                                                hung_stdin,
-                                                hung_feeder,
-                                                ff_err,
-                                            ));
-                                        }
+                                        sess.grace_reason = ff_err
+                                            .clone()
+                                            .or_else(|| Some("Luồng bị đứng".to_string()));
+                                        stalled_sessions.push((
+                                            cid.clone(),
+                                            sess.session_id.clone(),
+                                            hung_child,
+                                            hung_stdin,
+                                            hung_feeder,
+                                            ff_err,
+                                        ));
                                     }
                                 } else if !sess.stop_requested_by_user {
                                     // Real-time HLS relay 403/404 signal -> fast room-status check (~3-4s)
@@ -2043,6 +2184,12 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                     if ch.status == ChannelStatus::Recording {
                         ch.status_detail = Some("Đang ghi hình".to_string());
                     }
+                });
+            }
+
+            for mut feeder in exited_feeders {
+                tauri::async_runtime::spawn(async move {
+                    crate::tools::kill_process_tree(&mut feeder).await;
                 });
             }
 
@@ -2474,6 +2621,7 @@ async fn verify_active_recording_on_relay_denied_inner(
         let force_ipv4 = settings.force_ipv4;
         let ytdlp_path = resolve_ytdlp_path(&settings, &core.app_data_dir);
         let streamlink_path = resolve_streamlink_path(&settings, &core.app_data_dir);
+        let ffmpeg_path = resolve_ffmpeg_path(&settings, &core.app_data_dir);
         let cap = ch_ref
             .resolution_override
             .unwrap_or(settings.default_resolution)
@@ -2495,6 +2643,7 @@ async fn verify_active_recording_on_relay_denied_inner(
             match probe_channel_skip_fast_precheck(
                 ytdlp_path.as_deref(),
                 streamlink_path.as_deref(),
+                ffmpeg_path.as_deref(),
                 &ch_cloned,
                 cap,
                 platform_cfg.as_ref(),
@@ -2643,8 +2792,7 @@ async fn verify_active_recording_on_relay_denied_inner(
                     if let Some(child_proc) = child {
                         graceful_stop_session_processes(child_proc, stdin, feeder).await;
                     } else if let Some(mut feeder_proc) = feeder {
-                        let _ = feeder_proc.kill().await;
-                        let _ = feeder_proc.wait().await;
+                        crate::tools::kill_process_tree(&mut feeder_proc).await;
                     }
                 }
             }
@@ -2701,8 +2849,7 @@ async fn verify_active_recording_on_relay_denied_inner(
                 if let Some(child) = child_opt {
                     graceful_stop_session_processes(child, stdin_opt, feeder_opt).await;
                 } else if let Some(mut feeder) = feeder_opt {
-                    let _ = feeder.kill().await;
-                    let _ = feeder.wait().await;
+                    crate::tools::kill_process_tree(&mut feeder).await;
                 }
                 core.schedule_immediate_poll(channel_id).await;
             }
@@ -2711,7 +2858,43 @@ async fn verify_active_recording_on_relay_denied_inner(
     }
 }
 
+struct PollingGuard {
+    set: Arc<Mutex<HashSet<String>>>,
+    channel_id: String,
+}
+
+impl Drop for PollingGuard {
+    fn drop(&mut self) {
+        let cid = self.channel_id.clone();
+        let removed_sync = match self.set.try_lock() {
+            Ok(mut guard) => {
+                guard.remove(&cid);
+                true
+            }
+            Err(_) => false,
+        };
+        if !removed_sync {
+            let set = Arc::clone(&self.set);
+            tauri::async_runtime::spawn(async move {
+                let mut guard = set.lock().await;
+                guard.remove(&cid);
+            });
+        }
+    }
+}
+
 async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: String) {
+    {
+        let mut in_flight = core.polling_in_flight.lock().await;
+        if !in_flight.insert(channel_id.clone()) {
+            return;
+        }
+    }
+    let _polling_guard = PollingGuard {
+        set: Arc::clone(&core.polling_in_flight),
+        channel_id: channel_id.clone(),
+    };
+
     let settings = core.settings.read_unpoisoned().clone();
     let ch = {
         let map = core.channels.read_unpoisoned();
@@ -2823,6 +3006,7 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
         probe_channel_skip_fast_precheck(
             ytdlp_path.as_deref(),
             streamlink_path.as_deref(),
+            Some(&ffmpeg_path),
             &ch,
             cap,
             platform_cfg.as_ref(),
@@ -2870,21 +3054,35 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                     return;
                 }
 
-                // Reconnect into SAME session directory; if 0 bytes recorded so far, switch transport automatically!
+                // Reconnect into SAME session directory; if 0 bytes recorded so far (or repeated relay failures), switch transport automatically!
                 let session_info_opt = {
                     let lock = core.sessions.lock().await;
-                    lock.get(&channel_id)
-                        .map(|s| (s.session_dir.clone(), s.transport, s.last_recorded_bytes))
+                    lock.get(&channel_id).map(|s| {
+                        (
+                            s.session_id.clone(),
+                            s.session_dir.clone(),
+                            s.transport,
+                            s.last_recorded_bytes,
+                            s.consecutive_zero_byte_exits,
+                        )
+                    })
                 };
-                if let Some((session_dir, prev_transport, prev_bytes)) = session_info_opt {
-                    let forced_transport = if prev_bytes == 0 {
+                if let Some((
+                    expected_session_id,
+                    session_dir,
+                    prev_transport,
+                    prev_bytes,
+                    zero_byte_exits,
+                )) = session_info_opt
+                {
+                    let forced_transport = if prev_bytes == 0 || (prev_transport == RecordingTransport::HlsRelay && zero_byte_exits >= 2) {
                         match prev_transport {
                             RecordingTransport::YtDlpPipe => {
                                 crate::logger::warn(&format!(
                                     "Switching transport [{}] YtDlpPipe -> HlsRelay after 0-byte exit",
                                     current_ch.display_name
                                 ));
-                                Some(if stream.stream_url.contains(".m3u8") {
+                                Some(if stream.is_hls || stream.stream_url.contains(".m3u8") {
                                     RecordingTransport::HlsRelay
                                 } else {
                                     RecordingTransport::DirectFfmpeg
@@ -2893,6 +3091,7 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                             RecordingTransport::HlsRelay | RecordingTransport::DirectFfmpeg
                                 if ytdlp_path.is_some()
                                     && stream.audio_url.is_none()
+                                    && !stream.resolved_by_streamlink
                                     && current_ch.platform != Platform::DirectStream
                                     && current_ch.engine_override
                                         != Some(EnginePreference::DirectFfmpeg)
@@ -2931,43 +3130,56 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                             feeder_stderr,
                             new_relay_tokens,
                         )) => {
+                            let dir_for_metrics = session_dir.clone();
+                            let (cur_bytes, _, _) = tokio::task::spawn_blocking(move || {
+                                get_session_metrics(&dir_for_metrics)
+                            })
+                            .await
+                            .unwrap_or((prev_bytes, 0, 0));
+
                             let attach_res = {
                                 let mut lock = core.sessions.lock().await;
                                 if let Some(sess) = lock.get_mut(&channel_id) {
-                                    let prev = std::mem::replace(
-                                        &mut sess.relay_tokens,
-                                        new_relay_tokens,
-                                    );
-                                    sess.transport = new_transport;
-                                    sess.stream_cache = stream.clone();
-                                    sess.child = Some(child);
-                                    sess.feeder_child = feeder_child;
-                                    sess.stdin = stdin;
-                                    sess.recent_stderr = recent_stderr;
-                                    sess.feeder_stderr = feeder_stderr;
-                                    sess.grace_reason = None;
-                                    sess.grace_target_status = None;
-                                    sess.offline_or_private_streak = 0;
-                                    sess.last_relay_verify_at = None;
-                                    sess.metrics_tracker.last_full_scan_at = None;
-                                    let (cur_bytes, _, _) = get_session_metrics(&sess.session_dir);
-                                    sess.last_recorded_bytes = cur_bytes;
-                                    sess.last_progress_bytes = cur_bytes;
-                                    sess.last_progress_at = Utc::now();
-                                    if sess.resolved_resolution.is_none() {
-                                        sess.resolved_resolution = stream.resolution_label.clone();
+                                    if sess.session_id == expected_session_id && sess.child.is_none()
+                                    {
+                                        let prev = std::mem::replace(
+                                            &mut sess.relay_tokens,
+                                            new_relay_tokens,
+                                        );
+                                        sess.transport = new_transport;
+                                        sess.stream_cache = stream.clone();
+                                        sess.child = Some(child);
+                                        sess.feeder_child = feeder_child;
+                                        sess.stdin = stdin;
+                                        sess.recent_stderr = recent_stderr;
+                                        sess.feeder_stderr = feeder_stderr;
+                                        sess.grace_deadline = None;
+                                        sess.grace_reason = None;
+                                        sess.grace_target_status = None;
+                                        sess.offline_or_private_streak = 0;
+                                        sess.last_relay_verify_at = None;
+                                        sess.metrics_tracker.last_full_scan_at = None;
+                                        sess.last_recorded_bytes = cur_bytes;
+                                        sess.last_progress_bytes = cur_bytes;
+                                        sess.last_progress_at = Utc::now();
+                                        if sess.resolved_resolution.is_none() {
+                                            sess.resolved_resolution =
+                                                stream.resolution_label.clone();
+                                        }
+                                        let updated_meta = SessionRecoveryMeta {
+                                            session_id: sess.session_id.clone(),
+                                            channel_id: sess.channel_id.clone(),
+                                            channel_name: current_ch.display_name.clone(),
+                                            platform: current_ch.platform,
+                                            streamer_slug: current_ch.streamer_slug.clone(),
+                                            part_number: sess.part_number,
+                                            started_at: sess.started_at.to_rfc3339(),
+                                            resolved_resolution: sess.resolved_resolution.clone(),
+                                        };
+                                        Ok((prev, sess.session_dir.clone(), updated_meta))
+                                    } else {
+                                        Err((new_relay_tokens, child, stdin, feeder_child))
                                     }
-                                    let updated_meta = SessionRecoveryMeta {
-                                        session_id: sess.session_id.clone(),
-                                        channel_id: sess.channel_id.clone(),
-                                        channel_name: current_ch.display_name.clone(),
-                                        platform: current_ch.platform,
-                                        streamer_slug: current_ch.streamer_slug.clone(),
-                                        part_number: sess.part_number,
-                                        started_at: sess.started_at.to_rfc3339(),
-                                        resolved_resolution: sess.resolved_resolution.clone(),
-                                    };
-                                    Ok((prev, sess.session_dir.clone(), updated_meta))
                                 } else {
                                     Err((new_relay_tokens, child, stdin, feeder_child))
                                 }
@@ -3369,7 +3581,8 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
             );
             {
                 let mut np = core.next_poll_at.lock().await;
-                np.insert(channel_id.clone(), Utc::now() + Duration::seconds(300));
+                let backoff_secs = if was_grace { 20 } else { 300 };
+                np.insert(channel_id.clone(), Utc::now() + Duration::seconds(backoff_secs));
             }
             if !was_grace && !is_pending_now && !is_declined_now {
                 core.update_channel_state(&channel_id, |c| {
@@ -3403,7 +3616,8 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
             );
             {
                 let mut np = core.next_poll_at.lock().await;
-                np.insert(channel_id.clone(), Utc::now() + Duration::seconds(300));
+                let backoff_secs = if was_grace { 20 } else { 300 };
+                np.insert(channel_id.clone(), Utc::now() + Duration::seconds(backoff_secs));
             }
             if !was_grace && !is_pending_now && !is_declined_now {
                 core.update_channel_state(&channel_id, |c| {
@@ -3437,7 +3651,8 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
             );
             {
                 let mut np = core.next_poll_at.lock().await;
-                np.insert(channel_id.clone(), Utc::now() + Duration::seconds(300));
+                let backoff_secs = if was_grace { 20 } else { 300 };
+                np.insert(channel_id.clone(), Utc::now() + Duration::seconds(backoff_secs));
             }
             if !was_grace && !is_pending_now && !is_declined_now {
                 core.update_channel_state(&channel_id, |c| {
@@ -3571,5 +3786,59 @@ mod tests {
             true,
             ChannelStatus::DeclinedLive
         )));
+    }
+
+    #[test]
+    fn choose_recording_transport_routes_dash_and_socks_non_hls_to_ytdlp_pipe() {
+        let mut ch = sample_channel(true, ChannelStatus::Monitoring);
+        ch.platform = Platform::YouTube;
+        ch.url = "https://www.youtube.com/@demo/live".into();
+
+        let dash_stream = ResolvedStream {
+            stream_url: "https://manifest.example.com/video.mpd".into(),
+            http_headers: HashMap::new(),
+            audio_url: None,
+            audio_headers: HashMap::new(),
+            resolution_label: Some("1080p".into()),
+            height: Some(1080),
+            skip_browser_cookies: false,
+            is_hls: false,
+            is_dash_segments: true,
+            resolved_by_streamlink: false,
+        };
+        assert_eq!(
+            AppCore::choose_recording_transport(&ch, &dash_stream, true, false, false),
+            RecordingTransport::YtDlpPipe
+        );
+
+        let flv_stream = ResolvedStream {
+            stream_url: "https://pull.example.com/live/room.flv".into(),
+            http_headers: HashMap::new(),
+            audio_url: None,
+            audio_headers: HashMap::new(),
+            resolution_label: Some("720p".into()),
+            height: Some(720),
+            skip_browser_cookies: false,
+            is_hls: false,
+            is_dash_segments: false,
+            resolved_by_streamlink: false,
+        };
+        assert_eq!(
+            AppCore::choose_recording_transport(&ch, &flv_stream, true, false, true),
+            RecordingTransport::YtDlpPipe
+        );
+        assert_eq!(
+            AppCore::choose_recording_transport(&ch, &flv_stream, true, false, false),
+            RecordingTransport::DirectFfmpeg
+        );
+
+        let sl_stream = ResolvedStream {
+            resolved_by_streamlink: true,
+            ..flv_stream
+        };
+        assert_eq!(
+            AppCore::choose_recording_transport(&ch, &sl_stream, true, false, true),
+            RecordingTransport::DirectFfmpeg
+        );
     }
 }

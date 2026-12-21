@@ -697,6 +697,7 @@ pub async fn approve_channel_recording(
 
     let ytdlp_path = resolve_ytdlp_path(&settings, &core.app_data_dir);
     let streamlink_path = resolve_streamlink_path(&settings, &core.app_data_dir);
+    let ffmpeg_path = resolve_ffmpeg_path(&settings, &core.app_data_dir);
     let cap = ch
         .resolution_override
         .unwrap_or(settings.default_resolution)
@@ -707,6 +708,7 @@ pub async fn approve_channel_recording(
     let probe = probe_channel(
         ytdlp_path.as_deref(),
         streamlink_path.as_deref(),
+        ffmpeg_path.as_deref(),
         &ch,
         cap,
         platform_cfg.as_ref(),
@@ -1259,6 +1261,104 @@ pub async fn get_editor_video_encoders(
     Ok(detect_available_video_encoders(&ffmpeg_path).await)
 }
 
+#[tauri::command]
+pub async fn get_cached_editor_analysis(
+    core: State<'_, Arc<AppCore>>,
+    file_path: String,
+) -> Result<Option<crate::editor_analysis::VideoAnalysisResult>, String> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let app_data_dir = core.app_data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::editor_analysis::try_load_cached_analysis(&app_data_dir, &path)
+    })
+    .await
+    .map_err(|e| format!("Lỗi đọc cache phân tích: {}", e))?;
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn analyze_editor_media(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+    file_path: String,
+    force_rescan: Option<bool>,
+) -> Result<crate::editor_analysis::VideoAnalysisResult, String> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return Err("Đường dẫn video không hợp lệ.".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_file() {
+        return Err(format!("Không tìm thấy file video: {}", trimmed));
+    }
+
+    let settings = core.settings.read_unpoisoned().clone();
+    let ffmpeg_path = resolve_ffmpeg_path(&settings, &core.app_data_dir)
+        .ok_or_else(|| "Chưa tìm thấy FFmpeg trên hệ thống.".to_string())?;
+
+    let key = crate::library_sync::normalize_path_key(&path);
+    let scan_id = uuid::Uuid::new_v4().to_string();
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    {
+        let mut cancels = core.editor_analysis_cancels.lock().await;
+        if let Some((_, prev_tx)) = cancels.insert(key.clone(), (scan_id.clone(), tx)) {
+            let _ = prev_tx.send(true);
+        }
+    }
+
+    let result = crate::editor_analysis::analyze_video_file(
+        Some(&app),
+        &ffmpeg_path,
+        &core.app_data_dir,
+        &path,
+        force_rescan.unwrap_or(false),
+        rx,
+    )
+    .await;
+
+    {
+        let mut cancels = core.editor_analysis_cancels.lock().await;
+        if cancels
+            .get(&key)
+            .map(|(active_id, _)| active_id == &scan_id)
+            .unwrap_or(false)
+        {
+            cancels.remove(&key);
+        }
+    }
+
+    result
+}
+
+#[tauri::command]
+pub async fn cancel_editor_analysis(
+    core: State<'_, Arc<AppCore>>,
+    file_path: Option<String>,
+) -> Result<(), String> {
+    let mut cancels = core.editor_analysis_cancels.lock().await;
+    match file_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(fp) => {
+            let key = crate::library_sync::normalize_path_key(Path::new(fp));
+            if let Some((_, tx)) = cancels.remove(&key) {
+                let _ = tx.send(true);
+            }
+        }
+        None => {
+            for (_, (_, tx)) in cancels.drain() {
+                let _ = tx.send(true);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn emit_export_queue(app: &AppHandle, jobs: &[EditorExportQueueJob]) {
     let _ = app.emit("editor-export-queue-updated", jobs);
 }
@@ -1360,31 +1460,52 @@ async fn execute_deferred_source_deletes(
             if let Ok(Some(rec)) = core.db.get_recording(rid) {
                 matched_tracked_path = Some(rec.file_path);
             }
-            if seen_rec_ids.insert(rid.clone()) {
-                let _ = core.db.delete_recording(rid);
-                remove_recording_thumbnail(core, rid).await;
-            }
         }
-        let p_norm = item.file_path.trim().to_lowercase();
-        if !p_norm.is_empty()
-            && p_norm != item.output_path.trim().to_lowercase()
-            && seen_paths.insert(p_norm)
-        {
-            let p = Path::new(&item.file_path);
-            let is_tracked_match = matched_tracked_path
-                .as_deref()
-                .map(|tp| tp.trim().eq_ignore_ascii_case(item.file_path.trim()))
-                .unwrap_or(false);
-            let is_safe_save_dir_video =
-                is_path_within_dir(p, save_dir_path) && is_allowed_video_extension(p);
-            if !is_tracked_match && !is_safe_save_dir_video {
-                continue;
+        let p_norm = crate::library_sync::normalize_path_key(Path::new(&item.file_path));
+        let out_norm = crate::library_sync::normalize_path_key(out_check);
+        if p_norm.is_empty() || p_norm == out_norm || !seen_paths.insert(p_norm.clone()) {
+            continue;
+        }
+
+        let p = Path::new(&item.file_path);
+        let is_tracked_match = matched_tracked_path
+            .as_deref()
+            .map(|tp| crate::library_sync::normalize_path_key(Path::new(tp)) == p_norm)
+            .unwrap_or(false);
+        let is_safe_save_dir_video =
+            is_path_within_dir(p, save_dir_path) && is_allowed_video_extension(p);
+        if !is_tracked_match && !is_safe_save_dir_video {
+            continue;
+        }
+
+        remove_proxy_for_source(save_dir, p).await;
+        let removed_ok = if p.is_file() {
+            match tokio::fs::remove_file(p).await {
+                Ok(()) => true,
+                Err(e) => {
+                    crate::logger::warn(&format!(
+                        "Could not remove source file '{}' after export (keeping DB row): {}",
+                        p.display(),
+                        e
+                    ));
+                    false
+                }
             }
-            remove_proxy_for_source(save_dir, p).await;
-            if p.is_file() && tokio::fs::remove_file(p).await.is_ok() {
+        } else {
+            true
+        };
+
+        if removed_ok {
+            if p_norm != out_norm {
                 *deleted_counts_by_owner
                     .entry(item.owner_job_id)
                     .or_insert(0) += 1;
+            }
+            if let Some(ref rid) = item.recording_id {
+                if seen_rec_ids.insert(rid.clone()) {
+                    let _ = core.db.delete_recording(rid);
+                    remove_recording_thumbnail(core, rid).await;
+                }
             }
         }
     }
@@ -1649,18 +1770,36 @@ pub async fn export_edited_video(
     }
 
     if request.delete_sources_after && result.file_size_bytes > 0 {
-        let deletes: Vec<DeferredSourceDelete> = request
-            .clips
-            .iter()
-            .map(|c| DeferredSourceDelete {
-                owner_job_id: "direct".to_string(),
-                output_path: result.output_path.clone(),
-                file_path: c.file_path.clone(),
-                recording_id: c.recording_id.clone(),
-            })
-            .collect();
-        let counts = execute_deferred_source_deletes(core.inner(), &settings.save_dir, deletes).await;
-        result.deleted_sources = counts.values().sum();
+        if request.add_to_library && result.recording.is_none() {
+            crate::logger::warn(
+                "Skipping delete_sources_after on direct export because add_to_library DB insert failed.",
+            );
+        } else {
+            let mut deletes: Vec<DeferredSourceDelete> = Vec::new();
+            for c in &request.clips {
+                if core
+                    .editor_export_queue
+                    .active_source_lock_for_path(Path::new(&c.file_path))
+                    .await
+                    .is_some()
+                {
+                    crate::logger::warn(&format!(
+                        "Skipping delete_sources_after for '{}' because it is locked by export queue.",
+                        c.file_path
+                    ));
+                    continue;
+                }
+                deletes.push(DeferredSourceDelete {
+                    owner_job_id: "direct".to_string(),
+                    output_path: result.output_path.clone(),
+                    file_path: c.file_path.clone(),
+                    recording_id: c.recording_id.clone(),
+                });
+            }
+            let counts =
+                execute_deferred_source_deletes(core.inner(), &settings.save_dir, deletes).await;
+            result.deleted_sources = counts.values().sum();
+        }
     }
 
     core.refresh_engine_status().await;
@@ -2513,5 +2652,116 @@ pub async fn delete_recordings_bulk(
         deleted_count,
         freed_bytes,
         errors,
+    })
+}
+
+async fn collect_uninstall_blockers(
+    core: &Arc<AppCore>,
+) -> crate::uninstaller::UninstallActiveBlocker {
+    let active_recordings = core.active_session_count().await;
+    let finalizing_sessions = core.finalizing_session_count().await;
+    let starting_recordings = core.starting_channels.lock().await.len();
+    let active_editor_export = core.editor_export_queue.has_active_work().await;
+    let active_analysis = !core.editor_analysis_cancels.lock().await.is_empty();
+    crate::uninstaller::UninstallActiveBlocker {
+        active_recordings,
+        finalizing_sessions,
+        starting_recordings,
+        active_editor_export,
+        active_analysis,
+    }
+}
+
+async fn compute_uninstall_bundle(
+    app: &AppHandle,
+    core: &Arc<AppCore>,
+) -> Result<
+    (
+        crate::uninstaller::UninstallPreviewReport,
+        crate::uninstaller::UninstallScriptConfig,
+    ),
+    String,
+> {
+    let blockers = collect_uninstall_blockers(core).await;
+    let save_dir = core.settings.read_unpoisoned().save_dir.clone();
+    let channel_count = core.channels.read_unpoisoned().len();
+    let app_data_dir = core.app_data_dir.clone();
+    let default_video_dir = app.path().video_dir().ok().map(|p| p.join("StreamVault"));
+    let current_exe_path = std::env::current_exe()
+        .map_err(|e| format!("Không xác định được đường dẫn file thực thi: {}", e))?;
+
+    tokio::task::spawn_blocking(move || {
+        crate::uninstaller::build_uninstall_preview(
+            &app_data_dir,
+            &save_dir,
+            default_video_dir.as_deref(),
+            &current_exe_path,
+            blockers,
+            channel_count,
+        )
+    })
+    .await
+    .map_err(|e| format!("Lỗi quét thông tin gỡ cài đặt: {}", e))
+}
+
+#[tauri::command]
+pub async fn get_uninstall_preview(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+) -> Result<crate::uninstaller::UninstallPreviewReport, String> {
+    let (report, _) = compute_uninstall_bundle(&app, core.inner()).await?;
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn execute_full_uninstall(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+    confirmation: String,
+) -> Result<crate::uninstaller::UninstallLaunchResult, String> {
+    if !confirmation.trim().eq_ignore_ascii_case("XOA") {
+        return Err("Vui lòng nhập đúng \"XOA\" để xác nhận xóa StreamVault.".to_string());
+    }
+
+    let (report, script_cfg) = compute_uninstall_bundle(&app, core.inner()).await?;
+    if !report.can_proceed {
+        return Err(report.blocker_message.unwrap_or_else(|| {
+            "Vui lòng dừng toàn bộ phiên ghi hình và tác vụ xuất video trước khi xóa StreamVault."
+                .to_string()
+        }));
+    }
+
+    // Freeze monitoring immediately so no new recording or job starts before exit.
+    core.is_shutting_down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    {
+        let mut settings = core.settings.write_unpoisoned();
+        settings.global_monitoring_paused = true;
+    }
+
+    let _ = crate::tools::set_windows_autostart(false);
+
+    crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+        crate::activity_log::LogLevel::Warn,
+        LogCategory::System,
+        "full_uninstall_start",
+        format!(
+            "Bắt đầu gỡ bỏ hoàn toàn StreamVault (installKind={:?})",
+            report.install_kind
+        ),
+    ));
+
+    crate::uninstaller::spawn_detached_cleanup_script(&script_cfg)?;
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        app_handle.exit(0);
+    });
+
+    Ok(crate::uninstaller::UninstallLaunchResult {
+        install_kind: report.install_kind,
+        scheduled: true,
+        message: "StreamVault sẽ đóng lại và tự động xóa sạch dữ liệu liên quan.".to_string(),
     })
 }

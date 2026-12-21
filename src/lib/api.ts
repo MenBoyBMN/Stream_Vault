@@ -4,6 +4,7 @@ import {
   createMockChannel,
   getMockActivityLogSummary,
   getMockActivityLogTrace,
+  getMockCachedEditorAnalysis,
   getMockChannelGroups,
   getMockEditorExportQueue,
   getMockEditorMedia,
@@ -14,7 +15,9 @@ import {
   getMockPlatforms,
   getMockRecordings,
   getMockState,
+  getMockUninstallPreview,
   isBrowserDevPreview,
+  mockAnalyzeEditorMedia,
   mockCancelEditorExportJob,
   mockCleanJunk,
   mockClearActivityLogs,
@@ -23,6 +26,7 @@ import {
   mockDeleteNote,
   mockDeleteRecordingsBulk,
   mockEnqueueEditorExport,
+  mockExecuteFullUninstall,
   mockExportActivityLogsToFile,
   mockExportChannelsBundle,
   mockImportChannelsBundle,
@@ -51,6 +55,7 @@ import type {
   ChannelImportResult,
   CleanJunkRequest,
   CleanJunkResult,
+  EditorAnalysisProgress,
   EditorExportProgress,
   EditorExportQueueJob,
   EditorExportRequest,
@@ -58,6 +63,7 @@ import type {
   EditorImageInfo,
   EditorMediaInfo,
   EditorProxyInfo,
+  VideoAnalysisResult,
   EnginePreference,
   EngineStatus,
   ExportActivityLogsRequest,
@@ -74,6 +80,8 @@ import type {
   ResolutionCap,
   SaveQuickNoteRequest,
   SharedChannelGroup,
+  UninstallLaunchResult,
+  UninstallPreviewReport,
 } from "../types";
 
 export const api = {
@@ -258,6 +266,48 @@ export const api = {
     isBrowserDevPreview()
       ? getMockEditorVideoEncoders()
       : invoke<AvailableVideoEncoder[]>("get_editor_video_encoders"),
+
+  getCachedEditorAnalysis: (filePath: string) =>
+    isBrowserDevPreview()
+      ? getMockCachedEditorAnalysis(filePath)
+      : invoke<VideoAnalysisResult | null>("get_cached_editor_analysis", {
+          filePath,
+        }),
+
+  analyzeEditorMedia: (filePath: string, forceRescan = false) =>
+    isBrowserDevPreview()
+      ? mockAnalyzeEditorMedia(filePath)
+      : invoke<VideoAnalysisResult>("analyze_editor_media", {
+          filePath,
+          forceRescan,
+        }),
+
+  cancelEditorAnalysis: (filePath?: string) =>
+    isBrowserDevPreview()
+      ? Promise.resolve()
+      : invoke<void>("cancel_editor_analysis", {
+          filePath: filePath ?? null,
+        }),
+
+  editorAnalysisSpriteUrl: (
+    previewPort: number,
+    cacheKey: string,
+    fileName: string
+  ) =>
+    previewPort > 0
+      ? `http://127.0.0.1:${previewPort}/editor-analysis/${encodeURIComponent(
+          cacheKey
+        )}/${encodeURIComponent(fileName)}`
+      : null,
+
+  onEditorAnalysisProgress: (
+    cb: (progress: EditorAnalysisProgress) => void
+  ): Promise<UnlistenFn> =>
+    isBrowserDevPreview()
+      ? Promise.resolve(() => {})
+      : listen<EditorAnalysisProgress>("editor-analysis-progress", (e) =>
+          cb(e.payload)
+        ),
 
   enqueueEditorExport: (request: EditorExportRequest) =>
     isBrowserDevPreview()
@@ -507,5 +557,19 @@ export const api = {
       : invoke<BulkDeleteRecordingsResult>("delete_recordings_bulk", {
           ids,
           deleteFiles,
+        }),
+
+  getUninstallPreview: async (): Promise<UninstallPreviewReport> =>
+    isBrowserDevPreview()
+      ? getMockUninstallPreview()
+      : invoke<UninstallPreviewReport>("get_uninstall_preview"),
+
+  executeFullUninstall: async (
+    confirmation: string
+  ): Promise<UninstallLaunchResult> =>
+    isBrowserDevPreview()
+      ? mockExecuteFullUninstall(confirmation)
+      : invoke<UninstallLaunchResult>("execute_full_uninstall", {
+          confirmation,
         }),
 };

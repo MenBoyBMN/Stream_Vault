@@ -135,6 +135,80 @@ export interface EditorProxyInfo {
   filePath: string;
 }
 
+export interface SpriteSheetInfo {
+  fileName: string;
+  cols: number;
+  rows: number;
+  thumbWidth: number;
+  thumbHeight: number;
+  frameCount: number;
+}
+
+export interface VideoAnalysisResult {
+  schemaVersion: number;
+  cacheKey: string;
+  filePath: string;
+  durationSecs: number;
+  sampleIntervalSecs: number;
+  sampleCount: number;
+  motionScores: number[];
+  sceneChangeScores: number[];
+  freezeFlags: boolean[];
+  audioDb: number[];
+  waveformPeaks: number[];
+  personScores: number[] | null;
+  sprites: SpriteSheetInfo[];
+  hasAudio: boolean;
+  fromCache: boolean;
+  analyzedAt: string;
+}
+
+export interface EditorAnalysisProgress {
+  filePath: string;
+  cacheKey: string;
+  percent: number;
+  stage: string;
+  statusText: string;
+}
+
+export type SmartCutPresetId = "safe" | "balanced" | "aggressive";
+
+export type DeadReason = "freeze" | "lowMotion" | "silence" | "noPerson";
+
+export interface SmartCutOptions {
+  cutFreeze: boolean;
+  cutLowMotion: boolean;
+  cutSilence: boolean;
+  silenceRequiresLowMotion: boolean;
+  lowMotionThreshold: number;
+  silenceDbThreshold: number;
+  minDeadSecs: number;
+  paddingSecs: number;
+  minKeepGapSecs: number;
+}
+
+export interface DeadRegion {
+  id: string;
+  startSecs: number;
+  endSecs: number;
+  reasons: DeadReason[];
+  avgMotion: number;
+  avgAudioDb: number;
+}
+
+export interface StoryboardBlock {
+  id: string;
+  startSecs: number;
+  endSecs: number;
+  durationSecs: number;
+  selectedToKeep: boolean;
+  autoDeadReasons: DeadReason[];
+  sampleIndices: number[];
+  repSampleIdx: number;
+  avgMotion: number;
+  avgAudioDb: number;
+}
+
 export interface TrimSegment {
   startSecs: number;
   endSecs: number;
@@ -595,4 +669,43 @@ export interface BulkDeleteRecordingsResult {
   deletedCount: number;
   freedBytes: number;
   errors: string[];
+}
+
+export type InstallKind = "nsis" | "portable" | "devBuild";
+
+export interface UninstallItem {
+  id: string;
+  label: string;
+  path: string;
+  totalBytes: number;
+  exists: boolean;
+  kind: string;
+}
+
+export interface UninstallActiveBlocker {
+  activeRecordings: number;
+  finalizingSessions: number;
+  startingRecordings: number;
+  activeEditorExport: boolean;
+  activeAnalysis: boolean;
+}
+
+export interface UninstallPreviewReport {
+  installKind: InstallKind;
+  currentExePath: string;
+  uninstallerPath: string | null;
+  removeItems: UninstallItem[];
+  keepItems: UninstallItem[];
+  totalRemoveBytes: number;
+  blockers: UninstallActiveBlocker;
+  canProceed: boolean;
+  blockerMessage: string | null;
+  channelCount: number;
+  videoDirsChecked: string[];
+}
+
+export interface UninstallLaunchResult {
+  installKind: InstallKind;
+  scheduled: boolean;
+  message: string;
 }

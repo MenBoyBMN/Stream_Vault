@@ -55,11 +55,11 @@ pub fn read_session_meta(session_dir: &Path) -> Option<SessionRecoveryMeta> {
     serde_json::from_str(&raw).ok()
 }
 
-/// Returns non-empty `seg_XXXXX.ts` segments sorted by ascending segment number.
-pub fn collect_non_empty_segments(session_dir: &Path) -> Vec<(u32, PathBuf, u64)> {
-    let Ok(entries) = std::fs::read_dir(session_dir) else {
-        return Vec::new();
-    };
+/// Returns non-empty `seg_XXXXX.ts` segments sorted by ascending segment number,
+/// surfacing `read_dir` I/O errors so callers never delete a session on transient failures.
+pub fn try_collect_non_empty_segments(session_dir: &Path) -> Result<Vec<(u32, PathBuf, u64)>, String> {
+    let entries = std::fs::read_dir(session_dir)
+        .map_err(|e| format!("Không đọc được thư mục phiên tạm {}: {}", session_dir.display(), e))?;
     let mut segments: Vec<(u32, PathBuf, u64)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -79,7 +79,12 @@ pub fn collect_non_empty_segments(session_dir: &Path) -> Vec<(u32, PathBuf, u64)
         }
     }
     segments.sort_by_key(|(num, _, _)| *num);
-    segments
+    Ok(segments)
+}
+
+/// Returns non-empty `seg_XXXXX.ts` segments sorted by ascending segment number.
+pub fn collect_non_empty_segments(session_dir: &Path) -> Vec<(u32, PathBuf, u64)> {
+    try_collect_non_empty_segments(session_dir).unwrap_or_default()
 }
 
 /// Infers earliest and latest segment timestamps for legacy sessions lacking `session_meta.json`.
@@ -234,12 +239,19 @@ pub fn find_latest_segment_fast(
     highest_hint: Option<u32>,
 ) -> Option<(String, PathBuf)> {
     if let Some(hint) = highest_hint {
-        for candidate_num in [hint.saturating_add(1), hint, hint.saturating_sub(1)] {
-            let name = format!("seg_{:05}.ts", candidate_num);
-            let path = session_dir.join(&name);
-            if let Ok(meta) = std::fs::metadata(&path) {
-                if meta.is_file() && meta.len() > 0 {
-                    return Some((name, path));
+        // If `hint + 2` exists, the writer jumped ahead; fall back to full scan for the true frontier.
+        let jump_path = session_dir.join(format!("seg_{:05}.ts", hint.saturating_add(2)));
+        let jumped = std::fs::metadata(&jump_path)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false);
+        if !jumped {
+            for candidate_num in [hint.saturating_add(1), hint, hint.saturating_sub(1)] {
+                let name = format!("seg_{:05}.ts", candidate_num);
+                let path = session_dir.join(&name);
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    if meta.is_file() && meta.len() > 0 {
+                        return Some((name, path));
+                    }
                 }
             }
         }
@@ -258,6 +270,13 @@ pub fn find_latest_segment(session_dir: &Path) -> Option<(String, PathBuf)> {
             .and_then(|s| s.strip_suffix(".ts"))
         {
             if let Ok(num) = num_str.parse::<u32>() {
+                let is_valid = entry
+                    .metadata()
+                    .map(|m| m.is_file() && m.len() > 0)
+                    .unwrap_or(false);
+                if !is_valid {
+                    continue;
+                }
                 let replace = match &best {
                     Some((best_num, _, _)) => num > *best_num,
                     None => true,
@@ -343,8 +362,16 @@ pub fn count_existing_segments(session_dir: &Path) -> u32 {
             .and_then(|s| s.strip_suffix(".ts"))
         {
             if let Ok(num) = num_str.parse::<u32>() {
-                if num + 1 > max_plus_one {
-                    max_plus_one = num + 1;
+                let is_file = entry
+                    .metadata()
+                    .map(|m| m.is_file())
+                    .unwrap_or(false);
+                if !is_file {
+                    continue;
+                }
+                let next = num.saturating_add(1);
+                if next > max_plus_one {
+                    max_plus_one = next;
                 }
             }
         }
@@ -402,7 +429,7 @@ pub fn update_session_metrics_incremental(
 
     let periodic_rescan_due = tracker
         .last_full_scan_at
-        .map(|t| (now - t).num_seconds() >= 45)
+        .map(|t| (now - t).num_seconds() >= 15)
         .unwrap_or(true);
 
     if needs_initial_scan || (!advanced && periodic_rescan_due) {
@@ -455,7 +482,9 @@ pub fn read_playlist_duration_secs(session_dir: &Path) -> u64 {
             if let Some(rest) = line.strip_prefix("#EXTINF:") {
                 if let Some(dur_str) = rest.split(',').next() {
                     if let Ok(d) = dur_str.trim().parse::<f64>() {
-                        duration_secs_f64 += d;
+                        if d.is_finite() && d > 0.0 {
+                            duration_secs_f64 += d;
+                        }
                     }
                 }
             }
@@ -469,25 +498,44 @@ fn push_input_args(
     url: &str,
     headers: &std::collections::HashMap<String, String>,
     proxy_url: Option<&str>,
+    is_hls: bool,
+    is_dual_input: bool,
 ) {
+    let is_relay = url.contains("/hls-relay/");
+    let probe_window = if is_relay || is_dual_input {
+        "4000000"
+    } else {
+        "5000000"
+    };
     args.extend([
         "-fflags".to_string(),
         "+genpts+discardcorrupt".to_string(),
         "-err_detect".to_string(),
         "ignore_err".to_string(),
         "-analyzeduration".to_string(),
-        "2000000".to_string(),
+        probe_window.to_string(),
         "-probesize".to_string(),
-        "2000000".to_string(),
+        probe_window.to_string(),
     ]);
 
-    let is_http = url.starts_with("http://") || url.starts_with("https://");
+    let lower_url = url.to_ascii_lowercase();
+    let is_http = lower_url.starts_with("http://") || lower_url.starts_with("https://");
+    let is_rtsp = lower_url.starts_with("rtsp://") || lower_url.starts_with("rtsps://");
+    let is_rtmp = lower_url.starts_with("rtmp://") || lower_url.starts_with("rtmps://");
+
     if is_http {
+        let is_hls_input = is_relay || is_hls || lower_url.contains(".m3u8");
         args.extend([
             "-reconnect".to_string(),
             "1".to_string(),
-            "-reconnect_streamed".to_string(),
-            "1".to_string(),
+        ]);
+        if !is_hls_input {
+            args.extend([
+                "-reconnect_streamed".to_string(),
+                "1".to_string(),
+            ]);
+        }
+        args.extend([
             "-reconnect_on_network_error".to_string(),
             "1".to_string(),
             "-reconnect_on_http_error".to_string(),
@@ -497,7 +545,7 @@ fn push_input_args(
             "-rw_timeout".to_string(),
             "25000000".to_string(),
         ]);
-        if url.contains("/hls-relay/") {
+        if is_hls_input {
             args.extend([
                 "-allowed_extensions".to_string(),
                 "ALL".to_string(),
@@ -506,15 +554,14 @@ fn push_input_args(
                 "-max_reload".to_string(),
                 "8".to_string(),
                 "-live_start_index".to_string(),
-                "-1".to_string(),
+                "-3".to_string(),
             ]);
-        } else if url.contains(".m3u8") {
-            args.extend(["-live_start_index".to_string(), "-1".to_string()]);
         }
 
         if let Some(proxy) = proxy_url {
             let p = proxy.trim();
-            if !p.is_empty() {
+            let p_lower = p.to_ascii_lowercase();
+            if p_lower.starts_with("http://") || p_lower.starts_with("https://") {
                 args.push("-http_proxy".to_string());
                 args.push(p.to_string());
             }
@@ -525,6 +572,13 @@ fn push_input_args(
             for (k, v) in headers {
                 let ck = k.replace(['\r', '\n'], "");
                 let cv = v.replace(['\r', '\n'], "");
+                let lower_k = ck.to_ascii_lowercase();
+                if matches!(
+                    lower_k.as_str(),
+                    "host" | "accept-encoding" | "connection" | "content-length" | "transfer-encoding"
+                ) {
+                    continue;
+                }
                 if !ck.is_empty() {
                     header_lines.push_str(&format!("{}: {}\r\n", ck, cv));
                 }
@@ -534,6 +588,15 @@ fn push_input_args(
                 args.push(header_lines);
             }
         }
+    } else if is_rtsp {
+        args.extend([
+            "-rtsp_transport".to_string(),
+            "tcp".to_string(),
+            "-timeout".to_string(),
+            "25000000".to_string(),
+        ]);
+    } else if is_rtmp {
+        args.extend(["-rw_timeout".to_string(), "25000000".to_string()]);
     }
 
     args.push("-i".to_string());
@@ -589,7 +652,8 @@ pub fn build_ffmpeg_hls_args(
         "-nostats".to_string(),
     ];
 
-    if stream.audio_url.is_some() {
+    let is_dual_input = stream.audio_url.is_some();
+    if is_dual_input {
         // Keep shared live broadcast timestamps (-copyts) WITHOUT -start_at_zero.
         // Because Input #1 (audio) opens after probing Input #0 (video), its live window
         // typically starts 1.5–3.7s later; -start_at_zero shifts each input independently
@@ -597,10 +661,32 @@ pub fn build_ffmpeg_hls_args(
         args.push("-copyts".to_string());
     }
 
-    push_input_args(&mut args, &stream.stream_url, &stream.http_headers, proxy_url);
+    push_input_args(
+        &mut args,
+        &stream.stream_url,
+        &stream.http_headers,
+        proxy_url,
+        stream.is_hls,
+        is_dual_input,
+    );
 
     if let Some(ref audio_url) = stream.audio_url {
-        push_input_args(&mut args, audio_url, &stream.audio_headers, proxy_url);
+        let a_lower = audio_url.to_ascii_lowercase();
+        let audio_is_hls = a_lower.contains(".m3u8")
+            || (stream.is_hls
+                && !a_lower.ends_with(".mp4")
+                && !a_lower.ends_with(".m4a")
+                && !a_lower.ends_with(".webm")
+                && !a_lower.ends_with(".flv")
+                && !a_lower.ends_with(".ts"));
+        push_input_args(
+            &mut args,
+            audio_url,
+            &stream.audio_headers,
+            proxy_url,
+            audio_is_hls,
+            true,
+        );
         args.extend([
             "-map".to_string(),
             "0:v:0".to_string(),
@@ -638,6 +724,10 @@ pub fn build_ffmpeg_pipe_hls_args(session_dir: &Path, next_segment_number: u32) 
         "10000000".to_string(),
         "-i".to_string(),
         "pipe:0".to_string(),
+        "-map".to_string(),
+        "0:v:0?".to_string(),
+        "-map".to_string(),
+        "0:a:0?".to_string(),
     ];
     push_hls_output_args(&mut args, session_dir, next_segment_number);
     args
@@ -667,7 +757,7 @@ fn spawn_stderr_collector(
                     crate::logger::warn(&format!("[{}] {}", label, trimmed));
                 }
                 if let Ok(mut guard) = buf.lock() {
-                    if guard.len() >= 12 {
+                    if guard.len() >= 48 {
                         guard.remove(0);
                     }
                     guard.push(trimmed.to_string());
@@ -710,6 +800,9 @@ pub async fn start_or_resume_ffmpeg_monitored(
         .map_err(|e| format!("Không tạo được thư mục phiên tạm: {}", e))?;
 
     let next_seg = count_existing_segments(session_dir);
+    if next_seg == 0 {
+        let _ = tokio::fs::remove_file(session_dir.join("index.m3u8")).await;
+    }
     let args = build_ffmpeg_hls_args(stream, session_dir, next_seg, proxy_url);
     let cmd_preview = crate::activity_log::format_command_preview(
         &ffmpeg_path.to_string_lossy(),
@@ -784,12 +877,14 @@ pub async fn start_or_resume_ytdlp_pipe_monitored(
         .map_err(|e| format!("Không tạo được thư mục phiên tạm: {}", e))?;
 
     let format_spec = build_ytdlp_format_spec(max_height, true);
+    let is_rumble_channel = platform == Platform::Rumble && {
+        let lower_url = channel_url.to_ascii_lowercase();
+        lower_url.contains("/c/") || lower_url.contains("/user/")
+    };
     let mut yt_args = vec![
-        "--no-playlist".to_string(),
         "--no-part".to_string(),
         "--no-progress".to_string(),
         "--newline".to_string(),
-        "--no-warnings".to_string(),
         "--downloader".to_string(),
         "native".to_string(),
         "--hls-use-mpegts".to_string(),
@@ -804,6 +899,9 @@ pub async fn start_or_resume_ytdlp_pipe_monitored(
         "-f".to_string(),
         format_spec,
     ];
+    if !is_rumble_channel {
+        yt_args.insert(0, "--no-playlist".to_string());
+    }
 
     let (net_args, _) = build_ytdlp_common_network_args(
         platform,
@@ -814,6 +912,12 @@ pub async fn start_or_resume_ytdlp_pipe_monitored(
         !skip_browser_cookies,
     );
     yt_args.extend(net_args);
+    if is_rumble_channel {
+        yt_args.push("--playlist-end".to_string());
+        yt_args.push("5".to_string());
+        yt_args.push("--match-filter".to_string());
+        yt_args.push("is_live".to_string());
+    }
     yt_args.push("-o".to_string());
     yt_args.push("-".to_string());
     yt_args.push("--".to_string());
@@ -856,6 +960,9 @@ pub async fn start_or_resume_ytdlp_pipe_monitored(
     let feeder_stderr = spawn_stderr_collector(ytdlp_child.stderr.take(), "ytdlp-pipe");
 
     let next_seg = count_existing_segments(session_dir);
+    if next_seg == 0 {
+        let _ = tokio::fs::remove_file(session_dir.join("index.m3u8")).await;
+    }
     let ff_args = build_ffmpeg_pipe_hls_args(session_dir, next_seg);
     let ff_cmd_preview = crate::activity_log::format_command_preview(
         &ffmpeg_path.to_string_lossy(),
@@ -873,8 +980,7 @@ pub async fn start_or_resume_ytdlp_pipe_monitored(
     let mut ffmpeg_child = match ff_cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            let _ = ytdlp_child.kill().await;
-            let _ = ytdlp_child.wait().await;
+            crate::tools::kill_process_tree(&mut ytdlp_child).await;
             let msg = format!("Không khởi chạy được FFmpeg pipe: {}", e);
             crate::activity_log::record(
                 crate::activity_log::ActivityLogInput::new(
@@ -905,7 +1011,14 @@ pub async fn start_or_resume_ytdlp_pipe_monitored(
     let recent_stderr = spawn_stderr_collector(ffmpeg_child.stderr.take(), "ffmpeg-pipe");
 
     tokio::spawn(async move {
-        let _ = tokio::io::copy(&mut ytdlp_stdout, &mut ffmpeg_stdin).await;
+        if let Err(e) = tokio::io::copy(&mut ytdlp_stdout, &mut ffmpeg_stdin).await {
+            if !matches!(
+                e.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::UnexpectedEof
+            ) {
+                crate::logger::warn(&format!("[ytdlp-pipe] relay copy error: {}", e));
+            }
+        }
         let _ = ffmpeg_stdin.shutdown().await;
     });
 
@@ -937,8 +1050,7 @@ pub async fn graceful_stop_ffmpeg(
     match tokio::time::timeout(std::time::Duration::from_secs(6), child.wait()).await {
         Ok(_) => {}
         Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            crate::tools::kill_process_tree(&mut child).await;
         }
     }
 }
@@ -949,14 +1061,14 @@ pub async fn graceful_stop_session_processes(
     feeder_child: Option<tokio::process::Child>,
 ) {
     if let Some(mut feeder) = feeder_child {
-        let _ = feeder.kill().await;
-        let _ = feeder.wait().await;
+        // Kill the yt-dlp process tree first so its stdout closes cleanly, allowing the
+        // relay task to hit EOF and flush/shutdown FFmpeg's stdin before exiting.
+        crate::tools::kill_process_tree(&mut feeder).await;
         drop(stdin);
         match tokio::time::timeout(std::time::Duration::from_secs(6), child.wait()).await {
             Ok(_) => {}
             Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                crate::tools::kill_process_tree(&mut child).await;
             }
         }
     } else {
@@ -969,6 +1081,9 @@ struct SegmentSignature {
     vcodec: String,
     width: u32,
     height: u32,
+    pix_fmt: Option<String>,
+    profile: Option<String>,
+    sar: Option<String>,
     acodec: Option<String>,
     sample_rate: Option<u32>,
     audio_channels: Option<u32>,
@@ -983,7 +1098,24 @@ impl SegmentSignature {
     }
 
     fn video_compatible_with(&self, other: &Self) -> bool {
-        self.vcodec == other.vcodec && self.width == other.width && self.height == other.height
+        let opt_eq = |a: &Option<String>, b: &Option<String>| -> bool {
+            match (a.as_deref(), b.as_deref()) {
+                (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+                _ => true,
+            }
+        };
+        let norm_sar = |s: &Option<String>| -> Option<String> {
+            match s.as_deref().map(str::trim) {
+                None | Some("") | Some("0:1") | Some("1:1") => None,
+                Some(v) => Some(v.to_string()),
+            }
+        };
+        self.vcodec == other.vcodec
+            && self.width == other.width
+            && self.height == other.height
+            && opt_eq(&self.pix_fmt, &other.pix_fmt)
+            && opt_eq(&self.profile, &other.profile)
+            && opt_eq(&norm_sar(&self.sar), &norm_sar(&other.sar))
     }
 
     fn has_complete_audio(&self) -> bool {
@@ -1079,6 +1211,9 @@ async fn probe_segment_signature(ffmpeg_path: &Path, seg_path: &Path) -> Option<
                         let mut vcodec = None;
                         let mut width = 0u32;
                         let mut height = 0u32;
+                        let mut pix_fmt = None;
+                        let mut profile = None;
+                        let mut sar = None;
                         let mut acodec = None;
                         let mut sample_rate = None;
                         let mut audio_channels = None;
@@ -1093,6 +1228,18 @@ async fn probe_segment_signature(ffmpeg_path: &Path, seg_path: &Path) -> Option<
                                 width = s.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
                                 height =
                                     s.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+                                pix_fmt = s
+                                    .get("pix_fmt")
+                                    .and_then(Value::as_str)
+                                    .map(|x| x.to_ascii_lowercase());
+                                profile = s
+                                    .get("profile")
+                                    .and_then(Value::as_str)
+                                    .map(|x| x.to_ascii_lowercase());
+                                sar = s
+                                    .get("sample_aspect_ratio")
+                                    .and_then(Value::as_str)
+                                    .map(|x| x.to_string());
                             } else if ctype == "audio" && acodec.is_none() {
                                 acodec = s
                                     .get("codec_name")
@@ -1115,6 +1262,9 @@ async fn probe_segment_signature(ffmpeg_path: &Path, seg_path: &Path) -> Option<
                                     vcodec: vc,
                                     width,
                                     height,
+                                    pix_fmt,
+                                    profile,
+                                    sar,
                                     acodec,
                                     sample_rate,
                                     audio_channels,
@@ -1140,6 +1290,9 @@ async fn probe_segment_signature(ffmpeg_path: &Path, seg_path: &Path) -> Option<
             .to_ascii_lowercase(),
         width: info.width,
         height: info.height,
+        pix_fmt: info.pix_fmt,
+        profile: None,
+        sar: info.sar,
         acodec: if info.has_audio {
             info.acodec.or_else(|| Some("aac".to_string()))
         } else {
@@ -1156,6 +1309,7 @@ fn parse_playlist_discontinuity_runs(
 ) -> Vec<Vec<PathBuf>> {
     let mut runs: Vec<Vec<PathBuf>> = Vec::new();
     let mut current: Vec<PathBuf> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for line in playlist_content.lines() {
         let trimmed = line.trim();
@@ -1175,7 +1329,7 @@ fn parse_playlist_discontinuity_runs(
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| trimmed.to_string());
-        if seg_name.starts_with("seg_") && seg_name.ends_with(".ts") {
+        if seg_name.starts_with("seg_") && seg_name.ends_with(".ts") && seen.insert(seg_name.clone()) {
             let p = session_dir.join(&seg_name);
             if let Ok(meta) = std::fs::metadata(&p) {
                 if meta.is_file() && meta.len() >= 188 {
@@ -1201,6 +1355,7 @@ struct SegmentGroup {
     runs: Vec<ValidatedRun>,
     has_audio: bool,
     has_aac: bool,
+    is_hevc: bool,
     target_sample_rate: u32,
     target_audio_channels: u32,
 }
@@ -1394,20 +1549,30 @@ async fn validate_and_group_segments(
             let has_audio = runs.iter().any(|r| r.has_audio)
                 || sig.as_ref().map(|s| s.acodec.is_some()).unwrap_or(false);
             let has_aac = sig.as_ref().map(|s| s.has_aac_audio()).unwrap_or(has_audio);
+            let is_hevc = sig
+                .as_ref()
+                .map(|s| matches!(s.vcodec.as_str(), "hevc" | "h265"))
+                .unwrap_or(false);
             let target_sample_rate = sig
                 .as_ref()
                 .and_then(|s| s.sample_rate)
                 .filter(|&sr| (8000..=96000).contains(&sr))
+                .map(|sr| if sr < 32000 { 48000 } else { sr })
                 .unwrap_or(48000);
             let target_audio_channels = sig
                 .as_ref()
                 .and_then(|s| s.audio_channels)
-                .map(|c| c.clamp(1, 2))
+                .map(|c| match c {
+                    1 => 1,
+                    6 => 6,
+                    _ => 2,
+                })
                 .unwrap_or(2);
             SegmentGroup {
                 runs,
                 has_audio,
                 has_aac,
+                is_hevc,
                 target_sample_rate,
                 target_audio_channels,
             }
@@ -1485,9 +1650,11 @@ pub async fn rename_with_windows_retry(src: &Path, dst: &Path) -> Result<(), std
     }
 }
 
-async fn verify_output_media(
+async fn verify_output_media_with_expectations(
     ffmpeg_path: &Path,
     media_path: &Path,
+    expected_has_audio: bool,
+    expected_min_duration_secs: Option<f64>,
 ) -> Result<crate::editor::ProbedMedia, String> {
     let meta = tokio::fs::metadata(media_path)
         .await
@@ -1502,11 +1669,25 @@ async fn verify_output_media(
     let info = crate::editor::probe_media_file(ffmpeg_path, media_path)
         .await
         .map_err(|e| format!("probe thất bại: {}", e))?;
+    if info.used_fallback_defaults && resolve_ffprobe_path_from_ffmpeg(ffmpeg_path).is_some() {
+        return Err("ffprobe không đọc được file đầu ra (từ chối thông số mặc định)".to_string());
+    }
     if info.width == 0 || info.height == 0 || info.duration_secs <= 0.05 {
         return Err(format!(
             "metadata media không hợp lệ ({}x{}, {:.2}s)",
             info.width, info.height, info.duration_secs
         ));
+    }
+    if expected_has_audio && !info.has_audio {
+        return Err("file đầu ra bị mất âm thanh so với nguồn gốc".to_string());
+    }
+    if let Some(min_expected) = expected_min_duration_secs {
+        if min_expected >= 20.0 && info.duration_secs < min_expected * 0.50 {
+            return Err(format!(
+                "file đầu ra bị cắt cụt bất thường ({:.1}s / kỳ vọng ~{:.1}s)",
+                info.duration_secs, min_expected
+            ));
+        }
     }
 
     let decode_timeout_secs = if meta.len() > 10 * 1024 * 1024 * 1024 {
@@ -1555,6 +1736,14 @@ async fn verify_output_media(
     }
 }
 
+#[cfg(test)]
+async fn verify_output_media(
+    ffmpeg_path: &Path,
+    media_path: &Path,
+) -> Result<crate::editor::ProbedMedia, String> {
+    verify_output_media_with_expectations(ffmpeg_path, media_path, false, None).await
+}
+
 fn format_remux_stderr_tail(buf: &Arc<StdMutex<Vec<String>>>) -> String {
     let Ok(guard) = buf.lock() else {
         return String::new();
@@ -1586,6 +1775,10 @@ struct RemuxOptions {
     target_audio_channels: u32,
     pad_trailing_audio: bool,
     synthesize_silent_audio: bool,
+    is_hevc: bool,
+    video_track_timescale: Option<u32>,
+    expected_has_audio: bool,
+    expected_min_duration_secs: Option<f64>,
 }
 
 impl Default for RemuxOptions {
@@ -1597,6 +1790,10 @@ impl Default for RemuxOptions {
             target_audio_channels: 2,
             pad_trailing_audio: false,
             synthesize_silent_audio: false,
+            is_hevc: false,
+            video_track_timescale: None,
+            expected_has_audio: false,
+            expected_min_duration_secs: None,
         }
     }
 }
@@ -1662,13 +1859,17 @@ async fn run_ffmpeg_remux_input(
     }
 
     let sample_rate = options.target_sample_rate.clamp(8000, 96000);
-    let audio_channels = options.target_audio_channels.clamp(1, 2);
+    let audio_channels = match options.target_audio_channels {
+        1 => 1,
+        6 => 6,
+        _ => 2,
+    };
 
     if options.synthesize_silent_audio {
-        let ch_layout = if audio_channels == 1 {
-            "mono"
-        } else {
-            "stereo"
+        let ch_layout = match audio_channels {
+            1 => "mono",
+            6 => "5.1",
+            _ => "stereo",
         };
         cmd.args([
             "-f",
@@ -1683,8 +1884,9 @@ async fn run_ffmpeg_remux_input(
 
     if let Some(trim_secs) = options.leading_trim_secs {
         if trim_secs.is_finite() && trim_secs > 0.15 && trim_secs <= 15.0 {
-            // Output-side -ss trims leading audio-only overhang so video & audio both start at ~0.0s.
-            cmd.args(["-ss", &format!("{:.3}", trim_secs)]);
+            // Back off by 20ms so rounding never overshoots video's first keyframe when copying video.
+            let safe_trim = (trim_secs - 0.020).max(0.0);
+            cmd.args(["-ss", &format!("{:.3}", safe_trim)]);
         }
     }
 
@@ -1752,6 +1954,12 @@ async fn run_ffmpeg_remux_input(
     if is_mp4 {
         if !options.synthesize_silent_audio && audio_mode == RemuxAudioMode::CopyWithAdtsBsf {
             cmd.args(["-bsf:a", "aac_adtstoasc"]);
+        }
+        if options.is_hevc {
+            cmd.args(["-tag:v", "hvc1"]);
+        }
+        if let Some(ts) = options.video_track_timescale {
+            cmd.args(["-video_track_timescale", &ts.to_string()]);
         }
         if use_faststart {
             cmd.args(["-movflags", "+faststart"]);
@@ -1878,8 +2086,7 @@ async fn run_ffmpeg_remux_input(
                 let total_secs = started_at.elapsed().as_secs();
 
                 if idle_secs >= REMUX_IDLE_TIMEOUT_SECS {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    crate::tools::kill_process_tree(&mut child).await;
                     let _ = tokio::time::timeout(std::time::Duration::from_secs(1), stderr_task).await;
                     stdout_task.abort();
                     let _ = tokio::fs::remove_file(output_path).await;
@@ -1899,8 +2106,7 @@ async fn run_ffmpeg_remux_input(
                 }
 
                 if total_secs >= max_cap_secs {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    crate::tools::kill_process_tree(&mut child).await;
                     let _ = tokio::time::timeout(std::time::Duration::from_secs(1), stderr_task).await;
                     stdout_task.abort();
                     let _ = tokio::fs::remove_file(output_path).await;
@@ -1962,7 +2168,14 @@ async fn run_ffmpeg_remux_input(
         ));
     }
 
-    match verify_output_media(ffmpeg_path, output_path).await {
+    match verify_output_media_with_expectations(
+        ffmpeg_path,
+        output_path,
+        options.expected_has_audio,
+        options.expected_min_duration_secs,
+    )
+    .await
+    {
         Ok(probed) => Ok((true, stderr_tail, Some(probed))),
         Err(verify_err) => {
             let _ = tokio::fs::remove_file(output_path).await;
@@ -2059,7 +2272,7 @@ pub async fn finalize_session_to_mp4_with_guard(
     output_mp4_path: &Path,
     mut write_guard: Option<&mut crate::library_sync::ActiveWriteGuard>,
 ) -> Result<Vec<FinalizedMedia>, String> {
-    let segments = collect_non_empty_segments(session_dir);
+    let segments = try_collect_non_empty_segments(session_dir)?;
     if segments.is_empty() {
         let _ = tokio::fs::remove_dir_all(session_dir).await;
         return Ok(Vec::new());
@@ -2074,6 +2287,20 @@ pub async fn finalize_session_to_mp4_with_guard(
     let (groups, segment_durations) =
         validate_and_group_segments(ffmpeg_path, session_dir, &segments).await;
     if groups.is_empty() {
+        if resolve_ffprobe_path_from_ffmpeg(ffmpeg_path).is_none() {
+            return Err(
+                "Không tìm thấy ffprobe để xác minh các phân đoạn tạm (đã giữ nguyên file tạm)."
+                    .to_string(),
+            );
+        }
+        // Only remove if segments exist yet ffprobe confirmed none are valid; keep if any file is large
+        let has_substantial_file = segments.iter().any(|(_, _, sz)| *sz >= 64 * 1024);
+        if has_substantial_file {
+            return Err(
+                "Không xác minh được phân đoạn video hợp lệ dù dữ liệu tạm còn lớn (đã giữ nguyên file tạm để khôi phục)."
+                    .to_string(),
+            );
+        }
         let _ = tokio::fs::remove_dir_all(session_dir).await;
         return Ok(Vec::new());
     }
@@ -2133,6 +2360,15 @@ pub async fn finalize_session_to_mp4_with_guard(
         let mut err = String::new();
         let mut probed_opt: Option<crate::editor::ProbedMedia> = None;
 
+        let group_expected_dur_secs: f64 = group_files
+            .iter()
+            .filter_map(|p| {
+                let name = p.file_name()?.to_string_lossy().to_string();
+                segment_durations.get(&name).copied()
+            })
+            .sum();
+        let group_min_dur_opt = (group_expected_dur_secs >= 20.0).then_some(group_expected_dur_secs);
+
         // Multi-run path: normalize each discontinuity run individually (independent PTS reset,
         // leading trim, trailing apad/-shortest, or silent audio synthesis if a run lacked audio)
         // then stitch with stream-copy concat so discontinuities never corrupt A/V sync.
@@ -2165,6 +2401,14 @@ pub async fn finalize_session_to_mp4_with_guard(
                     .iter()
                     .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
                     .sum();
+                let run_expected_dur_secs: f64 = run
+                    .files
+                    .iter()
+                    .filter_map(|p| {
+                        let name = p.file_name()?.to_string_lossy().to_string();
+                        segment_durations.get(&name).copied()
+                    })
+                    .sum();
                 let leading_trim = if run.has_audio {
                     match run.files.first() {
                         Some(first) => probe_run_leading_video_delay_secs(ffmpeg_path, first).await,
@@ -2181,6 +2425,11 @@ pub async fn finalize_session_to_mp4_with_guard(
                     target_audio_channels: group.target_audio_channels,
                     pad_trailing_audio: group.has_audio && run.has_audio,
                     synthesize_silent_audio: synthesize_silent,
+                    is_hevc: group.is_hevc,
+                    video_track_timescale: Some(90000),
+                    expected_has_audio: group.has_audio,
+                    expected_min_duration_secs: (run_expected_dur_secs >= 20.0)
+                        .then_some(run_expected_dur_secs),
                 };
                 let run_mode = if run.has_audio {
                     RemuxAudioMode::ResyncAac
@@ -2188,7 +2437,7 @@ pub async fn finalize_session_to_mp4_with_guard(
                     RemuxAudioMode::CopyRaw
                 };
 
-                let (mut r_ok, mut r_err, _) = run_ffmpeg_remux_input(
+                let (r_ok, r_err, _) = match run_ffmpeg_remux_input(
                     ffmpeg_path,
                     &run_m3u8,
                     true,
@@ -2199,32 +2448,13 @@ pub async fn finalize_session_to_mp4_with_guard(
                     run_bytes,
                     run_opts,
                 )
-                .await?;
-                if !r_ok && !synthesize_silent {
-                    let retry_mode = if run.has_audio && group.has_aac {
-                        RemuxAudioMode::CopyWithAdtsBsf
-                    } else {
-                        RemuxAudioMode::CopyRaw
-                    };
-                    let retry_opts = RemuxOptions {
-                        pad_trailing_audio: false,
-                        ..run_opts
-                    };
-                    let (ok2, err2, _) = run_ffmpeg_remux_input(
-                        ffmpeg_path,
-                        &run_m3u8,
-                        true,
-                        &run_mp4,
-                        true,
-                        retry_mode,
-                        false,
-                        run_bytes,
-                        retry_opts,
-                    )
-                    .await?;
-                    r_ok = ok2;
-                    r_err = err2;
-                }
+                .await
+                {
+                    Ok(res) => res,
+                    Err(e) => (false, e, None),
+                };
+                // Never mix raw-copied audio runs with ResyncAac runs inside `-c copy` concat;
+                // if ResyncAac fails on a run, abort multi-run so the group cleanly falls back.
                 if !r_ok {
                     all_runs_ok = false;
                     multi_err = format!("run {}/{} thất bại: {}", r_idx + 1, group.runs.len(), r_err);
@@ -2241,7 +2471,7 @@ pub async fn finalize_session_to_mp4_with_guard(
                 if let Err(e) = write_concat_file_for_group(&concat_norm_path, &run_mp4_paths).await {
                     err = e;
                 } else {
-                    let (c_ok, c_err, c_probed) = run_ffmpeg_remux_input(
+                    let (c_ok, c_err, c_probed) = match run_ffmpeg_remux_input(
                         ffmpeg_path,
                         &concat_norm_path,
                         false,
@@ -2250,9 +2480,18 @@ pub async fn finalize_session_to_mp4_with_guard(
                         RemuxAudioMode::CopyRaw,
                         use_faststart,
                         group_input_bytes,
-                        RemuxOptions::default(),
+                        RemuxOptions {
+                            is_hevc: group.is_hevc,
+                            expected_has_audio: group.has_audio,
+                            expected_min_duration_secs: group_min_dur_opt,
+                            ..RemuxOptions::default()
+                        },
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(e) => (false, e, None),
+                    };
                     ok = c_ok;
                     err = c_err;
                     probed_opt = c_probed;
@@ -2291,9 +2530,13 @@ pub async fn finalize_session_to_mp4_with_guard(
                 target_audio_channels: group.target_audio_channels,
                 pad_trailing_audio: false,
                 synthesize_silent_audio: false,
+                is_hevc: group.is_hevc,
+                video_track_timescale: None,
+                expected_has_audio: group.has_audio,
+                expected_min_duration_secs: group_min_dur_opt,
             };
 
-            let (ok_hls, err_hls, probed_hls) = run_ffmpeg_remux_input(
+            let (ok_hls, err_hls, probed_hls) = match run_ffmpeg_remux_input(
                 ffmpeg_path,
                 &hls_playlist_path,
                 true,
@@ -2304,7 +2547,11 @@ pub async fn finalize_session_to_mp4_with_guard(
                 group_input_bytes,
                 single_opts,
             )
-            .await?;
+            .await
+            {
+                Ok(res) => res,
+                Err(e) => (false, e, None),
+            };
             ok = ok_hls;
             err = err_hls;
             probed_opt = probed_hls;
@@ -2320,7 +2567,12 @@ pub async fn finalize_session_to_mp4_with_guard(
                 } else {
                     RemuxAudioMode::CopyRaw
                 };
-                let (ok_retry, err_retry, probed_retry) = run_ffmpeg_remux_input(
+                // Clear leading_trim_secs on `-c copy` retries to avoid misaligned GOP cuts
+                let copy_retry_opts = RemuxOptions {
+                    leading_trim_secs: None,
+                    ..single_opts
+                };
+                let (ok_retry, err_retry, probed_retry) = match run_ffmpeg_remux_input(
                     ffmpeg_path,
                     &hls_playlist_path,
                     true,
@@ -2329,9 +2581,13 @@ pub async fn finalize_session_to_mp4_with_guard(
                     retry_mode,
                     use_faststart,
                     group_input_bytes,
-                    single_opts,
+                    copy_retry_opts,
                 )
-                .await?;
+                .await
+                {
+                    Ok(res) => res,
+                    Err(e) => (false, e, None),
+                };
                 ok = ok_retry;
                 err = err_retry;
                 probed_opt = probed_retry;
@@ -2350,8 +2606,12 @@ pub async fn finalize_session_to_mp4_with_guard(
                     target_audio_channels: group.target_audio_channels,
                     pad_trailing_audio: false,
                     synthesize_silent_audio: false,
+                    is_hevc: group.is_hevc,
+                    video_track_timescale: None,
+                    expected_has_audio: group.has_audio,
+                    expected_min_duration_secs: group_min_dur_opt,
                 };
-                let (ok_concat, err_concat, probed_concat) = run_ffmpeg_remux_input(
+                let (ok_concat, err_concat, probed_concat) = match run_ffmpeg_remux_input(
                     ffmpeg_path,
                     &concat_path,
                     false,
@@ -2362,7 +2622,11 @@ pub async fn finalize_session_to_mp4_with_guard(
                     group_input_bytes,
                     concat_opts,
                 )
-                .await?;
+                .await
+                {
+                    Ok(res) => res,
+                    Err(e) => (false, e, None),
+                };
                 ok = ok_concat;
                 err = err_concat;
                 probed_opt = probed_concat;
@@ -2374,7 +2638,7 @@ pub async fn finalize_session_to_mp4_with_guard(
                     err.clone()
                 });
                 let (ok_concat_copy, err_concat_copy, probed_concat_copy) =
-                    run_ffmpeg_remux_input(
+                    match run_ffmpeg_remux_input(
                         ffmpeg_path,
                         &concat_path,
                         false,
@@ -2383,9 +2647,18 @@ pub async fn finalize_session_to_mp4_with_guard(
                         RemuxAudioMode::CopyWithAdtsBsf,
                         use_faststart,
                         group_input_bytes,
-                        RemuxOptions::default(),
+                        RemuxOptions {
+                            is_hevc: group.is_hevc,
+                            expected_has_audio: group.has_audio,
+                            expected_min_duration_secs: group_min_dur_opt,
+                            ..RemuxOptions::default()
+                        },
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(e) => (false, e, None),
+                    };
                 ok = ok_concat_copy;
                 err = err_concat_copy;
                 probed_opt = probed_concat_copy;
@@ -2399,19 +2672,11 @@ pub async fn finalize_session_to_mp4_with_guard(
             rename_with_windows_retry(&tmp_mp4, &target_mp4)
                 .await
                 .map_err(|e| format!("Không hoàn tất đổi tên file MP4: {}", e))?;
-            let probed = probed_opt.unwrap_or(crate::editor::ProbedMedia {
-                duration_secs: 1.0,
-                width: 0,
-                height: 0,
-                fps: 30.0,
-                has_audio: group.has_aac,
-                vcodec: None,
-                acodec: None,
-                audio_sample_rate: None,
-                audio_channels: None,
-                pix_fmt: None,
-                file_size_bytes: group_input_bytes,
-            });
+            let probed = probed_opt.ok_or_else(|| {
+                "Không có metadata hợp lệ sau khi xác minh file MP4.".to_string()
+            })?;
+            let _ = tokio::fs::remove_file(&hls_playlist_path).await;
+            let _ = tokio::fs::remove_file(&concat_path).await;
             crate::activity_log::record(
                 crate::activity_log::ActivityLogInput::new(
                     crate::activity_log::LogLevel::Info,
@@ -2447,7 +2712,7 @@ pub async fn finalize_session_to_mp4_with_guard(
         let target_mkv = target_mp4.with_extension("mkv");
         let tmp_mkv = session_dir.join(format!("remux_group_{}.tmp.mkv", idx));
         let _ = tokio::fs::remove_file(&tmp_mkv).await;
-        let (mut mkv_ok, mut mkv_err, mut mkv_probed) = run_ffmpeg_remux_input(
+        let (mut mkv_ok, mut mkv_err, mut mkv_probed) = match run_ffmpeg_remux_input(
             ffmpeg_path,
             &hls_playlist_path,
             true,
@@ -2458,12 +2723,18 @@ pub async fn finalize_session_to_mp4_with_guard(
             group_input_bytes,
             RemuxOptions {
                 dts_delta_threshold_secs: Some(1800),
+                expected_has_audio: group.has_audio,
+                expected_min_duration_secs: group_min_dur_opt,
                 ..RemuxOptions::default()
             },
         )
-        .await?;
+        .await
+        {
+            Ok(res) => res,
+            Err(e) => (false, e, None),
+        };
         if !mkv_ok {
-            let (ok_c, err_c, probed_c) = run_ffmpeg_remux_input(
+            let (ok_c, err_c, probed_c) = match run_ffmpeg_remux_input(
                 ffmpeg_path,
                 &concat_path,
                 false,
@@ -2472,13 +2743,23 @@ pub async fn finalize_session_to_mp4_with_guard(
                 RemuxAudioMode::CopyRaw,
                 false,
                 group_input_bytes,
-                RemuxOptions::default(),
+                RemuxOptions {
+                    expected_has_audio: group.has_audio,
+                    expected_min_duration_secs: group_min_dur_opt,
+                    ..RemuxOptions::default()
+                },
             )
-            .await?;
+            .await
+            {
+                Ok(res) => res,
+                Err(e) => (false, e, None),
+            };
             mkv_ok = ok_c;
             mkv_err = err_c;
             mkv_probed = probed_c;
         }
+        let _ = tokio::fs::remove_file(&hls_playlist_path).await;
+        let _ = tokio::fs::remove_file(&concat_path).await;
         if mkv_ok {
             if let Some(ref mut guard) = write_guard {
                 guard.track(&target_mkv);
@@ -2486,19 +2767,9 @@ pub async fn finalize_session_to_mp4_with_guard(
             rename_with_windows_retry(&tmp_mkv, &target_mkv)
                 .await
                 .map_err(|e| format!("Không hoàn tất đổi tên file MKV: {}", e))?;
-            let probed = mkv_probed.unwrap_or(crate::editor::ProbedMedia {
-                duration_secs: 1.0,
-                width: 0,
-                height: 0,
-                fps: 30.0,
-                has_audio: group.has_aac,
-                vcodec: None,
-                acodec: None,
-                audio_sample_rate: None,
-                audio_channels: None,
-                pix_fmt: None,
-                file_size_bytes: group_input_bytes,
-            });
+            let probed = mkv_probed.ok_or_else(|| {
+                "Không có metadata hợp lệ sau khi xác minh file MKV.".to_string()
+            })?;
             crate::activity_log::record(
                 crate::activity_log::ActivityLogInput::new(
                     crate::activity_log::LogLevel::Warn,
@@ -2525,12 +2796,14 @@ pub async fn finalize_session_to_mp4_with_guard(
                 file_size_bytes: probed.file_size_bytes,
             });
         } else {
+            let _ = tokio::fs::remove_file(&tmp_mkv).await;
             mkv_errors.push(if mkv_err.is_empty() {
                 "MKV fallback thất bại không có chi tiết".to_string()
             } else {
                 mkv_err
             });
         }
+        let _ = tokio::fs::remove_file(&tmp_mp4).await;
     }
 
     if finalized_items.is_empty() {
@@ -2550,7 +2823,29 @@ pub async fn finalize_session_to_mp4_with_guard(
         ));
     }
 
-    let _ = tokio::fs::remove_dir_all(session_dir).await;
+    if finalized_items.len() == group_total {
+        let _ = tokio::fs::remove_dir_all(session_dir).await;
+    } else {
+        crate::activity_log::record(
+            crate::activity_log::ActivityLogInput::new(
+                crate::activity_log::LogLevel::Error,
+                crate::activity_log::LogCategory::Finalize,
+                "finalize_partial_failure",
+                format!(
+                    "Chỉ đóng gói được {}/{} nhóm video — đã giữ nguyên thư mục tạm để tránh mất dữ liệu.",
+                    finalized_items.len(),
+                    group_total
+                ),
+            )
+            .error_code("FINALIZE_PARTIAL_FAILURE")
+            .details(format!(
+                "Thư mục tạm: {}\nMP4 lỗi: {}\nMKV lỗi: {}",
+                session_dir.display(),
+                mp4_errors.join(" ; "),
+                mkv_errors.join(" ; ")
+            )),
+        );
+    }
     Ok(finalized_items)
 }
 
@@ -2730,6 +3025,9 @@ mod tests {
             vcodec: "h264".into(),
             width: 1920,
             height: 1080,
+            pix_fmt: None,
+            profile: None,
+            sar: None,
             acodec: Some("aac".into()),
             sample_rate: Some(48000),
             audio_channels: Some(2),
@@ -2902,6 +3200,9 @@ mod tests {
             resolution_label: Some("1080p".to_string()),
             height: Some(1080),
             skip_browser_cookies: false,
+            is_hls: true,
+            is_dash_segments: false,
+            resolved_by_streamlink: false,
         };
         let args = build_ffmpeg_hls_args(&stream, Path::new("C:\\temp\\sess"), 0, None);
         assert!(args.contains(&"-copyts".to_string()));
@@ -2915,7 +3216,7 @@ mod tests {
             .iter()
             .position(|a| a == "-live_start_index")
             .expect("missing -live_start_index");
-        assert_eq!(args[live_idx + 1], "-1");
+        assert_eq!(args[live_idx + 1], "-3");
     }
 
     #[tokio::test]
@@ -3540,5 +3841,207 @@ mod tests {
         );
 
         let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[test]
+    fn push_input_args_handles_rtsp_socks_and_headers_cleanly() {
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("Referer".to_string(), "https://kick.com/".to_string());
+        headers.insert("Host".to_string(), "evil.example".to_string());
+        headers.insert("Accept-Encoding".to_string(), "gzip".to_string());
+        headers.insert("Connection".to_string(), "keep-alive".to_string());
+
+        let stream_http = ResolvedStream {
+            stream_url: "https://cdn.kick.com/live/master".to_string(),
+            http_headers: headers,
+            audio_url: None,
+            audio_headers: std::collections::HashMap::new(),
+            resolution_label: Some("1080p".to_string()),
+            height: Some(1080),
+            skip_browser_cookies: false,
+            is_hls: true,
+            is_dash_segments: false,
+            resolved_by_streamlink: false,
+        };
+        let args_http = build_ffmpeg_hls_args(
+            &stream_http,
+            Path::new("C:\\temp\\s"),
+            0,
+            Some("socks5://127.0.0.1:1080"),
+        );
+        assert!(!args_http.contains(&"-http_proxy".to_string()));
+        assert!(args_http.contains(&"-allowed_extensions".to_string()));
+        assert!(args_http.contains(&"-max_reload".to_string()));
+        let h_idx = args_http.iter().position(|a| a == "-headers").unwrap();
+        let h_val = &args_http[h_idx + 1];
+        assert!(h_val.contains("Referer: https://kick.com/"));
+        assert!(!h_val.contains("Host:"));
+        assert!(!h_val.contains("Accept-Encoding:"));
+        assert!(!h_val.contains("Connection:"));
+
+        let stream_rtsp = ResolvedStream {
+            stream_url: "rtsp://cam.example.com/live/1".to_string(),
+            http_headers: std::collections::HashMap::new(),
+            audio_url: None,
+            audio_headers: std::collections::HashMap::new(),
+            resolution_label: Some("720p".to_string()),
+            height: Some(720),
+            skip_browser_cookies: false,
+            is_hls: false,
+            is_dash_segments: false,
+            resolved_by_streamlink: false,
+        };
+        let args_rtsp = build_ffmpeg_hls_args(&stream_rtsp, Path::new("C:\\temp\\s"), 0, None);
+        assert!(args_rtsp.windows(2).any(|w| w[0] == "-rtsp_transport" && w[1] == "tcp"));
+        assert!(args_rtsp.windows(2).any(|w| w[0] == "-timeout" && w[1] == "25000000"));
+        assert!(args_rtsp.windows(2).any(|w| w[0] == "-analyzeduration" && w[1] == "5000000"));
+    }
+
+    #[tokio::test]
+    async fn finalize_hevc_sets_hvc1_and_upsamples_8khz_audio_to_48khz() {
+        let Some(ffmpeg) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|d| d.join("ffmpeg.exe"))
+            .find(|p| p.is_file())
+        else {
+            return;
+        };
+        let Some(ffprobe) = resolve_ffprobe_path_from_ffmpeg(&ffmpeg) else {
+            return;
+        };
+
+        let root = std::env::temp_dir().join(format!("sv_hevc_8k_{}", uuid::Uuid::new_v4()));
+        let sess_dir = root.join(".tmp_sessions").join("s_hevc");
+        tokio::fs::create_dir_all(&sess_dir).await.unwrap();
+
+        let mut gen = tokio::process::Command::new(&ffmpeg);
+        gen.args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2:size=160x120:rate=15",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=8000:duration=2",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac",
+            "-ar",
+            "8000",
+            "-f",
+            "mpegts",
+            sess_dir.join("seg_00000.ts").to_str().unwrap(),
+        ]);
+        apply_no_window_tokio(&mut gen);
+        if !gen.output().await.map(|o| o.status.success()).unwrap_or(false) {
+            let _ = tokio::fs::remove_dir_all(&root).await;
+            return;
+        }
+        tokio::fs::write(
+            sess_dir.join("index.m3u8"),
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:2.0,\nseg_00000.ts\n#EXT-X-ENDLIST\n",
+        )
+        .await
+        .unwrap();
+
+        let out_mp4 = root.join("hevc_8k.mp4");
+        let finalized = finalize_session_to_mp4(&ffmpeg, &sess_dir, &out_mp4)
+            .await
+            .unwrap();
+        assert_eq!(finalized.len(), 1);
+
+        let mut probe = tokio::process::Command::new(&ffprobe);
+        probe
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,codec_tag_string,sample_rate",
+                "-of",
+                "json",
+            ])
+            .arg(&finalized[0]);
+        apply_no_window_tokio(&mut probe);
+        let out = probe.output().await.unwrap();
+        assert!(out.status.success());
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mut saw_hvc1 = false;
+        let mut saw_48k = false;
+        for st in json["streams"].as_array().unwrap() {
+            let ct = st["codec_type"].as_str().unwrap_or("");
+            if ct == "video" {
+                saw_hvc1 = st["codec_tag_string"].as_str() == Some("hvc1");
+            } else if ct == "audio" {
+                saw_48k = st["sample_rate"].as_str() == Some("48000");
+            }
+        }
+        assert!(saw_hvc1, "Expected HEVC MP4 codec tag hvc1, got {}", json);
+        assert!(saw_48k, "Expected 8kHz audio upsampled to 48000 Hz, got {}", json);
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[test]
+    fn regression_playlist_duration_ignores_nan_inf_and_missing_dir_errors() {
+        let root = std::env::temp_dir().join(format!("sv_rec_reg_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("index.m3u8"),
+            "#EXTM3U\n#EXTINF:NaN,\nseg_0.ts\n#EXTINF:inf,\nseg_1.ts\n#EXTINF:2.5,\nseg_2.ts\n#EXTINF:3.5,\nseg_3.ts\n",
+        )
+        .unwrap();
+        assert_eq!(read_playlist_duration_secs(&root), 6);
+
+        let missing = root.join("does_not_exist");
+        assert!(try_collect_non_empty_segments(&missing).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn regression_verify_output_media_rejects_missing_expected_audio() {
+        let Some(ffmpeg) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|d| d.join("ffmpeg.exe"))
+            .find(|p| p.is_file())
+        else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("sv_verify_aud_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let silent_mp4 = root.join("video_only.mp4");
+        let mut gen = tokio::process::Command::new(&ffmpeg);
+        gen.args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=1:size=160x120:rate=15",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-an",
+        ])
+        .arg(&silent_mp4);
+        apply_no_window_tokio(&mut gen);
+        assert!(gen.output().await.unwrap().status.success());
+
+        let res = verify_output_media_with_expectations(&ffmpeg, &silent_mp4, true, None).await;
+        assert!(res.is_err(), "expected error when expected_has_audio=true on silent video");
+
+        let ok_res = verify_output_media_with_expectations(&ffmpeg, &silent_mp4, false, None).await;
+        assert!(ok_res.is_ok(), "expected ok when expected_has_audio=false: {:?}", ok_res);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

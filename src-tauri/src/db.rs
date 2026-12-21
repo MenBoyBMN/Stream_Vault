@@ -220,6 +220,15 @@ impl Database {
             [],
         );
 
+        // Migrate legacy SOOP URLs from play.soop.co.kr to play.sooplive.co.kr
+        // (play.soop.co.kr fails TLS and misses yt-dlp's [soop:live] extractor).
+        let _ = conn.execute(
+            "UPDATE channels
+             SET url = REPLACE(url, 'https://play.soop.co.kr/', 'https://play.sooplive.co.kr/')
+             WHERE platform = 'soop' AND url LIKE 'https://play.soop.co.kr/%'",
+            [],
+        );
+
         Ok(())
     }
 

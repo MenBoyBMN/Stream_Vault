@@ -16,6 +16,7 @@ import {
   RefreshCw,
   Save,
   Shield,
+  ShieldAlert,
   Sparkles,
   Trash2,
   XCircle,
@@ -35,6 +36,7 @@ import type {
 import { api } from "../lib/api";
 import { formatBytes, formatDateTime } from "../lib/format";
 import { ToggleSwitch } from "./ui/ToggleSwitch";
+import { UninstallAppModal } from "./UninstallAppModal";
 import type { AppUpdaterState } from "../hooks/useAppUpdater";
 
 interface SettingsViewProps {
@@ -109,6 +111,7 @@ export function SettingsView({
     type: "ok" | "err";
     text: string;
   } | null>(null);
+  const [uninstallModalOpen, setUninstallModalOpen] = useState(false);
   const [notice, setNotice] = useState<{
     type: "ok" | "err";
     text: string;
@@ -1966,6 +1969,39 @@ export function SettingsView({
           </div>
         </div>
       </section>
+
+      {/* Danger Zone: Complete Uninstall */}
+      <section className="rounded-xl border border-rose-500/25 bg-rose-500/[0.04] p-5 space-y-3">
+        <div className="flex items-center justify-between flex-wrap gap-4">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <div className="w-8 h-8 rounded-lg bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-400 shrink-0 mt-0.5">
+              <ShieldAlert className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-sm font-semibold text-rose-100">
+                Vùng nguy hiểm — Xóa StreamVault
+              </h2>
+              <p className="text-[11px] text-zinc-400 mt-0.5 leading-relaxed">
+                Gỡ bỏ ứng dụng và xóa sạch toàn bộ dữ liệu phát sinh (database, log, cache WebView2, ảnh kênh, khóa tự khởi động và các thư mục tạm <code className="text-zinc-300 font-mono">.tmp_sessions</code> / <code className="text-zinc-300 font-mono">.tmp_editor</code>). Toàn bộ video đã lưu vẫn được giữ nguyên.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setUninstallModalOpen(true)}
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-rose-600/90 hover:bg-rose-500 text-xs font-semibold text-white transition-colors cursor-pointer shrink-0 shadow-[0_1px_12px_rgba(225,29,72,0.28)]"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>Xóa StreamVault</span>
+          </button>
+        </div>
+      </section>
+
+      <UninstallAppModal
+        open={uninstallModalOpen}
+        onClose={() => setUninstallModalOpen(false)}
+      />
     </form>
   );
 }

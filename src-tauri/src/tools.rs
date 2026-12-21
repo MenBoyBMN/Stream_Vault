@@ -44,6 +44,26 @@ pub fn apply_low_priority_no_window_tokio(cmd: &mut tokio::process::Command) {
     }
 }
 
+/// Terminates a spawned process and all of its descendants (e.g., PyInstaller Python workers
+/// spawned by `yt-dlp.exe` / `streamlink.exe` on Windows), with bounded timeouts on every wait.
+pub async fn kill_process_tree(child: &mut tokio::process::Child) {
+    #[cfg(windows)]
+    {
+        if let Some(pid) = child.id() {
+            let mut tk = tokio::process::Command::new("taskkill");
+            tk.args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true);
+            apply_no_window_tokio(&mut tk);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), tk.status()).await;
+        }
+    }
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await;
+}
+
 #[cfg(windows)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ExplorerOpenAction {

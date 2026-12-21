@@ -4,6 +4,7 @@ mod cleaner;
 mod commands;
 mod db;
 mod editor;
+mod editor_analysis;
 mod library_sync;
 mod logger;
 mod models;
@@ -14,6 +15,7 @@ mod recorder;
 mod resolver;
 mod security;
 mod tools;
+mod uninstaller;
 
 use crate::db::Database;
 use crate::models::{Channel, EngineStatus};
@@ -215,6 +217,11 @@ pub fn run() {
                 channels: Arc::new(RwLock::new(channel_map)),
                 sessions: Arc::new(Mutex::new(HashMap::new())),
                 starting_channels: Arc::new(Mutex::new(HashSet::new())),
+                starting_session_ids: Arc::new(Mutex::new(HashSet::new())),
+                polling_in_flight: Arc::new(Mutex::new(HashSet::new())),
+                is_shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                recovery_done: Arc::new(Notify::new()),
+                recovery_completed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 pending_approvals: Arc::new(Mutex::new(HashMap::new())),
                 declined_offline_streak: Arc::new(Mutex::new(HashMap::new())),
                 next_poll_at: Arc::new(Mutex::new(HashMap::new())),
@@ -228,6 +235,7 @@ pub fn run() {
                 wake_notify: Arc::new(Notify::new()),
                 editor_media,
                 editor_export_queue: Arc::new(editor::EditorExportQueue::new()),
+                editor_analysis_cancels: Arc::new(Mutex::new(HashMap::new())),
                 thumb_semaphore,
                 thumb_locks,
                 screenshot_in_flight: Arc::new(Mutex::new(HashSet::new())),
@@ -373,6 +381,10 @@ pub fn run() {
                         .recover_orphaned_sessions(Some(&app_recovery))
                         .await;
                     core_recovery
+                        .recovery_completed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    core_recovery.recovery_done.notify_waiters();
+                    core_recovery
                         .run_auto_cleanup_if_enabled(Some(&app_recovery))
                         .await;
 
@@ -442,6 +454,9 @@ pub fn run() {
             commands::register_editor_image,
             commands::create_editor_preview_proxy,
             commands::get_editor_video_encoders,
+            commands::get_cached_editor_analysis,
+            commands::analyze_editor_media,
+            commands::cancel_editor_analysis,
             commands::enqueue_editor_export,
             commands::list_editor_export_queue,
             commands::cancel_editor_export_job,
@@ -472,6 +487,8 @@ pub fn run() {
             commands::export_notes_to_file,
             commands::delete_channels_bulk,
             commands::delete_recordings_bulk,
+            commands::get_uninstall_preview,
+            commands::execute_full_uninstall,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -487,6 +504,12 @@ pub fn run() {
                     let core = core.inner().clone();
                     tauri::async_runtime::block_on(async move {
                         let _ = core.editor_export_queue.cancel_all().await;
+                        {
+                            let mut cancels = core.editor_analysis_cancels.lock().await;
+                            for (_, (_, tx)) in cancels.drain() {
+                                let _ = tx.send(true);
+                            }
+                        }
                         if core.has_active_sessions().await {
                             let _ = tokio::time::timeout(
                                 std::time::Duration::from_secs(15),

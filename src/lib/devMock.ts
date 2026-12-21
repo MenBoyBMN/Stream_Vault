@@ -32,6 +32,9 @@ import type {
   RecordingEntry,
   SaveQuickNoteRequest,
   SharedChannelGroup,
+  UninstallLaunchResult,
+  UninstallPreviewReport,
+  VideoAnalysisResult,
 } from "../types";
 
 const nowIso = () => new Date().toISOString();
@@ -1058,5 +1061,135 @@ export function mockDeleteRecordingsBulk(
     deletedCount: ids.length,
     freedBytes: ids.length * 150_000_000,
     errors: [],
+  });
+}
+
+export function getMockCachedEditorAnalysis(
+  _filePath: string
+): Promise<VideoAnalysisResult | null> {
+  return Promise.resolve(null);
+}
+
+export function mockAnalyzeEditorMedia(
+  filePath: string
+): Promise<VideoAnalysisResult> {
+  const durationSecs = 600;
+  const interval = 2;
+  const sampleCount = durationSecs / interval;
+  const motionScores = Array.from({ length: sampleCount }, (_, i) =>
+    i >= 40 && i <= 65 ? 0.02 : i >= 180 && i <= 210 ? 0.03 : 0.25 + ((i * 17) % 50) / 100
+  );
+  const sceneChangeScores = Array.from({ length: sampleCount }, (_, i) =>
+    i % 45 === 0 ? 0.72 : 0.12
+  );
+  const freezeFlags = Array.from({ length: sampleCount }, (_, i) => i >= 40 && i <= 60);
+  const audioDb = Array.from({ length: sampleCount }, (_, i) =>
+    i >= 40 && i <= 65 ? -48 : -22 + ((i * 7) % 12)
+  );
+  const waveformPeaks = Array.from({ length: 300 }, (_, i) =>
+    i >= 40 && i <= 65 ? 8 : 35 + ((i * 13) % 55)
+  );
+  return Promise.resolve({
+    schemaVersion: 1,
+    cacheKey: "0123456789abcdef01234567",
+    filePath,
+    durationSecs,
+    sampleIntervalSecs: interval,
+    sampleCount,
+    motionScores,
+    sceneChangeScores,
+    freezeFlags,
+    audioDb,
+    waveformPeaks,
+    personScores: null,
+    sprites: [],
+    hasAudio: true,
+    fromCache: false,
+    analyzedAt: nowIso(),
+  });
+}
+
+export function getMockUninstallPreview(): Promise<UninstallPreviewReport> {
+  return Promise.resolve({
+    installKind: "portable",
+    currentExePath: "C:\\Apps\\StreamVault\\streamvault.exe",
+    uninstallerPath: null,
+    removeItems: [
+      {
+        id: "appdata_roaming",
+        label: "Dữ liệu ứng dụng, database, log, ảnh kênh & công cụ đã tải",
+        path: "C:\\Users\\Demo\\AppData\\Roaming\\com.streamvault.desktop",
+        totalBytes: 42 * 1024 * 1024,
+        exists: true,
+        kind: "dir",
+      },
+      {
+        id: "appdata_local",
+        label: "Cache giao diện WebView2 & dữ liệu phiên trình duyệt nội bộ",
+        path: "C:\\Users\\Demo\\AppData\\Local\\com.streamvault.desktop",
+        totalBytes: 18 * 1024 * 1024,
+        exists: true,
+        kind: "dir",
+      },
+      {
+        id: "temp_dir_0",
+        label: "Thư mục phiên ghi hình tạm (.tmp_sessions)",
+        path: "C:\\Users\\Demo\\Videos\\StreamVault\\.tmp_sessions",
+        totalBytes: 5 * 1024 * 1024,
+        exists: true,
+        kind: "dir",
+      },
+      {
+        id: "registry_autostart",
+        label: "Khóa Registry tự khởi động cùng Windows (Run & StartupApproved)",
+        path: "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\StreamVault",
+        totalBytes: 0,
+        exists: false,
+        kind: "registry",
+      },
+      {
+        id: "app_portable",
+        label: "Xóa file thực thi StreamVault portable (không xóa thư mục cha)",
+        path: "C:\\Apps\\StreamVault\\streamvault.exe",
+        totalBytes: 28 * 1024 * 1024,
+        exists: true,
+        kind: "file",
+      },
+    ],
+    keepItems: [
+      {
+        id: "keep_video_0",
+        label: "Thư mục lưu video & các file MP4/MKV đã ghi (bao gồm Edited/)",
+        path: "C:\\Users\\Demo\\Videos\\StreamVault",
+        totalBytes: 0,
+        exists: true,
+        kind: "dir",
+      },
+    ],
+    totalRemoveBytes: 93 * 1024 * 1024,
+    blockers: {
+      activeRecordings: 0,
+      finalizingSessions: 0,
+      startingRecordings: 0,
+      activeEditorExport: false,
+      activeAnalysis: false,
+    },
+    canProceed: true,
+    blockerMessage: null,
+    channelCount: 4,
+    videoDirsChecked: ["C:\\Users\\Demo\\Videos\\StreamVault"],
+  });
+}
+
+export function mockExecuteFullUninstall(
+  confirmation: string
+): Promise<UninstallLaunchResult> {
+  if (confirmation.trim().toUpperCase() !== "XOA") {
+    return Promise.reject('Vui lòng nhập đúng "XOA" để xác nhận xóa StreamVault.');
+  }
+  return Promise.resolve({
+    installKind: "portable",
+    scheduled: true,
+    message: "[Dev Preview] Đã mô phỏng lệnh xóa StreamVault thành công.",
   });
 }
