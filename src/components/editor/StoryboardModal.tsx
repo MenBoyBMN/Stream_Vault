@@ -14,6 +14,7 @@ import {
   segmentsFromStoryboardBlocks,
 } from "./smartCut";
 import { clamp, formatTimeSec } from "./utils";
+import { ModalPortal } from "../ui/ModalPortal";
 
 type ChunkOption = 30 | 60 | 120 | 300;
 type FilterTab = "all" | "kept" | "dead" | "dropped";
@@ -45,8 +46,11 @@ function StoryboardCard({
   onToggle,
   onJump,
 }: StoryboardCardProps) {
-  const [hoverSampleIdx, setHoverSampleIdx] = useState<number | null>(null);
-  const displaySampleIdx = hoverSampleIdx ?? block.repSampleIdx;
+  const [hoverPos, setHoverPos] = useState<number | null>(null);
+  const displaySampleIdx =
+    hoverPos !== null
+      ? (block.sampleIndices[hoverPos] ?? block.repSampleIdx)
+      : block.repSampleIdx;
   const sprite = useMemo(
     () => getSpriteFrameMetrics(analysis, displaySampleIdx, previewPort),
     [analysis, displaySampleIdx, previewPort]
@@ -69,43 +73,40 @@ function StoryboardCard({
     const rect = e.currentTarget.getBoundingClientRect();
     const ratio = clamp((e.clientX - rect.left) / Math.max(1, rect.width), 0, 0.999);
     const pos = Math.floor(ratio * block.sampleIndices.length);
-    setHoverSampleIdx(block.sampleIndices[pos] ?? block.repSampleIdx);
+    setHoverPos(pos);
   };
 
   return (
     <div
       onClick={onToggle}
-      className={`group rounded-xl overflow-hidden border cursor-pointer transition-all flex flex-col ${
+      style={{ contentVisibility: "auto", containIntrinsicSize: "200px 140px" }}
+      className={`group rounded-xl overflow-hidden border cursor-pointer transition-[background-color,border-color,opacity] duration-150 flex flex-col ${
         block.selectedToKeep
           ? isAutoDead
             ? "bg-amber-500/10 border-amber-400/50 hover:border-amber-300"
-            : "bg-teal-500/10 border-teal-400/55 hover:border-teal-300"
-          : "bg-[#090B10] border-white/[0.08] hover:border-rose-400/45 opacity-60 hover:opacity-90"
+            : "bg-[var(--sv-accent-soft)] border-teal-400/55 hover:border-teal-300"
+          : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] hover:border-rose-400/45 opacity-60 hover:opacity-90"
       }`}
     >
       <div
         onMouseMove={handleMouseMove}
-        onMouseLeave={() => setHoverSampleIdx(null)}
+        onMouseLeave={() => setHoverPos(null)}
         style={bgStyle}
-        className="relative aspect-video bg-zinc-950 overflow-hidden"
+        className="relative aspect-video bg-[var(--sv-bg-well)] overflow-hidden"
       >
         {!sprite && (
-          <div className="absolute inset-0 flex items-center justify-center text-[10px] font-mono text-zinc-600">
+          <div className="absolute inset-0 flex items-center justify-center text-[10px] font-num text-zinc-600">
             {formatTimeSec(block.startSecs)}
           </div>
         )}
 
         {/* Scrub progress indicator */}
-        {hoverSampleIdx !== null && block.sampleIndices.length > 1 && (
+        {hoverPos !== null && block.sampleIndices.length > 1 && (
           <div className="absolute top-0 left-0 right-0 h-0.5 bg-black/50">
             <div
               className="h-full bg-teal-400"
               style={{
-                width: `${
-                  ((block.sampleIndices.indexOf(hoverSampleIdx) + 1) /
-                    block.sampleIndices.length) *
-                  100
-                }%`,
+                width: `${((hoverPos + 1) / block.sampleIndices.length) * 100}%`,
               }}
             />
           </div>
@@ -133,7 +134,7 @@ function StoryboardCard({
             )}
           </span>
           {isAutoDead && (
-            <span className="px-1.5 py-0.5 rounded bg-black/75 border border-rose-400/50 text-[9px] text-rose-200 font-medium">
+            <span className="px-1.5 py-0.5 rounded bg-black/75 border border-rose-400/50 text-[9px] text-[var(--sv-rec)] font-medium">
               {block.autoDeadReasons.slice(0, 2).map(formatDeadReasonLabel).join(" • ")}
             </span>
           )}
@@ -144,22 +145,22 @@ function StoryboardCard({
           type="button"
           onClick={onJump}
           title="Nhảy con trỏ tới đoạn này"
-          className="absolute bottom-1.5 right-1.5 w-6 h-6 rounded-full bg-black/75 hover:bg-teal-500 text-zinc-200 hover:text-zinc-950 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
+          className="absolute bottom-1.5 right-1.5 w-6 h-6 rounded-full bg-black/75 hover:bg-teal-500 text-white hover:text-zinc-950 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
         >
           <Play className="w-3 h-3 fill-current ml-0.5" />
         </button>
 
         {/* Duration pill bottom-left */}
-        <span className="absolute bottom-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/75 text-[9.5px] font-mono tabular-nums text-zinc-100">
+        <span className="absolute bottom-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/75 text-[9.5px] font-num tabular-nums text-white">
           {formatDuration(block.durationSecs)}
         </span>
       </div>
 
-      <div className="px-2 py-1.5 flex items-center justify-between gap-1 text-[10px] font-mono tabular-nums text-zinc-300">
+      <div className="px-2 py-1.5 flex items-center justify-between gap-1 text-[10px] font-num tabular-nums text-[var(--sv-ink-2)]">
         <span className="truncate">
           {formatTimeSec(block.startSecs)} → {formatTimeSec(block.endSecs)}
         </span>
-        <span className="text-zinc-500 shrink-0">
+        <span className="text-[var(--sv-ink-3)] shrink-0">
           {Math.round(block.avgMotion * 100)}%
         </span>
       </div>
@@ -182,9 +183,16 @@ export function StoryboardModal({
   const [filter, setFilter] = useState<FilterTab>("all");
   const [blocks, setBlocks] = useState<StoryboardBlock[]>([]);
   const lastClickedIdxRef = useRef<number | null>(null);
+  const prevInitKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      prevInitKeyRef.current = null;
+      return;
+    }
+    const initKey = `${analysis.cacheKey}:${chunkSecs}`;
+    if (prevInitKeyRef.current === initKey) return;
+    prevInitKeyRef.current = initKey;
     setBlocks(buildStoryboardBlocks(analysis, deadRegions, currentSegments, chunkSecs));
     lastClickedIdxRef.current = null;
   }, [open, analysis, deadRegions, currentSegments, chunkSecs]);
@@ -253,27 +261,31 @@ export function StoryboardModal({
   if (!open) return null;
 
   return (
-    <div
-      onMouseDown={onClose}
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
-    >
+    <ModalPortal>
+      <div
+        onMouseDown={onClose}
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Lưới cảnh — ${clipName}`}
+        className="fixed inset-0 z-50 bg-[var(--sv-overlay)] backdrop-blur-sm flex items-center justify-center p-4 sv-backdrop-in"
+      >
       <div
         onMouseDown={(e) => e.stopPropagation()}
-        className="w-full max-w-[1280px] h-[88vh] rounded-2xl bg-[#0F131D] border border-white/[0.12] shadow-2xl flex flex-col overflow-hidden"
+        className="w-full max-w-[1280px] h-[88vh] rounded-[16px] sv-glass-float border border-[var(--sv-border-strong)] shadow-2xl flex flex-col overflow-hidden sv-modal-in"
       >
         {/* Header */}
-        <div className="shrink-0 px-5 py-3.5 border-b border-white/[0.08] bg-black/25 flex items-center justify-between gap-3 flex-wrap">
+        <div className="shrink-0 px-5 py-3.5 border-b border-[var(--sv-border)] bg-[var(--sv-bg-well)] flex items-center justify-between gap-3 flex-wrap">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-lg bg-teal-500/15 border border-teal-500/30 flex items-center justify-center shrink-0">
-              <Grid className="w-4 h-4 text-teal-400" />
+            <div className="w-8 h-8 rounded-lg bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-line)] flex items-center justify-center shrink-0">
+              <Grid className="w-4 h-4 text-[var(--sv-accent)]" />
             </div>
             <div className="min-w-0">
-              <h2 className="text-sm font-semibold text-zinc-100 truncate">
+              <h2 className="text-sm font-semibold text-[var(--sv-ink)] truncate">
                 Lưới cảnh (Storyboard) — {clipName}
               </h2>
-              <p className="text-[11px] text-zinc-400">
+              <p className="text-[11px] text-[var(--sv-ink-3)]">
                 Rê chuột ngang trên từng thẻ để lướt xem nhanh • Click để Giữ/Bỏ •{" "}
-                <strong className="text-zinc-300">Shift+Click</strong> để chọn nhiều ô liên tiếp
+                <strong className="text-[var(--sv-ink-2)]">Shift+Click</strong> để chọn nhiều ô liên tiếp
               </p>
             </div>
           </div>
@@ -282,18 +294,18 @@ export function StoryboardModal({
             type="button"
             onClick={onClose}
             aria-label="Đóng Lưới cảnh"
-            className="p-1.5 rounded-lg hover:bg-white/[0.08] text-zinc-400 hover:text-zinc-100 cursor-pointer"
+            className="p-1.5 rounded-lg hover:bg-[var(--sv-glass-pill)] text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {/* Toolbar */}
-        <div className="shrink-0 px-5 py-2.5 border-b border-white/[0.06] bg-[#0B0E15] flex items-center justify-between gap-3 flex-wrap">
+        <div className="shrink-0 px-5 py-2.5 border-b border-[var(--sv-border)] bg-[var(--sv-bg-well)] flex items-center justify-between gap-3 flex-wrap">
           <div className="flex items-center gap-3 flex-wrap">
             {/* Chunk size */}
-            <div className="flex items-center gap-1 bg-[#07090E] border border-white/[0.08] rounded-lg p-0.5 text-[11px]">
-              <span className="px-2 text-zinc-500">Chia mỗi:</span>
+            <div className="flex items-center gap-1 bg-[var(--sv-bg-well)] border border-[var(--sv-border)] rounded-lg p-0.5 text-[11px]">
+              <span className="px-2 text-[var(--sv-ink-3)]">Chia mỗi:</span>
               {(
                 [
                   { v: 30, label: "30s" },
@@ -306,10 +318,10 @@ export function StoryboardModal({
                   key={opt.v}
                   type="button"
                   onClick={() => setChunkSecs(opt.v)}
-                  className={`px-2 py-1 rounded-md font-mono cursor-pointer ${
+                  className={`px-2 py-1 rounded-md font-num cursor-pointer ${
                     chunkSecs === opt.v
                       ? "bg-teal-600 text-white"
-                      : "text-zinc-400 hover:text-zinc-100"
+                      : "text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)]"
                   }`}
                 >
                   {opt.label}
@@ -341,8 +353,8 @@ export function StoryboardModal({
                   onClick={() => setFilter(t.id)}
                   className={`px-2.5 py-1 rounded-lg border cursor-pointer transition-colors ${
                     filter === t.id
-                      ? "bg-teal-500/20 border-teal-400/50 text-teal-200"
-                      : "bg-white/[0.03] border-white/[0.07] text-zinc-400 hover:text-zinc-200"
+                      ? "bg-teal-500/20 border-[var(--sv-accent-line)] text-[var(--sv-accent)]"
+                      : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] text-[var(--sv-ink-3)] hover:text-[var(--sv-ink-2)]"
                   }`}
                 >
                   {t.label}
@@ -362,7 +374,7 @@ export function StoryboardModal({
                   }))
                 )
               }
-              className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-amber-200 cursor-pointer"
+              className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-[var(--sv-pend)] cursor-pointer"
             >
               <Sparkles className="w-3 h-3" />
               <span>Áp dụng gợi ý tự động</span>
@@ -372,7 +384,7 @@ export function StoryboardModal({
               onClick={() =>
                 setBlocks((prev) => prev.map((b) => ({ ...b, selectedToKeep: true })))
               }
-              className="px-2.5 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-zinc-200 cursor-pointer"
+              className="px-2.5 py-1 rounded-lg bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] text-[var(--sv-ink-2)] cursor-pointer"
             >
               Giữ hết
             </button>
@@ -386,7 +398,7 @@ export function StoryboardModal({
                   )
                 );
               }}
-              className="px-2.5 py-1 rounded-lg bg-rose-500/12 hover:bg-rose-500/22 border border-rose-500/25 text-rose-200 cursor-pointer"
+              className="px-2.5 py-1 rounded-lg bg-rose-500/12 hover:bg-rose-500/22 border border-rose-500/25 text-[var(--sv-rec)] cursor-pointer"
             >
               Bỏ cảnh đang lọc
             </button>
@@ -396,7 +408,7 @@ export function StoryboardModal({
         {/* Grid Body */}
         <div className="flex-1 overflow-y-auto p-5">
           {filteredBlocks.length === 0 ? (
-            <div className="h-full flex items-center justify-center text-xs text-zinc-500">
+            <div className="h-full flex items-center justify-center text-xs text-[var(--sv-ink-3)]">
               Không có cảnh nào trong bộ lọc này.
             </div>
           ) : (
@@ -420,17 +432,17 @@ export function StoryboardModal({
         </div>
 
         {/* Footer */}
-        <div className="shrink-0 px-5 py-3 border-t border-white/[0.08] bg-black/25 flex items-center justify-between gap-3 flex-wrap">
-          <div className="text-xs text-zinc-300 font-mono tabular-nums">
+        <div className="shrink-0 px-5 py-3 border-t border-[var(--sv-border)] bg-[var(--sv-bg-well)] flex items-center justify-between gap-3 flex-wrap">
+          <div className="text-xs text-[var(--sv-ink-2)] font-num tabular-nums">
             Đang giữ{" "}
-            <strong className="text-teal-300">
+            <strong className="text-[var(--sv-accent)]">
               {keptStats.count}/{blocks.length}
             </strong>{" "}
             cảnh • Tổng thời lượng ước tính:{" "}
-            <strong className="text-teal-300">
+            <strong className="text-[var(--sv-accent)]">
               {formatDuration(keptStats.secs)}
             </strong>{" "}
-            <span className="text-zinc-500">
+            <span className="text-[var(--sv-ink-3)]">
               / {formatDuration(analysis.durationSecs)}
             </span>
           </div>
@@ -439,7 +451,7 @@ export function StoryboardModal({
             <button
               type="button"
               onClick={onClose}
-              className="px-3.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-xs text-zinc-200 cursor-pointer"
+              className="px-3.5 py-1.5 rounded-lg bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] text-xs text-[var(--sv-ink-2)] cursor-pointer"
             >
               Hủy
             </button>
@@ -450,7 +462,7 @@ export function StoryboardModal({
                 onApply(segmentsFromStoryboardBlocks(blocks, analysis.durationSecs));
                 onClose();
               }}
-              className="px-4 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:opacity-40 text-xs font-semibold text-white cursor-pointer disabled:cursor-not-allowed"
+              className="px-4 py-1.5 rounded-lg sv-btn-primary disabled:opacity-40 text-xs font-semibold text-white cursor-pointer disabled:cursor-not-allowed"
             >
               Áp dụng lên Timeline
             </button>
@@ -458,5 +470,6 @@ export function StoryboardModal({
         </div>
       </div>
     </div>
+    </ModalPortal>
   );
 }

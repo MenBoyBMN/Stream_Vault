@@ -41,6 +41,16 @@ pub struct SharedChannelEntry {
     pub screenshot_enabled_override: Option<bool>,
     #[serde(default)]
     pub screenshot_interval_override: Option<u64>,
+    #[serde(default)]
+    pub is_starred: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub title_include_keywords: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub title_exclude_keywords: Vec<String>,
+    #[serde(default)]
+    pub auto_split_max_minutes_override: Option<u64>,
+    #[serde(default)]
+    pub auto_split_max_mb_override: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avatars: Vec<SharedChannelAvatar>,
 }
@@ -81,6 +91,16 @@ pub struct ImportPreviewItem {
     pub record_mode_override: Option<RecordMode>,
     pub screenshot_enabled_override: Option<bool>,
     pub screenshot_interval_override: Option<u64>,
+    #[serde(default)]
+    pub is_starred: Option<bool>,
+    #[serde(default)]
+    pub title_include_keywords: Vec<String>,
+    #[serde(default)]
+    pub title_exclude_keywords: Vec<String>,
+    #[serde(default)]
+    pub auto_split_max_minutes_override: Option<u64>,
+    #[serde(default)]
+    pub auto_split_max_mb_override: Option<u64>,
     pub avatars_count: usize,
     #[serde(default)]
     pub avatars: Vec<SharedChannelAvatar>,
@@ -217,6 +237,11 @@ pub fn build_share_bundle(
             record_mode_override: ch.record_mode_override,
             screenshot_enabled_override: ch.screenshot_enabled_override,
             screenshot_interval_override: ch.screenshot_interval_override,
+            is_starred: Some(ch.is_starred),
+            title_include_keywords: ch.title_include_keywords.clone(),
+            title_exclude_keywords: ch.title_exclude_keywords.clone(),
+            auto_split_max_minutes_override: ch.auto_split_max_minutes_override,
+            auto_split_max_mb_override: ch.auto_split_max_mb_override,
             avatars: if include_avatars {
                 read_channel_avatars(app_data_dir, ch)
             } else {
@@ -307,6 +332,11 @@ pub fn parse_import_source(
                     record_mode_override: None,
                     screenshot_enabled_override: None,
                     screenshot_interval_override: None,
+                    is_starred: None,
+                    title_include_keywords: Vec::new(),
+                    title_exclude_keywords: Vec::new(),
+                    auto_split_max_minutes_override: None,
+                    auto_split_max_mb_override: None,
                     avatars: Vec::new(),
                 })
                 .collect();
@@ -417,6 +447,15 @@ pub fn parse_import_source(
                     screenshot_interval_override: entry
                         .screenshot_interval_override
                         .map(|v| v.clamp(4, 3600)),
+                    is_starred: entry.is_starred,
+                    title_include_keywords: entry.title_include_keywords,
+                    title_exclude_keywords: entry.title_exclude_keywords,
+                    auto_split_max_minutes_override: entry
+                        .auto_split_max_minutes_override
+                        .filter(|&v| v > 0),
+                    auto_split_max_mb_override: entry
+                        .auto_split_max_mb_override
+                        .filter(|&v| v > 0),
                     avatars_count: valid_avatars.len(),
                     avatars: valid_avatars,
                     group_name: url_to_group_name.get(&norm_key).cloned(),
@@ -441,6 +480,11 @@ pub fn parse_import_source(
                     record_mode_override: None,
                     screenshot_enabled_override: None,
                     screenshot_interval_override: None,
+                    is_starred: None,
+                    title_include_keywords: Vec::new(),
+                    title_exclude_keywords: Vec::new(),
+                    auto_split_max_minutes_override: None,
+                    auto_split_max_mb_override: None,
                     avatars_count: 0,
                     avatars: Vec::new(),
                     group_name: None,
@@ -636,6 +680,14 @@ mod tests {
             last_screenshot_at: None,
             is_starred: false,
             last_live_at: None,
+            finalize_progress: None,
+            live_title: None,
+            live_viewer_count: None,
+            live_category: None,
+            title_include_keywords: Vec::new(),
+            title_exclude_keywords: Vec::new(),
+            auto_split_max_minutes_override: None,
+            auto_split_max_mb_override: None,
         }
     }
 
@@ -673,6 +725,11 @@ mod tests {
                 record_mode_override: None,
                 screenshot_enabled_override: None,
                 screenshot_interval_override: None,
+                is_starred: None,
+                title_include_keywords: Vec::new(),
+                title_exclude_keywords: Vec::new(),
+                auto_split_max_minutes_override: None,
+                auto_split_max_mb_override: None,
                 avatars: Vec::new(),
             });
             serde_json::to_string(&b).unwrap()
@@ -800,5 +857,17 @@ mod tests {
         let oversized = "A".repeat(4 * 1024 * 1024);
         let err = decode_base64(&oversized).unwrap_err();
         assert!(err.contains("2 MB"));
+    }
+
+    #[test]
+    fn export_and_import_preserves_is_starred_flag() {
+        let mut ch1 = sample_channel("c1", "https://www.twitch.tv/shroud", "Shroud");
+        ch1.is_starred = true;
+        let tmp = std::env::temp_dir();
+        let bundle = build_share_bundle(&[ch1], &[], &[], false, false, &tmp);
+        assert_eq!(bundle.channels[0].is_starred, Some(true));
+        let json = serde_json::to_string(&bundle).unwrap();
+        let preview = parse_import_source(&json, &[]).unwrap();
+        assert_eq!(preview.items[0].is_starred, Some(true));
     }
 }

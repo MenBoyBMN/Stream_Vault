@@ -58,7 +58,11 @@ pub struct HlsRelayEntry {
     pub tls_profile: RelayTlsProfile,
     pub client: Option<reqwest::Client>,
     pub consecutive_playlist_denied: Arc<std::sync::atomic::AtomicU32>,
+    pub consecutive_segment_denied: Arc<std::sync::atomic::AtomicU32>,
     pub has_succeeded_once: Arc<std::sync::atomic::AtomicBool>,
+    pub mouflon_protected: Arc<std::sync::atomic::AtomicBool>,
+    pub cancelled: Arc<std::sync::atomic::AtomicBool>,
+    pub max_height: u32,
 }
 
 fn safe_redirect_policy() -> reqwest::redirect::Policy {
@@ -80,8 +84,8 @@ pub fn build_relay_client_with_profile(
 ) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .redirect(safe_redirect_policy())
-        .connect_timeout(std::time::Duration::from_secs(12))
-        .read_timeout(std::time::Duration::from_secs(20))
+        .connect_timeout(std::time::Duration::from_secs(6))
+        .read_timeout(std::time::Duration::from_secs(10))
         .pool_idle_timeout(std::time::Duration::from_secs(60));
 
     builder = match profile {
@@ -209,9 +213,61 @@ impl HlsRelayEntry {
             tls_profile,
             client,
             consecutive_playlist_denied: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            consecutive_segment_denied: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             has_succeeded_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            mouflon_protected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            max_height: 0,
         })
     }
+
+    pub fn with_max_height(mut self, max_height: u32) -> Self {
+        self.max_height = max_height;
+        self
+    }
+}
+
+static RELAY_HMAC_SECRET: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+
+fn relay_hmac_secret() -> &'static [u8; 32] {
+    RELAY_HMAC_SECRET.get_or_init(|| {
+        use rand::RngCore;
+        let mut buf = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut buf);
+        buf
+    })
+}
+
+fn sign_relay_encoded_url(token: &str, encoded_url: &str) -> String {
+    let msg = format!("{}|{}", token, encoded_url);
+    let mac = crate::security::hmac_sha256(relay_hmac_secret(), msg.as_bytes());
+    crate::security::bytes_to_hex(&mac[..16])
+}
+
+fn verify_relay_encoded_url_sig(token: &str, encoded_url: &str, sig: &str) -> bool {
+    let expected = sign_relay_encoded_url(token, encoded_url);
+    crate::security::constant_time_eq(expected.as_bytes(), sig.trim().as_bytes())
+}
+
+fn strip_sv_sig_query(query: Option<&str>) -> (Option<String>, Option<String>) {
+    let Some(q) = query.filter(|s| !s.is_empty()) else {
+        return (None, None);
+    };
+    let mut sig = None;
+    let mut rest = Vec::new();
+    for part in q.split('&') {
+        if let Some(val) = part.strip_prefix("sv_sig=") {
+            sig = Some(val.to_string());
+        } else if !part.is_empty() {
+            rest.push(part);
+        }
+    }
+    let clean = if rest.is_empty() {
+        None
+    } else {
+        Some(rest.join("&"))
+    };
+    (sig, clean)
 }
 
 pub fn build_default_relay_client() -> reqwest::Client {
@@ -220,6 +276,7 @@ pub fn build_default_relay_client() -> reqwest::Client {
         .redirect(safe_redirect_policy())
         .connect_timeout(std::time::Duration::from_secs(12))
         .read_timeout(std::time::Duration::from_secs(20))
+        .pool_max_idle_per_host(16)
         .pool_idle_timeout(std::time::Duration::from_secs(60))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
@@ -274,7 +331,7 @@ async fn serve_live_snapshot(
         .join(&session_id)
         .join("live_snapshot.jpg");
 
-    let bytes = match tokio::fs::read(&file_path).await {
+    let bytes = match read_live_hls_file_with_retry(&file_path).await {
         Ok(b) => b,
         Err(_) => return (StatusCode::NOT_FOUND, "Snapshot not found").into_response(),
     };
@@ -313,9 +370,78 @@ async fn read_live_hls_file_with_retry(path: &Path) -> Result<Vec<u8>, std::io::
     }
 }
 
+/// Filters out HLS playlist segments that have already been pruned after an Auto-Split
+/// rollover, updating `#EXT-X-MEDIA-SEQUENCE` so live preview playback stays seamless.
+/// Because Auto-Split prunes a contiguous prefix of segments, stops calling `is_file()` as soon
+/// as the first existing segment is found (O(1) on steady-state 10h+ playlists).
+pub fn filter_existing_segments_in_m3u8(session_dir: &Path, raw: &[u8]) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return raw.to_vec();
+    };
+    let mut header_lines: Vec<String> = Vec::new();
+    let mut entries: Vec<(Option<u32>, Vec<String>)> = Vec::new();
+    let mut pending_tags: Vec<String> = Vec::new();
+    let mut media_seq_idx: Option<usize> = None;
+    let mut found_first_existing = false;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("#EXT-X-MEDIA-SEQUENCE:") {
+            media_seq_idx = Some(header_lines.len());
+            header_lines.push(trimmed.to_string());
+        } else if trimmed.starts_with('#') {
+            if trimmed.starts_with("#EXTINF:") || trimmed.starts_with("#EXT-X-DISCONTINUITY") {
+                pending_tags.push(trimmed.to_string());
+            } else if trimmed.starts_with("#EXT-X-ENDLIST") {
+                entries.push((None, vec![trimmed.to_string()]));
+            } else if entries.is_empty() && pending_tags.is_empty() {
+                header_lines.push(trimmed.to_string());
+            } else {
+                pending_tags.push(trimmed.to_string());
+            }
+        } else {
+            let seg_num = trimmed
+                .strip_prefix("seg_")
+                .and_then(|s| s.strip_suffix(".ts"))
+                .and_then(|n| n.parse::<u32>().ok());
+            if found_first_existing || session_dir.join(trimmed).is_file() {
+                found_first_existing = true;
+                let mut block = std::mem::take(&mut pending_tags);
+                block.push(trimmed.to_string());
+                entries.push((seg_num, block));
+            } else {
+                pending_tags.clear();
+            }
+        }
+    }
+
+    if let Some(idx) = media_seq_idx {
+        if let Some(first_seg) = entries.iter().find_map(|(n, _)| *n) {
+            header_lines[idx] = format!("#EXT-X-MEDIA-SEQUENCE:{}", first_seg);
+        }
+    }
+
+    let mut out = String::new();
+    for h in header_lines {
+        out.push_str(&h);
+        out.push('\n');
+    }
+    for (_, block) in entries {
+        for l in block {
+            out.push_str(&l);
+            out.push('\n');
+        }
+    }
+    out.into_bytes()
+}
+
 async fn serve_live_hls(
     State(state): State<PreviewServerState>,
     AxumPath((session_id, filename)): AxumPath<(String, String)>,
+    req: Request,
 ) -> Response {
     if !is_valid_session_id(&session_id) || !is_valid_hls_filename(&filename) {
         return (StatusCode::BAD_REQUEST, "Invalid segment path").into_response();
@@ -331,64 +457,79 @@ async fn serve_live_hls(
         .join(&session_id)
         .join(&filename);
 
-    let bytes = if filename == "index.m3u8" {
-        let now = std::time::Instant::now();
-        let fresh_cached = {
-            let cache = state.live_m3u8_cache.lock().await;
-            cache.get(&session_id).and_then(|(ts, cached)| {
-                if !cached.is_empty() && now.duration_since(*ts) < std::time::Duration::from_millis(1000) {
-                    Some(cached.clone())
-                } else {
-                    None
-                }
-            })
+    if filename != "index.m3u8" {
+        if !tokio::fs::try_exists(&file_path).await.unwrap_or(false) {
+            return (StatusCode::NOT_FOUND, "Not found").into_response();
+        }
+        return match ServeFile::new(file_path).oneshot(req).await {
+            Ok(mut res) => {
+                res.headers_mut()
+                    .insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp2t"));
+                res.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=3600"),
+                );
+                res.into_response()
+            }
+            Err(_) => (StatusCode::NOT_FOUND, "Not found").into_response(),
         };
+    }
 
-        if let Some(cached) = fresh_cached {
-            cached
-        } else {
-            match read_live_hls_file_with_retry(&file_path).await {
-                Ok(b) if !b.is_empty() => {
-                    let mut cache = state.live_m3u8_cache.lock().await;
-                    if cache.len() > 128 {
-                        cache.retain(|_, (ts, _)| now.duration_since(*ts) < std::time::Duration::from_secs(60));
-                    }
-                    cache.insert(session_id.clone(), (now, b.clone()));
-                    b
+    let session_dir = file_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+    let now = std::time::Instant::now();
+    let fresh_cached = {
+        let cache = state.live_m3u8_cache.lock().await;
+        cache.get(&session_id).and_then(|(ts, cached)| {
+            if !cached.is_empty() && now.duration_since(*ts) < std::time::Duration::from_millis(1000) {
+                Some(cached.clone())
+            } else {
+                None
+            }
+        })
+    };
+
+    let bytes = if let Some(cached) = fresh_cached {
+        // Cache already stores filtered playlist bytes — zero filesystem syscalls on cache hit!
+        cached
+    } else {
+        match read_live_hls_file_with_retry(&file_path).await {
+            Ok(b) if !b.is_empty() => {
+                let sd = session_dir.clone();
+                let filtered = tokio::task::spawn_blocking(move || {
+                    filter_existing_segments_in_m3u8(&sd, &b)
+                })
+                .await
+                .unwrap_or_default();
+                let mut cache = state.live_m3u8_cache.lock().await;
+                if cache.len() > 128 {
+                    cache.retain(|_, (ts, _)| now.duration_since(*ts) < std::time::Duration::from_secs(60));
                 }
-                _ => {
-                    let stale_cached = {
-                        let cache = state.live_m3u8_cache.lock().await;
-                        cache.get(&session_id).and_then(|(ts, cached)| {
-                            if !cached.is_empty() && now.duration_since(*ts) < std::time::Duration::from_secs(10) {
-                                Some(cached.clone())
-                            } else {
-                                None
-                            }
-                        })
-                    };
-                    match stale_cached {
-                        Some(b) => b,
-                        None => return (StatusCode::NOT_FOUND, "Not found").into_response(),
-                    }
+                cache.insert(session_id.clone(), (now, filtered.clone()));
+                filtered
+            }
+            _ => {
+                let stale_cached = {
+                    let cache = state.live_m3u8_cache.lock().await;
+                    cache.get(&session_id).and_then(|(ts, cached)| {
+                        if !cached.is_empty() && now.duration_since(*ts) < std::time::Duration::from_secs(10) {
+                            Some(cached.clone())
+                        } else {
+                            None
+                        }
+                    })
+                };
+                match stale_cached {
+                    Some(b) => b,
+                    None => return (StatusCode::NOT_FOUND, "Not found").into_response(),
                 }
             }
         }
-    } else {
-        match read_live_hls_file_with_retry(&file_path).await {
-            Ok(b) => b,
-            Err(_) => return (StatusCode::NOT_FOUND, "Not found").into_response(),
-        }
     };
 
-    let (content_type, cache_control) = if filename == "index.m3u8" {
-        (
-            "application/vnd.apple.mpegurl",
-            "no-store, no-cache, must-revalidate",
-        )
-    } else {
-        ("video/mp2t", "public, max-age=3600")
-    };
+    let (content_type, cache_control) = (
+        "application/vnd.apple.mpegurl",
+        "no-store, no-cache, must-revalidate",
+    );
 
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;
@@ -443,13 +584,14 @@ async fn serve_recording(
     AxumPath(recording_id): AxumPath<String>,
     req: Request,
 ) -> Response {
-    let rec = match state.db.get_recording(&recording_id) {
-        Ok(Some(r)) => r,
+    let db = Arc::clone(&state.db);
+    let rec = match tokio::task::spawn_blocking(move || db.get_recording(&recording_id)).await {
+        Ok(Ok(Some(r))) => r,
         _ => return (StatusCode::NOT_FOUND, "Recording not found").into_response(),
     };
 
     let path = PathBuf::from(&rec.file_path);
-    if !path.is_file() {
+    if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
         return (StatusCode::NOT_FOUND, "Recording file missing on disk").into_response();
     }
 
@@ -585,7 +727,7 @@ async fn extract_thumbnail_frame(
         "-frames:v",
         "1",
         "-vf",
-        "scale='min(480,iw)':-1",
+        "scale='min(480,iw)':-2",
         "-q:v",
         "4",
         "-f",
@@ -602,8 +744,20 @@ async fn extract_thumbnail_frame(
         _ => false,
     };
 
-    if ok && tokio::fs::rename(&tmp_path, out_path).await.is_ok() {
-        return true;
+    if ok {
+        let mut renamed = false;
+        for attempt in 0..5u32 {
+            if tokio::fs::rename(&tmp_path, out_path).await.is_ok() {
+                renamed = true;
+                break;
+            }
+            if attempt < 4 {
+                tokio::time::sleep(std::time::Duration::from_millis(80 * (attempt + 1) as u64)).await;
+            }
+        }
+        if renamed {
+            return true;
+        }
     }
     let _ = tokio::fs::remove_file(&tmp_path).await;
     false
@@ -732,7 +886,17 @@ async fn serve_recording_thumbnail(
     }
 }
 
-fn relay_file_hint(resolved: &reqwest::Url) -> String {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayUriHintKind {
+    Auto,
+    Playlist,
+    InitMap,
+}
+
+fn relay_file_hint(resolved: &reqwest::Url, kind: RelayUriHintKind) -> String {
+    if kind == RelayUriHintKind::Playlist {
+        return "playlist.m3u8".to_string();
+    }
     let path_lower = resolved.path().to_ascii_lowercase();
     if path_lower.ends_with(".m3u8") {
         return "playlist.m3u8".to_string();
@@ -751,6 +915,7 @@ fn relay_file_hint(resolved: &reqwest::Url) -> String {
     match ext.as_deref() {
         Some("m3u8") => "playlist.m3u8".to_string(),
         Some(e) => format!("seg.{}", e),
+        None if kind == RelayUriHintKind::InitMap => "init.mp4".to_string(),
         None => "seg.ts".to_string(),
     }
 }
@@ -759,7 +924,7 @@ fn resolve_and_encode_hls_uri_with_hint(
     uri: &str,
     token: &str,
     base_url: &reqwest::Url,
-    force_playlist_hint: bool,
+    kind: RelayUriHintKind,
 ) -> String {
     let trimmed = uri.trim();
     if trimmed.is_empty() {
@@ -772,17 +937,14 @@ fn resolve_and_encode_hls_uri_with_hint(
         return trimmed.to_string();
     }
     let encoded = URL_SAFE_NO_PAD.encode(resolved.as_str().as_bytes());
-    let hint = if force_playlist_hint {
-        "playlist.m3u8".to_string()
-    } else {
-        relay_file_hint(&resolved)
-    };
-    format!("/hls-relay/{}/u/{}/{}", token, encoded, hint)
+    let hint = relay_file_hint(&resolved, kind);
+    let sig = sign_relay_encoded_url(token, &encoded);
+    format!("/hls-relay/{}/u/{}/{}?sv_sig={}", token, encoded, hint, sig)
 }
 
 #[allow(dead_code)]
 fn resolve_and_encode_hls_uri(uri: &str, token: &str, base_url: &reqwest::Url) -> String {
-    resolve_and_encode_hls_uri_with_hint(uri, token, base_url, false)
+    resolve_and_encode_hls_uri_with_hint(uri, token, base_url, RelayUriHintKind::Auto)
 }
 
 pub fn rewrite_m3u8_uris_resolved(body: &str, token: &str, base_url: &reqwest::Url) -> String {
@@ -802,13 +964,20 @@ pub fn rewrite_m3u8_uris_resolved(body: &str, token: &str, base_url: &reqwest::U
                 next_is_variant = true;
             }
             if trimmed.contains("URI=\"") {
-                let is_playlist_tag = trimmed.starts_with("#EXT-X-MEDIA:")
+                let hint_kind = if trimmed.starts_with("#EXT-X-MEDIA:")
                     || trimmed.starts_with("#EXT-X-I-FRAME-STREAM-INF:")
-                    || trimmed.starts_with("#EXT-X-RENDITION-REPORT:");
+                    || trimmed.starts_with("#EXT-X-RENDITION-REPORT:")
+                {
+                    RelayUriHintKind::Playlist
+                } else if trimmed.starts_with("#EXT-X-MAP:") {
+                    RelayUriHintKind::InitMap
+                } else {
+                    RelayUriHintKind::Auto
+                };
                 let replaced = uri_attr_re.replace_all(line, |caps: &regex::Captures<'_>| {
                     let orig = &caps[1];
                     let rewritten =
-                        resolve_and_encode_hls_uri_with_hint(orig, token, base_url, is_playlist_tag);
+                        resolve_and_encode_hls_uri_with_hint(orig, token, base_url, hint_kind);
                     format!("URI=\"{}\"", rewritten)
                 });
                 out.push_str(&replaced);
@@ -816,13 +985,17 @@ pub fn rewrite_m3u8_uris_resolved(body: &str, token: &str, base_url: &reqwest::U
                 out.push_str(line);
             }
         } else {
-            let force_playlist = next_is_variant;
+            let hint_kind = if next_is_variant {
+                RelayUriHintKind::Playlist
+            } else {
+                RelayUriHintKind::Auto
+            };
             next_is_variant = false;
             out.push_str(&resolve_and_encode_hls_uri_with_hint(
                 trimmed,
                 token,
                 base_url,
-                force_playlist,
+                hint_kind,
             ));
         }
         out.push('\n');
@@ -925,11 +1098,46 @@ fn send_relay_request(
 fn is_retryable_upstream_status(status: reqwest::StatusCode) -> bool {
     matches!(
         status,
-        reqwest::StatusCode::TOO_MANY_REQUESTS
+        reqwest::StatusCode::REQUEST_TIMEOUT
+            | reqwest::StatusCode::TOO_MANY_REQUESTS
+            | reqwest::StatusCode::INTERNAL_SERVER_ERROR
             | reqwest::StatusCode::BAD_GATEWAY
             | reqwest::StatusCode::SERVICE_UNAVAILABLE
             | reqwest::StatusCode::GATEWAY_TIMEOUT
     )
+}
+
+fn is_same_registrable_site(origin_url: &reqwest::Url, target_url: &reqwest::Url) -> bool {
+    let (Some(oh), Some(th)) = (origin_url.host_str(), target_url.host_str()) else {
+        return false;
+    };
+    let ol = oh.to_ascii_lowercase();
+    let tl = th.to_ascii_lowercase();
+    if ol == tl {
+        return true;
+    }
+    const MULTI_LABEL_SUFFIXES: &[&str] = &[
+        "co.uk", "org.uk", "gov.uk", "ac.uk", "com.vn", "net.vn", "org.vn", "edu.vn", "gov.vn",
+        "com.au", "net.au", "org.au", "co.jp", "ne.jp", "or.jp", "com.br", "co.nz", "co.kr",
+        "com.sg", "com.hk", "com.tw", "com.cn", "com.mx", "co.za", "co.in",
+    ];
+    let registrable = |s: &str| -> String {
+        let parts: Vec<&str> = s.split('.').collect();
+        if parts.len() <= 2 {
+            return s.to_string();
+        }
+        let last2 = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+        if MULTI_LABEL_SUFFIXES.contains(&last2.as_str()) && parts.len() >= 3 {
+            format!(
+                "{}.{}",
+                parts[parts.len() - 3],
+                last2
+            )
+        } else {
+            last2
+        }
+    };
+    registrable(&ol) == registrable(&tl)
 }
 
 async fn read_body_capped(resp: reqwest::Response, max_bytes: usize) -> Result<String, String> {
@@ -956,16 +1164,26 @@ async fn fetch_upstream_for_relay(
     entry: &HlsRelayEntry,
     upstream_url: &str,
     incoming_headers: Option<&axum::http::HeaderMap>,
+    is_segment: bool,
 ) -> Result<reqwest::Response, String> {
+    if entry.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("Relay cancelled".to_string());
+    }
     let parsed_target = is_public_http_url(upstream_url)?;
-    let same_origin = reqwest::Url::parse(&entry.origin)
-        .ok()
+    let origin_parsed = reqwest::Url::parse(&entry.origin).ok();
+    let same_origin = origin_parsed
+        .as_ref()
         .map(|orig| {
             orig.scheme() == parsed_target.scheme()
                 && orig.host_str() == parsed_target.host_str()
                 && orig.port_or_known_default() == parsed_target.port_or_known_default()
         })
         .unwrap_or(false);
+    let same_site = origin_parsed
+        .as_ref()
+        .map(|orig| is_same_registrable_site(orig, &parsed_target))
+        .unwrap_or(false);
+    let allow_auth_headers = same_origin || same_site;
 
     let primary_client = if let Some(ref c) = entry.client {
         c.clone()
@@ -977,46 +1195,88 @@ async fn fetch_upstream_for_relay(
         state.relay_client.clone()
     };
 
-    let mut primary_res =
-        send_relay_request(&primary_client, entry, parsed_target.clone(), same_origin, incoming_headers)
-            .send()
-            .await;
-
-    // Quick single retry on transient 429/502/503/504 responses
-    if matches!(&primary_res, Ok(resp) if is_retryable_upstream_status(resp.status())) {
-        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-        primary_res = send_relay_request(
+    let total_deadline = std::time::Instant::now() + std::time::Duration::from_secs(16);
+    let mut primary_res = tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        send_relay_request(
             &primary_client,
             entry,
             parsed_target.clone(),
-            same_origin,
+            allow_auth_headers,
             incoming_headers,
         )
-        .send()
-        .await;
+        .send(),
+    )
+    .await
+    .map_err(|_| "Relay upstream request timed out (12s)".to_string())
+    .and_then(|r| r.map_err(|e| e.to_string()));
+
+    // Quick single retry on transient 408/429/500/502/503/504 (or LL-HLS segment 404 replication lag)
+    let retryable_status = matches!(
+        &primary_res,
+        Ok(resp) if is_retryable_upstream_status(resp.status())
+            || (is_segment && resp.status() == reqwest::StatusCode::NOT_FOUND)
+    );
+    if retryable_status
+        && !entry.cancelled.load(std::sync::atomic::Ordering::Acquire)
+        && std::time::Instant::now() + std::time::Duration::from_secs(2) < total_deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let remain = total_deadline.saturating_duration_since(std::time::Instant::now());
+        if !remain.is_zero() {
+            primary_res = tokio::time::timeout(
+                remain,
+                send_relay_request(
+                    &primary_client,
+                    entry,
+                    parsed_target.clone(),
+                    allow_auth_headers,
+                    incoming_headers,
+                )
+                .send(),
+            )
+            .await
+            .map_err(|_| "Relay upstream retry timed out".to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()));
+        }
     }
 
     let already_succeeded = entry
         .has_succeeded_once
         .load(std::sync::atomic::Ordering::Relaxed);
 
-    if already_succeeded && same_origin {
+    // Once the relay has succeeded at least once, never enter the multi-profile TLS fallback
+    // loop (even for cross-origin CDN segments) so we stay well under FFmpeg's 25s rw_timeout.
+    if already_succeeded {
         match primary_res {
             Ok(resp) => return Ok(resp),
-            Err(_) => {
-                // Single quick retry on transient network blip using the proven TLS profile
-                // instead of cycling through 6 fallback profiles (which triggers FFmpeg rw_timeout).
-                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-                return send_relay_request(
-                    &primary_client,
-                    entry,
-                    parsed_target,
-                    same_origin,
-                    incoming_headers,
+            Err(e) => {
+                if entry.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err("Relay cancelled".to_string());
+                }
+                let remain = total_deadline.saturating_duration_since(std::time::Instant::now());
+                if remain < std::time::Duration::from_secs(2) {
+                    return Err(e);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let remain2 = total_deadline.saturating_duration_since(std::time::Instant::now());
+                if remain2.is_zero() {
+                    return Err(e);
+                }
+                return tokio::time::timeout(
+                    remain2,
+                    send_relay_request(
+                        &primary_client,
+                        entry,
+                        parsed_target,
+                        allow_auth_headers,
+                        incoming_headers,
+                    )
+                    .send(),
                 )
-                .send()
                 .await
-                .map_err(|e| e.to_string());
+                .map_err(|_| e)
+                .and_then(|r| r.map_err(|err| err.to_string()));
             }
         }
     }
@@ -1045,13 +1305,16 @@ async fn fetch_upstream_for_relay(
     };
 
     if !should_fallback {
-        return primary_res.map_err(|e| e.to_string());
+        return primary_res;
     }
 
     let mut last_resp = primary_res;
-    let fallback_deadline = std::time::Instant::now() + std::time::Duration::from_secs(16);
     for alt_profile in RelayTlsProfile::fallback_order(entry.tls_profile) {
-        if std::time::Instant::now() >= fallback_deadline {
+        if entry.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("Relay cancelled".to_string());
+        }
+        let remain = total_deadline.saturating_duration_since(std::time::Instant::now());
+        if remain < std::time::Duration::from_millis(500) {
             break;
         }
         let Ok(alt_client) =
@@ -1060,12 +1323,12 @@ async fn fetch_upstream_for_relay(
             continue;
         };
         if let Ok(Ok(resp)) = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
+            remain.min(std::time::Duration::from_secs(3)),
             send_relay_request(
                 &alt_client,
                 entry,
                 parsed_target.clone(),
-                same_origin,
+                allow_auth_headers,
                 incoming_headers,
             )
             .send(),
@@ -1082,7 +1345,7 @@ async fn fetch_upstream_for_relay(
                     alt_profile,
                     resp.status().as_u16()
                 ));
-                if same_origin {
+                if same_origin || same_site {
                     let mut map = state.hls_relays.write_unpoisoned();
                     if let Some(stored) = map.get_mut(token) {
                         stored.tls_profile = alt_profile;
@@ -1095,7 +1358,7 @@ async fn fetch_upstream_for_relay(
         }
     }
 
-    last_resp.map_err(|e| e.to_string())
+    last_resp
 }
 
 fn format_upstream_error_detail(resp: &reqwest::Response) -> String {
@@ -1114,8 +1377,29 @@ fn format_upstream_error_detail(resp: &reqwest::Response) -> String {
 fn is_playlist_denied_status(status: StatusCode) -> bool {
     matches!(
         status,
-        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::GONE
+        StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::NOT_ACCEPTABLE
+            | StatusCode::GONE
+            | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
     )
+}
+
+const MAX_RELAY_PLAYLIST_BYTES: usize = 4 * 1024 * 1024;
+
+fn check_and_mark_mouflon(entry: &HlsRelayEntry, body_text: &str, host: &str) {
+    if body_text.contains("#EXT-X-MOUFLON:") {
+        let was_set = entry
+            .mouflon_protected
+            .swap(true, std::sync::atomic::Ordering::Release);
+        if !was_set {
+            crate::logger::warn(&format!(
+                "HLS relay detected #EXT-X-MOUFLON obfuscation from {} (Stripchat); flagging for fallback",
+                host
+            ));
+        }
+    }
 }
 
 async fn serve_hls_relay_playlist(
@@ -1134,6 +1418,15 @@ async fn serve_hls_relay_playlist(
     let Some(entry) = entry_opt else {
         return (StatusCode::NOT_FOUND, "Relay not found").into_response();
     };
+    if entry.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        let mut resp = Response::new(Body::from("#EXTM3U\n#EXT-X-ENDLIST\n"));
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/vnd.apple.mpegurl"),
+        );
+        return resp;
+    }
 
     let upstream_url = match uri.query() {
         Some(q) if !q.is_empty() => {
@@ -1152,11 +1445,23 @@ async fn serve_hls_relay_playlist(
         &entry,
         &upstream_url,
         Some(&incoming_headers),
+        false,
     )
     .await
     {
         Ok(r) => r,
         Err(e) => {
+            if entry.cancelled.load(std::sync::atomic::Ordering::Acquire)
+                || e == "Relay cancelled"
+            {
+                let mut resp = Response::new(Body::from("#EXTM3U\n#EXT-X-ENDLIST\n"));
+                *resp.status_mut() = StatusCode::OK;
+                resp.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/vnd.apple.mpegurl"),
+                );
+                return resp;
+            }
             crate::logger::warn(&format!("HLS relay playlist upstream error: {}", e));
             return (StatusCode::BAD_GATEWAY, format!("Upstream error: {}", e)).into_response();
         }
@@ -1190,7 +1495,7 @@ async fn serve_hls_relay_playlist(
         return (status, body_text).into_response();
     }
 
-    let body_text = match upstream.text().await {
+    let body_text = match read_body_capped(upstream, MAX_RELAY_PLAYLIST_BYTES).await {
         Ok(t) => t,
         Err(e) => {
             crate::logger::warn(&format!("HLS relay playlist read error: {}", e));
@@ -1201,6 +1506,7 @@ async fn serve_hls_relay_playlist(
     entry
         .consecutive_playlist_denied
         .store(0, std::sync::atomic::Ordering::Relaxed);
+    check_and_mark_mouflon(&entry, &body_text, final_url.host_str().unwrap_or("cdn"));
 
     let rewritten = rewrite_m3u8_uris_resolved(&body_text, &token, &final_url);
     let mut resp = Response::new(Body::from(rewritten));
@@ -1230,18 +1536,29 @@ async fn forward_relay_upstream_url(
     let Some(entry) = entry_opt else {
         return (StatusCode::NOT_FOUND, "Relay not found").into_response();
     };
+    if entry.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        return (StatusCode::GONE, "Relay cancelled").into_response();
+    }
 
+    let is_likely_m3u8 = hint_name.eq_ignore_ascii_case("playlist.m3u8")
+        || upstream_url.to_ascii_lowercase().contains(".m3u8");
     let upstream = match fetch_upstream_for_relay(
         &state,
         &token,
         &entry,
         &upstream_url,
         incoming_headers,
+        !is_likely_m3u8,
     )
     .await
     {
         Ok(r) => r,
         Err(e) => {
+            if entry.cancelled.load(std::sync::atomic::Ordering::Acquire)
+                || e == "Relay cancelled"
+            {
+                return (StatusCode::GONE, "Relay cancelled").into_response();
+            }
             crate::logger::warn(&format!("HLS relay asset upstream error: {}", e));
             return (StatusCode::BAD_GATEWAY, format!("Upstream error: {}", e)).into_response();
         }
@@ -1295,13 +1612,22 @@ async fn forward_relay_upstream_url(
                 .consecutive_playlist_denied
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+    } else if status.is_success() {
+        entry
+            .consecutive_segment_denied
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    } else if is_playlist_denied_status(status) {
+        entry
+            .consecutive_segment_denied
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     if is_m3u8 && status.is_success() {
-        let text = match upstream.text().await {
+        let text = match read_body_capped(upstream, MAX_RELAY_PLAYLIST_BYTES).await {
             Ok(t) => t,
             Err(e) => return (StatusCode::BAD_GATEWAY, format!("Read error: {}", e)).into_response(),
         };
+        check_and_mark_mouflon(&entry, &text, final_url.host_str().unwrap_or("cdn"));
         let rewritten = rewrite_m3u8_uris_resolved(&text, &token, &final_url);
         let mut resp = Response::new(Body::from(rewritten));
         *resp.status_mut() = StatusCode::OK;
@@ -1386,7 +1712,15 @@ async fn serve_hls_relay_encoded_with_hint(
         return (StatusCode::BAD_REQUEST, "Disallowed relay URL").into_response();
     }
 
-    let upstream_url = match uri.query() {
+    let (sv_sig, clean_query) = strip_sv_sig_query(uri.query());
+    let Some(sig) = sv_sig else {
+        return (StatusCode::FORBIDDEN, "Missing relay signature").into_response();
+    };
+    if !verify_relay_encoded_url_sig(&token, &encoded_url, &sig) {
+        return (StatusCode::FORBIDDEN, "Invalid relay signature").into_response();
+    }
+
+    let upstream_url = match clean_query {
         Some(q) if !q.is_empty() => {
             if decoded_url.contains('?') {
                 format!("{}&{}", decoded_url, q)
@@ -1453,6 +1787,679 @@ async fn serve_hls_relay_rel(
     serve_hls_relay_asset(state, token, rel_path, incoming_headers, uri, false).await
 }
 
+fn xml_unescape_attr(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn xml_escape_attr(raw: &str) -> String {
+    raw.replace('&', "&amp;").replace('"', "&quot;")
+}
+
+fn extract_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let name_bytes = attr_name.as_bytes();
+    let mut pos = 0usize;
+    while pos + name_bytes.len() < bytes.len() {
+        let found = tag[pos..].find(attr_name)?;
+        let idx = pos + found;
+        let prev_ok = idx == 0
+            || matches!(
+                bytes[idx - 1],
+                b' ' | b'\t' | b'\r' | b'\n'
+            );
+        let after = idx + name_bytes.len();
+        if !prev_ok || after >= bytes.len() {
+            pos = after;
+            continue;
+        }
+        let mut cursor = after;
+        while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t' | b'\r' | b'\n') {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() || bytes[cursor] != b'=' {
+            pos = after;
+            continue;
+        }
+        cursor += 1;
+        while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t' | b'\r' | b'\n') {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() {
+            return None;
+        }
+        let quote = bytes[cursor];
+        if quote != b'"' && quote != b'\'' {
+            pos = cursor;
+            continue;
+        }
+        let val_start = cursor + 1;
+        let rel_end = tag[val_start..].find(quote as char)?;
+        return Some(xml_unescape_attr(&tag[val_start..val_start + rel_end]));
+    }
+    None
+}
+
+fn parse_dash_frame_rate(raw: &str) -> f64 {
+    let trimmed = raw.trim();
+    if let Some((num_s, den_s)) = trimmed.split_once('/') {
+        let num = num_s.trim().parse::<f64>().unwrap_or(0.0);
+        let den = den_s.trim().parse::<f64>().unwrap_or(0.0);
+        if den > 0.0 {
+            return num / den;
+        }
+        return 0.0;
+    }
+    trimmed.parse::<f64>().unwrap_or(0.0)
+}
+
+fn is_dash_mpegts_incompatible_codec(codecs: &str) -> bool {
+    let lower = codecs.trim().to_ascii_lowercase();
+    lower.starts_with("vp8")
+        || lower.starts_with("vp9")
+        || lower.starts_with("vp09")
+        || lower.starts_with("av01")
+        || lower.starts_with("av1")
+}
+
+fn is_dash_h264_codec(codecs: &str) -> bool {
+    let lower = codecs.trim().to_ascii_lowercase();
+    lower.starts_with("avc") || lower.contains("h264") || lower.contains("h.264")
+}
+
+fn is_dash_aac_codec(codecs: &str) -> bool {
+    let lower = codecs.trim().to_ascii_lowercase();
+    lower.starts_with("mp4a") || lower.contains("aac")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DashRepKind {
+    Video,
+    Audio,
+    Caption,
+}
+
+#[derive(Debug, Clone)]
+struct DashRepInfo {
+    adapt_idx: usize,
+    rep_idx: usize,
+    kind: DashRepKind,
+    height: u32,
+    frame_rate: f64,
+    bandwidth: u64,
+    is_h264: bool,
+    is_mpegts_compatible: bool,
+    is_aac: bool,
+    xml_block: String,
+    adapt_base_url: Option<String>,
+}
+
+struct DashAdaptationBlock {
+    open_tag: String,
+    close_tag: &'static str,
+    prefix_inner: String,
+    suffix_inner: String,
+    reps: Vec<DashRepInfo>,
+    raw_block: String,
+}
+
+fn extract_tag_spans(xml: &str, tag_name: &str) -> Vec<(usize, usize, String, String)> {
+    let open_needle = format!("<{}", tag_name);
+    let close_needle = format!("</{}>", tag_name);
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let bytes = xml.as_bytes();
+    while pos < xml.len() {
+        let Some(rel) = xml[pos..].find(&open_needle) else {
+            break;
+        };
+        let start = pos + rel;
+        let after_name = start + open_needle.len();
+        if after_name >= bytes.len()
+            || !matches!(bytes[after_name], b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
+        {
+            pos = after_name;
+            continue;
+        }
+        let Some(gt_rel) = xml[after_name..].find('>') else {
+            break;
+        };
+        let gt_pos = after_name + gt_rel;
+        let open_tag = xml[start..=gt_pos].to_string();
+        if open_tag.trim_end().ends_with("/>") {
+            if tag_name == "Representation" {
+                out.push((start, gt_pos + 1, open_tag, String::new()));
+            }
+            pos = gt_pos + 1;
+            continue;
+        }
+        let inner_start = gt_pos + 1;
+        let Some(close_rel) = xml[inner_start..].find(&close_needle) else {
+            break;
+        };
+        let inner_end = inner_start + close_rel;
+        let end = inner_end + close_needle.len();
+        let inner = xml[inner_start..inner_end].to_string();
+        out.push((start, end, open_tag, inner));
+        pos = end;
+    }
+    out
+}
+
+fn extract_first_base_url(xml: &str) -> Option<String> {
+    let spans = extract_tag_spans(xml, "BaseURL");
+    spans
+        .into_iter()
+        .next()
+        .map(|(_, _, _, inner)| xml_unescape_attr(inner.trim()))
+        .filter(|s| !s.is_empty())
+}
+
+fn strip_base_url_tags(xml: &str) -> String {
+    let spans = extract_tag_spans(xml, "BaseURL");
+    if spans.is_empty() {
+        return xml.to_string();
+    }
+    let mut out = String::with_capacity(xml.len());
+    let mut last = 0usize;
+    for (start, end, _, _) in spans {
+        out.push_str(&xml[last..start]);
+        last = end;
+    }
+    out.push_str(&xml[last..]);
+    out
+}
+
+fn parse_dash_adaptation_blocks(mpd_xml: &str) -> (Vec<(usize, usize)>, Vec<DashAdaptationBlock>) {
+    let spans = extract_tag_spans(mpd_xml, "AdaptationSet");
+    let mut ranges = Vec::with_capacity(spans.len());
+    let mut blocks = Vec::with_capacity(spans.len());
+
+    for (adapt_idx, (start, end, open_tag, inner)) in spans.into_iter().enumerate() {
+        ranges.push((start, end));
+        let raw_block = mpd_xml[start..end].to_string();
+        let adapt_mime = extract_xml_attr(&open_tag, "mimeType")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let adapt_codecs = extract_xml_attr(&open_tag, "codecs").unwrap_or_default();
+        let adapt_base_url = extract_first_base_url(&inner);
+
+        let rep_spans = extract_tag_spans(&inner, "Representation");
+        let (prefix_inner, suffix_inner) = if let (Some(first), Some(last)) =
+            (rep_spans.first(), rep_spans.last())
+        {
+            (inner[..first.0].to_string(), inner[last.1..].to_string())
+        } else {
+            (inner.clone(), String::new())
+        };
+
+        let mut reps = Vec::with_capacity(rep_spans.len());
+        for (rep_idx, (rs, re, rep_open, _rep_inner)) in rep_spans.into_iter().enumerate() {
+            let mime = extract_xml_attr(&rep_open, "mimeType")
+                .map(|s| s.to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| adapt_mime.clone());
+            let codecs = extract_xml_attr(&rep_open, "codecs")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| adapt_codecs.clone());
+            let codecs_lower = codecs.to_ascii_lowercase();
+            let height = extract_xml_attr(&rep_open, "height")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            let frame_rate = extract_xml_attr(&rep_open, "frameRate")
+                .map(|s| parse_dash_frame_rate(&s))
+                .unwrap_or(0.0);
+            let bandwidth = extract_xml_attr(&rep_open, "bandwidth")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let has_audio_rate = extract_xml_attr(&rep_open, "audioSamplingRate").is_some();
+
+            let is_caption = mime.starts_with("text/")
+                || mime.contains("ttml")
+                || mime.contains("vtt")
+                || codecs_lower.contains("wvtt")
+                || codecs_lower.contains("stpp")
+                || (mime == "application/mp4" && height == 0 && !has_audio_rate && !is_dash_aac_codec(&codecs_lower));
+
+            let kind = if is_caption {
+                DashRepKind::Caption
+            } else if mime.starts_with("video/") || height > 0 {
+                DashRepKind::Video
+            } else if mime.starts_with("audio/")
+                || has_audio_rate
+                || is_dash_aac_codec(&codecs_lower)
+                || codecs_lower.contains("opus")
+                || codecs_lower.contains("mp3")
+                || codecs_lower.contains("ec-3")
+                || codecs_lower.contains("ac-3")
+            {
+                DashRepKind::Audio
+            } else {
+                DashRepKind::Caption
+            };
+
+            reps.push(DashRepInfo {
+                adapt_idx,
+                rep_idx,
+                kind,
+                height,
+                frame_rate,
+                bandwidth,
+                is_h264: is_dash_h264_codec(&codecs_lower),
+                is_mpegts_compatible: !is_dash_mpegts_incompatible_codec(&codecs_lower),
+                is_aac: is_dash_aac_codec(&codecs_lower),
+                xml_block: inner[rs..re].to_string(),
+                adapt_base_url: adapt_base_url.clone(),
+            });
+        }
+
+        blocks.push(DashAdaptationBlock {
+            open_tag,
+            close_tag: "</AdaptationSet>",
+            prefix_inner,
+            suffix_inner,
+            reps,
+            raw_block,
+        });
+    }
+
+    (ranges, blocks)
+}
+
+fn select_best_dash_video_rep<'a>(
+    blocks: &'a [DashAdaptationBlock],
+    max_height: u32,
+) -> Option<&'a DashRepInfo> {
+    let videos: Vec<&DashRepInfo> = blocks
+        .iter()
+        .flat_map(|b| b.reps.iter())
+        .filter(|r| r.kind == DashRepKind::Video)
+        .collect();
+    if videos.is_empty() {
+        return None;
+    }
+
+    let mut within: Vec<&DashRepInfo> = videos
+        .iter()
+        .copied()
+        .filter(|r| max_height == 0 || r.height == 0 || r.height <= max_height)
+        .collect();
+
+    if !within.is_empty() {
+        within.sort_by(|a, b| {
+            b.is_mpegts_compatible
+                .cmp(&a.is_mpegts_compatible)
+                .then_with(|| b.is_h264.cmp(&a.is_h264))
+                .then_with(|| b.height.cmp(&a.height))
+                .then_with(|| {
+                    b.frame_rate
+                        .partial_cmp(&a.frame_rate)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| b.bandwidth.cmp(&a.bandwidth))
+        });
+        return within.into_iter().next();
+    }
+
+    let mut above = videos;
+    above.sort_by(|a, b| {
+        b.is_mpegts_compatible
+            .cmp(&a.is_mpegts_compatible)
+            .then_with(|| b.is_h264.cmp(&a.is_h264))
+            .then_with(|| a.height.cmp(&b.height))
+            .then_with(|| {
+                b.frame_rate
+                    .partial_cmp(&a.frame_rate)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| b.bandwidth.cmp(&a.bandwidth))
+    });
+    above.into_iter().next()
+}
+
+fn select_best_dash_audio_rep(blocks: &[DashAdaptationBlock]) -> Option<&DashRepInfo> {
+    let mut audios: Vec<&DashRepInfo> = blocks
+        .iter()
+        .flat_map(|b| b.reps.iter())
+        .filter(|r| r.kind == DashRepKind::Audio)
+        .collect();
+    if audios.is_empty() {
+        return None;
+    }
+    audios.sort_by(|a, b| {
+        b.is_aac
+            .cmp(&a.is_aac)
+            .then_with(|| b.bandwidth.cmp(&a.bandwidth))
+    });
+    audios.into_iter().next()
+}
+
+pub fn select_dash_best_video_height(mpd_xml: &str, max_height: u32) -> Option<u32> {
+    let (_, blocks) = parse_dash_adaptation_blocks(mpd_xml);
+    let chosen = select_best_dash_video_rep(&blocks, max_height)?;
+    if chosen.height > 0 {
+        Some(chosen.height)
+    } else {
+        None
+    }
+}
+
+fn rewrite_dash_segment_url(raw_val: &str, base_url: &reqwest::Url, token: &str) -> String {
+    let unescaped = xml_unescape_attr(raw_val.trim());
+    if unescaped.is_empty() {
+        return raw_val.to_string();
+    }
+    let resolved = if unescaped.starts_with("http://") || unescaped.starts_with("https://") {
+        unescaped
+    } else {
+        match base_url.join(&unescaped) {
+            Ok(joined) => joined.to_string(),
+            Err(_) => return xml_escape_attr(&unescaped),
+        }
+    };
+    let (without_frag, _frag) = resolved
+        .split_once('#')
+        .map(|(a, b)| (a, Some(b)))
+        .unwrap_or((&resolved, None));
+    let (path_part, query_part) = without_frag
+        .split_once('?')
+        .map(|(a, b)| (a, Some(b)))
+        .unwrap_or((without_frag, None));
+
+    let search_slice = match path_part.find('$') {
+        Some(dollar_idx) => &path_part[..dollar_idx],
+        None => path_part,
+    };
+    let Some(slash_idx) = search_slice.rfind('/') else {
+        return xml_escape_attr(&resolved);
+    };
+    // Ensure prefix still includes the scheme/host boundary (not just "https:/")
+    let scheme_sep = path_part.find("://").map(|i| i + 3).unwrap_or(0);
+    if slash_idx < scheme_sep {
+        return xml_escape_attr(&resolved);
+    }
+
+    let prefix = &path_part[..=slash_idx];
+    let tail_path = &path_part[slash_idx + 1..];
+    if tail_path.is_empty() {
+        return xml_escape_attr(&resolved);
+    }
+    let encoded_prefix = URL_SAFE_NO_PAD.encode(prefix.as_bytes());
+    let sig = sign_relay_encoded_url(token, &encoded_prefix);
+    let rewritten = match query_part {
+        Some(q) if !q.is_empty() => format!(
+            "/dash-relay/{}/d/{}/{}/{}?{}",
+            token, encoded_prefix, sig, tail_path, q
+        ),
+        _ => format!(
+            "/dash-relay/{}/d/{}/{}/{}",
+            token, encoded_prefix, sig, tail_path
+        ),
+    };
+    xml_escape_attr(&rewritten)
+}
+
+fn rewrite_dash_template_attrs(xml_fragment: &str, base_url: &reqwest::Url, token: &str) -> String {
+    let mut current = xml_fragment.to_string();
+    for attr in ["initialization=\"", "media=\""] {
+        let mut out = String::with_capacity(current.len() + 128);
+        let mut pos = 0usize;
+        let bytes = current.as_bytes();
+        while pos < current.len() {
+            let Some(rel) = current[pos..].find(attr) else {
+                out.push_str(&current[pos..]);
+                break;
+            };
+            let idx = pos + rel;
+            let prev_ok = idx == 0 || matches!(bytes[idx - 1], b' ' | b'\t' | b'\r' | b'\n');
+            if !prev_ok {
+                out.push_str(&current[pos..idx + attr.len()]);
+                pos = idx + attr.len();
+                continue;
+            }
+            let val_start = idx + attr.len();
+            let Some(end_rel) = current[val_start..].find('"') else {
+                out.push_str(&current[pos..]);
+                break;
+            };
+            let val_end = val_start + end_rel;
+            let raw_val = &current[val_start..val_end];
+            let rewritten = rewrite_dash_segment_url(raw_val, base_url, token);
+            out.push_str(&current[pos..val_start]);
+            out.push_str(&rewritten);
+            out.push('"');
+            pos = val_end + 1;
+        }
+        current = out;
+    }
+    current
+}
+
+pub(crate) fn filter_and_rewrite_dash_mpd(
+    mpd_xml: &str,
+    token: &str,
+    manifest_url: &reqwest::Url,
+    max_height: u32,
+) -> String {
+    let (ranges, blocks) = parse_dash_adaptation_blocks(mpd_xml);
+    if blocks.is_empty() {
+        return rewrite_dash_template_attrs(mpd_xml, manifest_url, token);
+    }
+
+    // Resolve optional MPD-level <BaseURL> before the first <AdaptationSet>
+    let mpd_base_url = extract_first_base_url(&mpd_xml[..ranges[0].0])
+        .and_then(|b| manifest_url.join(&b).ok())
+        .unwrap_or_else(|| manifest_url.clone());
+
+    let best_video = select_best_dash_video_rep(&blocks, max_height);
+    let best_audio = select_best_dash_audio_rep(&blocks);
+    let chosen_video_key = best_video.map(|r| (r.adapt_idx, r.rep_idx));
+    let chosen_audio_key = best_audio.map(|r| (r.adapt_idx, r.rep_idx));
+    let keep_all_non_caption = chosen_video_key.is_none();
+
+    let mut out = String::with_capacity(mpd_xml.len());
+    let mut last = 0usize;
+    for (idx, (start, end)) in ranges.into_iter().enumerate() {
+        let header_slice = strip_base_url_tags(&mpd_xml[last..start]);
+        out.push_str(&header_slice);
+        let block = &blocks[idx];
+
+        let kept_reps: Vec<&DashRepInfo> = block
+            .reps
+            .iter()
+            .filter(|r| {
+                if keep_all_non_caption {
+                    r.kind != DashRepKind::Caption
+                } else {
+                    Some((r.adapt_idx, r.rep_idx)) == chosen_video_key
+                        || Some((r.adapt_idx, r.rep_idx)) == chosen_audio_key
+                }
+            })
+            .collect();
+
+        if !kept_reps.is_empty() {
+            let eff_adapt_base = kept_reps[0]
+                .adapt_base_url
+                .as_deref()
+                .and_then(|b| mpd_base_url.join(b).ok())
+                .unwrap_or_else(|| mpd_base_url.clone());
+
+            let prefix_clean = strip_base_url_tags(&block.prefix_inner);
+            let suffix_clean = strip_base_url_tags(&block.suffix_inner);
+            let mut rebuilt = String::new();
+            rebuilt.push_str(&block.open_tag);
+            rebuilt.push_str(&rewrite_dash_template_attrs(&prefix_clean, &eff_adapt_base, token));
+            for rep in kept_reps {
+                let rep_base = extract_first_base_url(&rep.xml_block)
+                    .and_then(|b| eff_adapt_base.join(&b).ok())
+                    .unwrap_or_else(|| eff_adapt_base.clone());
+                let rep_clean = strip_base_url_tags(&rep.xml_block);
+                rebuilt.push_str(&rewrite_dash_template_attrs(&rep_clean, &rep_base, token));
+            }
+            rebuilt.push_str(&rewrite_dash_template_attrs(&suffix_clean, &eff_adapt_base, token));
+            rebuilt.push_str(block.close_tag);
+            out.push_str(&rebuilt);
+        } else if blocks.iter().all(|b| b.reps.is_empty()) {
+            out.push_str(&rewrite_dash_template_attrs(&block.raw_block, &mpd_base_url, token));
+        }
+
+        last = end;
+    }
+    out.push_str(&strip_base_url_tags(&mpd_xml[last..]));
+    out
+}
+
+async fn serve_dash_relay_manifest(
+    State(state): State<PreviewServerState>,
+    AxumPath(token): AxumPath<String>,
+    incoming_headers: axum::http::HeaderMap,
+    uri: Uri,
+) -> Response {
+    if !is_valid_session_id(&token) {
+        return (StatusCode::BAD_REQUEST, "Invalid relay token").into_response();
+    }
+    let entry_opt = {
+        let map = state.hls_relays.read_unpoisoned();
+        map.get(&token).cloned()
+    };
+    let Some(entry) = entry_opt else {
+        return (StatusCode::NOT_FOUND, "Relay not found").into_response();
+    };
+    if entry.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        return (StatusCode::GONE, "Relay cancelled").into_response();
+    }
+
+    let upstream_url = match uri.query() {
+        Some(q) if !q.is_empty() => {
+            if entry.playlist_url.contains('?') {
+                format!("{}&{}", entry.playlist_url, q)
+            } else {
+                format!("{}?{}", entry.playlist_url, q)
+            }
+        }
+        _ => entry.playlist_url.clone(),
+    };
+
+    let upstream = match fetch_upstream_for_relay(
+        &state,
+        &token,
+        &entry,
+        &upstream_url,
+        Some(&incoming_headers),
+        false,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            if entry.cancelled.load(std::sync::atomic::Ordering::Acquire)
+                || e == "Relay cancelled"
+            {
+                return (StatusCode::GONE, "Relay cancelled").into_response();
+            }
+            crate::logger::warn(&format!("DASH relay manifest upstream error: {}", e));
+            return (StatusCode::BAD_GATEWAY, format!("Upstream error: {}", e)).into_response();
+        }
+    };
+
+    let final_url = upstream.url().clone();
+    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let err_detail = (!status.is_success()).then(|| format_upstream_error_detail(&upstream));
+    if !status.is_success() {
+        let body_text = read_body_capped(upstream, 8192).await.unwrap_or_default();
+        if is_playlist_denied_status(status) {
+            entry
+                .consecutive_playlist_denied
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let detail = err_detail.unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+        crate::activity_log::record(
+            crate::activity_log::ActivityLogInput::new(
+                crate::activity_log::LogLevel::Warn,
+                crate::activity_log::LogCategory::Recording,
+                "dash_relay_denied",
+                format!(
+                    "DASH relay manifest {} từ {}",
+                    detail,
+                    final_url.host_str().unwrap_or("cdn")
+                ),
+            )
+            .error_code("RELAY_PLAYLIST_DENIED")
+            .details(format!(
+                "Host: {}\nStatus: {}",
+                final_url.host_str().unwrap_or("cdn"),
+                detail
+            )),
+        );
+        return (status, body_text).into_response();
+    }
+
+    let body_text = match read_body_capped(upstream, MAX_RELAY_PLAYLIST_BYTES).await {
+        Ok(t) => t,
+        Err(e) => {
+            crate::logger::warn(&format!("DASH relay manifest read error: {}", e));
+            return (StatusCode::BAD_GATEWAY, format!("Read error: {}", e)).into_response();
+        }
+    };
+
+    entry
+        .consecutive_playlist_denied
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+
+    let rewritten = filter_and_rewrite_dash_mpd(&body_text, &token, &final_url, entry.max_height);
+    let mut resp = Response::new(Body::from(rewritten));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/dash+xml"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    resp
+}
+
+async fn serve_dash_relay_segment(
+    State(state): State<PreviewServerState>,
+    AxumPath((token, encoded_prefix, sig, tail)): AxumPath<(String, String, String, String)>,
+    incoming_headers: axum::http::HeaderMap,
+    uri: Uri,
+) -> Response {
+    if !is_valid_session_id(&token) {
+        return (StatusCode::BAD_REQUEST, "Invalid relay token").into_response();
+    }
+    if encoded_prefix.is_empty() || encoded_prefix.len() > 8192 {
+        return (StatusCode::BAD_REQUEST, "Invalid encoded relay prefix").into_response();
+    }
+    if !verify_relay_encoded_url_sig(&token, &encoded_prefix, &sig) {
+        return (StatusCode::FORBIDDEN, "Invalid relay signature").into_response();
+    }
+    if !is_safe_relay_rel_path(&tail) {
+        return (StatusCode::BAD_REQUEST, "Invalid relay segment path").into_response();
+    }
+    let Ok(prefix_bytes) = URL_SAFE_NO_PAD.decode(encoded_prefix.as_bytes()) else {
+        return (StatusCode::BAD_REQUEST, "Malformed base64 relay prefix").into_response();
+    };
+    let Ok(prefix) = String::from_utf8(prefix_bytes) else {
+        return (StatusCode::BAD_REQUEST, "Non-UTF8 relay prefix").into_response();
+    };
+    if !prefix.ends_with('/') || is_public_http_url(&prefix).is_err() {
+        return (StatusCode::BAD_REQUEST, "Disallowed relay prefix").into_response();
+    }
+    let upstream_url = match uri.query() {
+        Some(q) if !q.is_empty() => format!("{}{}?{}", prefix, tail, q),
+        _ => format!("{}{}", prefix, tail),
+    };
+    if is_public_http_url(&upstream_url).is_err() {
+        return (StatusCode::BAD_REQUEST, "Disallowed relay URL").into_response();
+    }
+    forward_relay_upstream_url(state, token, upstream_url, &tail, Some(&incoming_headers)).await
+}
+
 pub fn build_router(state: PreviewServerState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list([
@@ -1474,6 +2481,14 @@ pub fn build_router(state: PreviewServerState) -> Router {
         )
         .route("/hls-relay/{token}/root/{*rel_path}", get(serve_hls_relay_root))
         .route("/hls-relay/{token}/rel/{*rel_path}", get(serve_hls_relay_rel))
+        .route(
+            "/dash-relay/{token}/manifest.mpd",
+            get(serve_dash_relay_manifest),
+        )
+        .route(
+            "/dash-relay/{token}/d/{encoded_prefix}/{sig}/{*tail}",
+            get(serve_dash_relay_segment),
+        )
         .route("/live/{session_id}/snapshot.jpg", get(serve_live_snapshot))
         .route("/live/{session_id}/{filename}", get(serve_live_hls))
         .route("/recordings/{recording_id}", get(serve_recording))
@@ -1588,8 +2603,10 @@ mod tests {
         assert!(map_line.contains("/hls-relay/tok-9/u/"));
 
         let seg1_line = lines.iter().find(|l| l.starts_with("/hls-relay/tok-9/u/") && !l.contains("EXT")).unwrap();
-        assert!(seg1_line.ends_with("/seg.ts"));
-        let enc1 = seg1_line
+        let seg1_path = seg1_line.split('?').next().unwrap();
+        assert!(seg1_path.ends_with("/seg.ts"));
+        assert!(seg1_line.contains("?sv_sig="));
+        let enc1 = seg1_path
             .trim_start_matches("/hls-relay/tok-9/u/")
             .split('/')
             .next()
@@ -1598,8 +2615,10 @@ mod tests {
         assert_eq!(dec1, "https://edge-cdn-99.mmcdn.com/live/stream_a/seg_001.ts?part=1");
 
         let seg2_line = lines.last().unwrap();
-        assert!(seg2_line.ends_with("/seg.ts"));
-        let enc2 = seg2_line
+        let seg2_path = seg2_line.split('?').next().unwrap();
+        assert!(seg2_path.ends_with("/seg.ts"));
+        assert!(seg2_line.contains("?sv_sig="));
+        let enc2 = seg2_path
             .trim_start_matches("/hls-relay/tok-9/u/")
             .split('/')
             .next()
@@ -1615,9 +2634,10 @@ mod tests {
         let rewritten = rewrite_m3u8_uris_resolved(master, "tok-m", &base);
         let lines: Vec<&str> = rewritten.lines().collect();
         let media_line = lines.iter().find(|l| l.starts_with("#EXT-X-MEDIA:")).unwrap();
-        assert!(media_line.contains("/playlist.m3u8\""));
+        assert!(media_line.contains("/playlist.m3u8?sv_sig="));
         let variant_line = lines.last().unwrap();
-        assert!(variant_line.ends_with("/playlist.m3u8"));
+        assert!(variant_line.split('?').next().unwrap().ends_with("/playlist.m3u8"));
+        assert!(variant_line.contains("?sv_sig="));
     }
 
     #[tokio::test]
@@ -1658,6 +2678,11 @@ mod tests {
             is_hls: false,
             is_dash_segments: false,
             resolved_by_streamlink: false,
+            resolved_cookie_path: None,
+            resolved_cookie_browser: None,
+            stream_title: None,
+            viewer_count: None,
+            category: None,
         };
         let (mut child1, stdin1) = start_or_resume_ffmpeg(&ffmpeg, &session_dir, &stream1, None)
             .await
@@ -1802,6 +2827,11 @@ mod tests {
             ended_at: "2026-01-01T00:00:06Z".into(),
             is_edited: false,
             is_external: false,
+            is_pinned: false,
+            stream_title: None,
+            peak_viewers: None,
+            cloud_synced_at: None,
+            cloud_remote_path: None,
         };
         db.insert_recording(&rec).unwrap();
 
@@ -1866,6 +2896,14 @@ mod tests {
             last_screenshot_at: None,
             is_starred: false,
             last_live_at: None,
+            finalize_progress: None,
+            live_title: None,
+            live_viewer_count: None,
+            live_category: None,
+            title_include_keywords: Vec::new(),
+            title_exclude_keywords: Vec::new(),
+            auto_split_max_minutes_override: None,
+            auto_split_max_mb_override: None,
         };
         let cfg = crate::models::PlatformConfig::default_for(crate::models::Platform::Chaturbate);
         let probe = crate::resolver::probe_channel(
@@ -1947,6 +2985,11 @@ mod tests {
             is_hls: true,
             is_dash_segments: false,
             resolved_by_streamlink: false,
+            resolved_cookie_path: None,
+            resolved_cookie_browser: None,
+            stream_title: None,
+            viewer_count: None,
+            category: None,
         };
 
         let (child, stdin, stderr_buf) = crate::recorder::start_or_resume_ffmpeg_monitored(
@@ -1983,11 +3026,14 @@ mod tests {
         let seg_url =
             reqwest::Url::parse("https://cdn.example.com/m3u8_live/seg_01.ts?ref=index.m3u8")
                 .unwrap();
-        assert_eq!(relay_file_hint(&seg_url), "seg.ts");
+        assert_eq!(relay_file_hint(&seg_url, RelayUriHintKind::Auto), "seg.ts");
 
         let pl_url =
             reqwest::Url::parse("https://cdn.example.com/live/sub/index.m3u8?token=abc").unwrap();
-        assert_eq!(relay_file_hint(&pl_url), "playlist.m3u8");
+        assert_eq!(relay_file_hint(&pl_url, RelayUriHintKind::Auto), "playlist.m3u8");
+
+        let init_url = reqwest::Url::parse("https://cdn.example.com/live/init_map?token=abc").unwrap();
+        assert_eq!(relay_file_hint(&init_url, RelayUriHintKind::InitMap), "init.mp4");
 
         let base = reqwest::Url::parse("https://cdn.example.com/live/master.m3u8").unwrap();
         let body = "#EXTM3U\n#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=100000,URI=\"iframe_list\"\n";
@@ -1997,5 +3043,204 @@ mod tests {
             "expected EXT-X-I-FRAME-STREAM-INF URI to carry playlist.m3u8 hint, got:\n{}",
             rewritten
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_hls_relay_returns_endlist_without_502() {
+        let entry = HlsRelayEntry::from_url(
+            "https://cdn.example.com/live/index.m3u8",
+            HashMap::new(),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        entry
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        let token = "11111111-1111-4111-8111-111111111111".to_string();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let settings = Arc::new(RwLock::new(AppSettings::default_with_save_dir(
+            "C:\\Videos".to_string(),
+        )));
+        let hls_relays = Arc::new(RwLock::new(HashMap::from([(token.clone(), entry)])));
+        let state = PreviewServerState {
+            settings,
+            db,
+            editor_media: Arc::new(RwLock::new(HashMap::new())),
+            app_data_dir: std::env::temp_dir(),
+            thumb_semaphore: Arc::new(Semaphore::new(1)),
+            thumb_locks: Arc::new(Mutex::new(HashMap::new())),
+            hls_relays,
+            relay_client: build_default_relay_client(),
+            live_m3u8_cache: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/hls-relay/{}/playlist.m3u8", token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.contains("#EXT-X-ENDLIST"));
+    }
+
+    #[test]
+    fn filter_existing_segments_in_m3u8_drops_pruned_segments_and_updates_media_seq() {
+        let root = std::env::temp_dir().join(format!("sv_m3u8_filter_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("seg_00002.ts"), b"two").unwrap();
+        std::fs::write(root.join("seg_00003.ts"), b"three").unwrap();
+
+        let raw = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4.0,\nseg_00000.ts\n#EXTINF:4.0,\nseg_00001.ts\n#EXTINF:4.0,\nseg_00002.ts\n#EXTINF:4.0,\nseg_00003.ts\n";
+        let out = String::from_utf8(filter_existing_segments_in_m3u8(&root, raw.as_bytes())).unwrap();
+        assert!(out.contains("#EXT-X-MEDIA-SEQUENCE:2"));
+        assert!(!out.contains("seg_00000.ts"));
+        assert!(!out.contains("seg_00001.ts"));
+        assert!(out.contains("seg_00002.ts"));
+        assert!(out.contains("seg_00003.ts"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filter_and_rewrite_dash_mpd_selects_best_reps_strips_captions_and_rewrites_urls() {
+        let mpd = r#"<?xml version="1.0"?>
+<MPD type="dynamic" xmlns="urn:mpeg:dash:schema:mpd:2011">
+  <Period id="p0" start="PT0S">
+    <AdaptationSet segmentAlignment="true" maxWidth="1920" maxHeight="1080">
+      <Representation id="v-360" mimeType="video/mp4" codecs="avc1.4d401e" width="640" height="360" frameRate="30" bandwidth="500000">
+        <SegmentTemplate initialization="../v-360/init.m4v?ms=m_C&amp;ccb=2-4" media="../v-360/seg-$Time$.m4v?ms=m_C&amp;ccb=2-4"/>
+      </Representation>
+      <Representation id="v-720" mimeType="video/mp4" codecs="avc1.4d401f" width="1280" height="720" frameRate="30" bandwidth="2000000">
+        <SegmentTemplate initialization="../v-720/init.m4v?ms=m_C&amp;ccb=2-4" media="../v-720/seg-$Time$.m4v?ms=m_C&amp;ccb=2-4"/>
+      </Representation>
+      <Representation id="v-1080-60" mimeType="video/mp4" codecs="avc1.4d401e" width="1920" height="1080" frameRate="60" bandwidth="6500000">
+        <SegmentTemplate initialization="../v-1080/init.m4v?ms=m_C&amp;ccb=2-4" media="../v-1080/seg-$Time$.m4v?ms=m_C&amp;ccb=2-4"/>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet segmentAlignment="true">
+      <Representation id="a-67" mimeType="audio/mp4" codecs="mp4a.40.2" audioSamplingRate="48000" bandwidth="67000">
+        <SegmentTemplate initialization="../a-67/init.m4a?ms=m_C&amp;ccb=2-4" media="../a-67/seg-$Time$.m4a?ms=m_C&amp;ccb=2-4"/>
+      </Representation>
+      <Representation id="a-131" mimeType="audio/mp4" codecs="mp4a.40.2" audioSamplingRate="48000" bandwidth="131000">
+        <SegmentTemplate initialization="../a-131/init.m4a?ms=m_C&amp;ccb=2-4" media="../a-131/seg-$Time$.m4a?ms=m_C&amp;ccb=2-4"/>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet segmentAlignment="true" mimeType="application/mp4" lang="">
+      <Representation id="text-default" mimeType="application/mp4" codecs="wvtt" bandwidth="67000">
+        <SegmentTemplate initialization="../text/init.m4t?ms=m_C&amp;ccb=2-4" media="../text/seg-$Time$.m4t?ms=m_C&amp;ccb=2-4"/>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        let manifest_url =
+            reqwest::Url::parse("https://video.xx.fbcdn.net/live/dash-abr/123.mpd?oe=1").unwrap();
+
+        assert_eq!(select_dash_best_video_height(mpd, 0), Some(1080));
+        assert_eq!(select_dash_best_video_height(mpd, 720), Some(720));
+
+        let out_best = filter_and_rewrite_dash_mpd(mpd, "tok-dash", &manifest_url, 0);
+        assert!(out_best.contains(r#"id="v-1080-60""#));
+        assert!(!out_best.contains(r#"id="v-720""#));
+        assert!(!out_best.contains(r#"id="v-360""#));
+        assert!(out_best.contains(r#"id="a-131""#));
+        assert!(!out_best.contains(r#"id="a-67""#));
+        assert!(!out_best.contains(r#"id="text-default""#));
+        assert!(!out_best.contains("wvtt"));
+        assert!(out_best.contains("/dash-relay/tok-dash/d/"));
+        assert!(out_best.contains("seg-$Time$.m4v?ms=m_C&amp;ccb=2-4"));
+        assert!(out_best.contains("seg-$Time$.m4a?ms=m_C&amp;ccb=2-4"));
+
+        let out_720 = filter_and_rewrite_dash_mpd(mpd, "tok-dash", &manifest_url, 720);
+        assert!(out_720.contains(r#"id="v-720""#));
+        assert!(!out_720.contains(r#"id="v-1080-60""#));
+        assert!(out_720.contains(r#"id="a-131""#));
+    }
+
+    #[tokio::test]
+    async fn dash_relay_routes_enforce_signature_traversal_and_cancelled_checks() {
+        let entry = HlsRelayEntry::from_url(
+            "https://video.xx.fbcdn.net/live/123.mpd",
+            HashMap::new(),
+            None,
+            false,
+            false,
+        )
+        .unwrap()
+        .with_max_height(1080);
+        entry
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        let token = "22222222-2222-4222-8222-222222222222".to_string();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let settings = Arc::new(RwLock::new(AppSettings::default_with_save_dir(
+            "C:\\Videos".to_string(),
+        )));
+        let hls_relays = Arc::new(RwLock::new(HashMap::from([(token.clone(), entry)])));
+        let state = PreviewServerState {
+            settings,
+            db,
+            editor_media: Arc::new(RwLock::new(HashMap::new())),
+            app_data_dir: std::env::temp_dir(),
+            thumb_semaphore: Arc::new(Semaphore::new(1)),
+            thumb_locks: Arc::new(Mutex::new(HashMap::new())),
+            hls_relays,
+            relay_client: build_default_relay_client(),
+            live_m3u8_cache: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let app = build_router(state);
+
+        // Cancelled manifest returns 410 Gone
+        let resp_cancelled = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/dash-relay/{}/manifest.mpd", token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_cancelled.status(), StatusCode::GONE);
+
+        // Invalid signature returns 403 Forbidden
+        let prefix = "https://video.xx.fbcdn.net/live/v-1080/";
+        let encoded = URL_SAFE_NO_PAD.encode(prefix.as_bytes());
+        let resp_bad_sig = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/dash-relay/{}/d/{}/deadbeef/seg-1.m4v",
+                        token, encoded
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad_sig.status(), StatusCode::FORBIDDEN);
+
+        // Path traversal returns 400 Bad Request even with valid HMAC
+        let valid_sig = sign_relay_encoded_url(&token, &encoded);
+        let resp_traversal = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/dash-relay/{}/d/{}/{}/..%2Fsecret.m4v",
+                        token, encoded, valid_sig
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_traversal.status(), StatusCode::BAD_REQUEST);
     }
 }

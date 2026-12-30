@@ -32,6 +32,10 @@ pub struct UninstallActiveBlocker {
     pub starting_recordings: usize,
     pub active_editor_export: bool,
     pub active_analysis: bool,
+    #[serde(default)]
+    pub active_cloud_uploads: bool,
+    #[serde(default)]
+    pub active_vod_downloads: bool,
 }
 
 impl UninstallActiveBlocker {
@@ -41,6 +45,8 @@ impl UninstallActiveBlocker {
             || self.starting_recordings > 0
             || self.active_editor_export
             || self.active_analysis
+            || self.active_cloud_uploads
+            || self.active_vod_downloads
     }
 
     pub fn message(&self) -> Option<String> {
@@ -56,6 +62,12 @@ impl UninstallActiveBlocker {
                 "{} phiên đang đóng gói MP4",
                 self.finalizing_sessions
             ));
+        }
+        if self.active_cloud_uploads {
+            parts.push("tác vụ tải lên Google Drive".to_string());
+        }
+        if self.active_vod_downloads {
+            parts.push("tác vụ tải video lẻ (VOD)".to_string());
         }
         if self.active_editor_export {
             parts.push("tác vụ xuất video trong hàng đợi".to_string());
@@ -881,6 +893,8 @@ mod tests {
                 starting_recordings: 0,
                 active_editor_export: true,
                 active_analysis: false,
+                active_cloud_uploads: false,
+                active_vod_downloads: false,
             },
             3,
         );
@@ -900,6 +914,8 @@ mod tests {
                 starting_recordings: 0,
                 active_editor_export: false,
                 active_analysis: false,
+                active_cloud_uploads: false,
+                active_vod_downloads: false,
             },
             2,
         );

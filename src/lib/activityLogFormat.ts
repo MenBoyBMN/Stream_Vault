@@ -13,43 +13,49 @@ export const LOG_CATEGORIES: CategoryMeta[] = [
     id: "signal",
     label: "Nhận tín hiệu",
     shortLabel: "Tín hiệu",
-    badgeClass: "bg-sky-500/12 text-sky-300 border-sky-500/30",
-    dotClass: "bg-sky-400",
+    badgeClass:
+      "bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] border-[var(--sv-accent-line)]",
+    dotClass: "bg-[var(--sv-accent)]",
   },
   {
     id: "recording",
     label: "Ghi hình",
     shortLabel: "Ghi hình",
-    badgeClass: "bg-rose-500/12 text-rose-300 border-rose-500/30",
-    dotClass: "bg-rose-400",
+    badgeClass:
+      "bg-[var(--sv-rec-soft)] text-[var(--sv-rec)] border-[var(--sv-rec-line)]",
+    dotClass: "bg-[var(--sv-rec)]",
   },
   {
     id: "finalize",
     label: "Tạo MP4 & Khôi phục",
     shortLabel: "Tạo MP4",
-    badgeClass: "bg-amber-500/12 text-amber-300 border-amber-500/30",
-    dotClass: "bg-amber-400",
+    badgeClass:
+      "bg-[var(--sv-pend-soft)] text-[var(--sv-pend)] border-[var(--sv-pend-line)]",
+    dotClass: "bg-[var(--sv-pend)]",
   },
   {
     id: "editor",
     label: "Chỉnh sửa & Xuất",
     shortLabel: "Chỉnh sửa",
-    badgeClass: "bg-violet-500/12 text-violet-300 border-violet-500/30",
-    dotClass: "bg-violet-400",
+    badgeClass:
+      "bg-[var(--sv-tag-bg)] text-[var(--sv-ink-2)] border-[var(--sv-border-strong)]",
+    dotClass: "bg-[var(--sv-ink-2)]",
   },
   {
     id: "library",
     label: "Thư viện & Bảo trì",
     shortLabel: "Thư viện",
-    badgeClass: "bg-emerald-500/12 text-emerald-300 border-emerald-500/30",
-    dotClass: "bg-emerald-400",
+    badgeClass:
+      "bg-[var(--sv-ok-soft)] text-[var(--sv-ok)] border-[var(--sv-ok-line)]",
+    dotClass: "bg-[var(--sv-ok)]",
   },
   {
     id: "system",
     label: "Hệ thống & Công cụ",
     shortLabel: "Hệ thống",
-    badgeClass: "bg-teal-500/12 text-teal-300 border-teal-500/30",
-    dotClass: "bg-teal-400",
+    badgeClass:
+      "bg-[var(--sv-tag-bg)] text-[var(--sv-ink-2)] border-[var(--sv-border)]",
+    dotClass: "bg-[var(--sv-ink-3)]",
   },
 ];
 
@@ -68,28 +74,32 @@ export function logLevelMeta(level: LogLevel): {
       return {
         label: "Lỗi",
         short: "ERR",
-        badgeClass: "bg-rose-500/15 text-rose-300 border-rose-500/35",
-        rowBorderClass: "border-l-2 border-l-rose-500/80",
+        badgeClass:
+          "bg-[var(--sv-rec-soft)] text-[var(--sv-rec)] border-[var(--sv-rec-line)]",
+        rowBorderClass: "border-l-2 border-l-[var(--sv-rec)]",
       };
     case "warn":
       return {
         label: "Cảnh báo",
         short: "WARN",
-        badgeClass: "bg-amber-500/15 text-amber-300 border-amber-500/35",
-        rowBorderClass: "border-l-2 border-l-amber-400/75",
+        badgeClass:
+          "bg-[var(--sv-pend-soft)] text-[var(--sv-pend)] border-[var(--sv-pend-line)]",
+        rowBorderClass: "border-l-2 border-l-[var(--sv-pend)]",
       };
     case "debug":
       return {
         label: "Debug",
         short: "DBG",
-        badgeClass: "bg-zinc-500/15 text-zinc-300 border-zinc-500/30",
-        rowBorderClass: "border-l-2 border-l-zinc-600/70",
+        badgeClass:
+          "bg-[var(--sv-tag-bg)] text-[var(--sv-ink-3)] border-[var(--sv-border)]",
+        rowBorderClass: "border-l-2 border-l-[var(--sv-border-strong)]",
       };
     default:
       return {
         label: "Thông tin",
         short: "INFO",
-        badgeClass: "bg-teal-500/12 text-teal-300 border-teal-500/25",
+        badgeClass:
+          "bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] border-[var(--sv-accent-line)]",
         rowBorderClass: "border-l-2 border-l-transparent",
       };
   }

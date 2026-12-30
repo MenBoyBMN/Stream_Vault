@@ -45,7 +45,7 @@ export function DateGroupSection({
             className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
               allSelected || someSelected
                 ? "bg-teal-500 border-teal-400 text-zinc-950"
-                : "bg-white/[0.04] border-white/[0.25] hover:border-teal-400/70"
+                : "bg-[var(--sv-glass-card)] border-white/[0.25] hover:border-teal-400/70"
             }`}
           >
             {allSelected ? (
@@ -64,24 +64,24 @@ export function DateGroupSection({
           <ChevronRight
             className={`w-3.5 h-3.5 shrink-0 transition-transform duration-150 ${
               expanded
-                ? "rotate-90 text-teal-400"
-                : "text-zinc-500 group-hover/datebar:text-zinc-300"
+                ? "rotate-90 text-[var(--sv-accent)]"
+                : "text-[var(--sv-ink-3)] group-hover/datebar:text-[var(--sv-ink-2)]"
             }`}
           />
           <span
             className={`text-xs font-medium tracking-tight shrink-0 transition-colors ${
               expanded
-                ? "text-zinc-100"
-                : "text-zinc-400 group-hover/datebar:text-zinc-200"
+                ? "text-[var(--sv-ink)]"
+                : "text-[var(--sv-ink-3)] group-hover/datebar:text-[var(--sv-ink-2)]"
             }`}
           >
             {label}
           </span>
           <span
-            className={`text-[10px] font-mono tabular-nums px-1.5 py-px rounded border shrink-0 transition-colors ${
+            className={`text-[10px] font-num tabular-nums px-1.5 py-px rounded border shrink-0 transition-colors ${
               expanded
-                ? "bg-teal-500/12 text-teal-300 border-teal-500/25"
-                : "bg-white/[0.04] text-zinc-500 border-white/[0.07] group-hover/datebar:text-zinc-300 group-hover/datebar:border-white/[0.12]"
+                ? "bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] border-teal-500/25"
+                : "bg-[var(--sv-glass-card)] text-[var(--sv-ink-3)] border-[var(--sv-border)] group-hover/datebar:text-[var(--sv-ink-2)] group-hover/datebar:border-[var(--sv-border-strong)]"
             }`}
           >
             {count}
@@ -122,14 +122,14 @@ export function DateGroupToggleAllButton({
       type="button"
       onClick={onToggle}
       title={allExpanded ? "Thu gọn tất cả các ngày" : "Mở rộng tất cả các ngày"}
-      className={`inline-flex items-center gap-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.08] text-xs font-medium text-zinc-300 hover:text-zinc-100 transition-colors shrink-0 cursor-pointer ${
+      className={`inline-flex items-center gap-1.5 rounded-lg bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] text-xs font-medium text-[var(--sv-ink-2)] hover:text-[var(--sv-ink)] transition-colors shrink-0 cursor-pointer ${
         compact ? "px-2.5 py-1.5" : "px-2.5 py-1.5"
       }`}
     >
       {allExpanded ? (
-        <ChevronsDownUp className="w-3.5 h-3.5 text-zinc-400" />
+        <ChevronsDownUp className="w-3.5 h-3.5 text-[var(--sv-ink-3)]" />
       ) : (
-        <ChevronsUpDown className="w-3.5 h-3.5 text-teal-400" />
+        <ChevronsUpDown className="w-3.5 h-3.5 text-[var(--sv-accent)]" />
       )}
       <span>{allExpanded ? "Thu gọn tất cả" : "Mở tất cả"}</span>
     </button>

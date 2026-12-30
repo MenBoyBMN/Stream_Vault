@@ -3,6 +3,7 @@ import {
   AlertCircle,
   CheckCircle2,
   Clock,
+  CloudUpload,
   FolderOpen,
   Layers,
   Loader2,
@@ -12,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { formatBytes, formatDuration } from "../../lib/format";
+import { ModalPortal } from "../ui/ModalPortal";
 import type { EditorExportJobStatus, EditorExportQueueJob } from "../../types";
 
 interface ExportQueueDrawerProps {
@@ -24,6 +26,7 @@ interface ExportQueueDrawerProps {
   onOpenFolder: (filePath: string) => void;
   onGoToLibrary: () => void;
   onViewJobLogs?: (jobId: string) => void;
+  onUploadToDrive?: (job: EditorExportQueueJob) => void;
 }
 
 function formatEncoderShortLabel(encoderUsed?: string): string | null {
@@ -52,7 +55,7 @@ function statusBadgeMeta(status: EditorExportJobStatus): {
       return {
         label: "Đang xuất",
         className:
-          "bg-teal-500/15 border-teal-500/35 text-teal-300",
+          "bg-[var(--sv-accent-soft)] border-[var(--sv-accent-line)] text-[var(--sv-accent)]",
       };
     case "queued":
       return {
@@ -64,19 +67,19 @@ function statusBadgeMeta(status: EditorExportJobStatus): {
       return {
         label: "Hoàn tất",
         className:
-          "bg-emerald-500/15 border-emerald-500/35 text-emerald-300",
+          "bg-emerald-500/15 border-emerald-500/35 text-[var(--sv-ok)]",
       };
     case "failed":
       return {
         label: "Thất bại",
         className:
-          "bg-rose-500/15 border-rose-500/35 text-rose-300",
+          "bg-rose-500/15 border-rose-500/35 text-[var(--sv-rec)]",
       };
     case "cancelled":
       return {
         label: "Đã hủy",
         className:
-          "bg-zinc-500/15 border-zinc-500/30 text-zinc-300",
+          "bg-zinc-500/15 border-zinc-500/30 text-[var(--sv-ink-2)]",
       };
   }
 }
@@ -91,6 +94,7 @@ export function ExportQueueDrawer({
   onOpenFolder,
   onGoToLibrary,
   onViewJobLogs,
+  onUploadToDrive,
 }: ExportQueueDrawerProps) {
   useEffect(() => {
     if (!open) return;
@@ -142,27 +146,28 @@ export function ExportQueueDrawer({
   if (!open) return null;
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-[2px]"
-      onClick={onClose}
-      role="dialog"
-      aria-modal="true"
-      aria-label="Hàng đợi xuất video"
-    >
+    <ModalPortal>
       <div
-        className="w-full max-w-[460px] h-full bg-[#0D1119] border-l border-white/[0.09] shadow-2xl flex flex-col"
+        className="fixed inset-0 z-50 flex justify-end bg-[var(--sv-overlay)] backdrop-blur-[2px] sv-backdrop-in"
+        onClick={onClose}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Hàng đợi xuất video"
+      >
+      <div
+        className="w-full max-w-[460px] h-full sv-glass-float border-l border-[var(--sv-border)] shadow-2xl flex flex-col sv-drawer-in"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-4 py-3 border-b border-white/[0.07] flex items-center justify-between gap-3 bg-black/25">
+        <div className="px-4 py-3 border-b border-[var(--sv-border)] flex items-center justify-between gap-3 bg-[var(--sv-bg-well)]">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-lg bg-teal-500/15 border border-teal-500/30 flex items-center justify-center shrink-0">
-              <Layers className="w-4 h-4 text-teal-400" />
+            <div className="w-8 h-8 rounded-lg bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-line)] flex items-center justify-center shrink-0">
+              <Layers className="w-4 h-4 text-[var(--sv-accent)]" />
             </div>
             <div className="min-w-0">
-              <h2 className="text-sm font-semibold text-zinc-100">
+              <h2 className="text-sm font-semibold text-[var(--sv-ink)]">
                 Hàng đợi xuất video
               </h2>
-              <p className="text-[11px] text-zinc-400 truncate">
+              <p className="text-[11px] text-[var(--sv-ink-3)] truncate">
                 Xuất tuần tự từng video trong nền — bạn cứ tiếp tục chỉnh video khác
               </p>
             </div>
@@ -172,25 +177,25 @@ export function ExportQueueDrawer({
             type="button"
             onClick={onClose}
             aria-label="Đóng hàng đợi"
-            className="p-1.5 rounded-lg hover:bg-white/[0.08] text-zinc-400 hover:text-zinc-100 cursor-pointer"
+            className="p-1.5 rounded-lg hover:bg-[var(--sv-glass-pill)] text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="px-4 py-2 border-b border-white/[0.06] flex items-center justify-between gap-2 flex-wrap bg-white/[0.02]">
+        <div className="px-4 py-2 border-b border-[var(--sv-border)] flex items-center justify-between gap-2 flex-wrap bg-[var(--sv-bg-well)]">
           <div className="flex items-center gap-2 text-[11px] flex-wrap">
-            <span className="px-2 py-0.5 rounded-md bg-teal-500/12 text-teal-300 border border-teal-500/25">
+            <span className="px-2 py-0.5 rounded-md bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] border border-teal-500/25">
               Đang xuất: {counts.running}
             </span>
             <span className="px-2 py-0.5 rounded-md bg-sky-500/12 text-sky-300 border border-sky-500/25">
               Đang chờ: {counts.queued}
             </span>
-            <span className="px-2 py-0.5 rounded-md bg-emerald-500/12 text-emerald-300 border border-emerald-500/25">
+            <span className="px-2 py-0.5 rounded-md bg-emerald-500/12 text-[var(--sv-ok)] border border-emerald-500/25">
               Đã xong: {counts.completed}
             </span>
             {counts.failed > 0 && (
-              <span className="px-2 py-0.5 rounded-md bg-rose-500/12 text-rose-300 border border-rose-500/25">
+              <span className="px-2 py-0.5 rounded-md bg-rose-500/12 text-[var(--sv-rec)] border border-rose-500/25">
                 Lỗi: {counts.failed}
               </span>
             )}
@@ -200,7 +205,7 @@ export function ExportQueueDrawer({
             <button
               type="button"
               onClick={onClearFinished}
-              className="flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.12] text-[11px] text-zinc-200 cursor-pointer"
+              className="flex items-center gap-1 px-2 py-1 rounded-md bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] text-[11px] text-[var(--sv-ink-2)] cursor-pointer"
             >
               <Trash2 className="w-3 h-3" />
               <span>Dọn đã xong</span>
@@ -210,12 +215,12 @@ export function ExportQueueDrawer({
 
         <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2.5">
           {orderedJobs.length === 0 ? (
-            <div className="h-full flex flex-col items-center justify-center text-center px-6 py-12 text-zinc-500">
+            <div className="h-full flex flex-col items-center justify-center text-center px-6 py-12 text-[var(--sv-ink-3)]">
               <Clock className="w-8 h-8 mb-2.5 text-zinc-600" />
-              <p className="text-xs font-medium text-zinc-300">
+              <p className="text-xs font-medium text-[var(--sv-ink-2)]">
                 Chưa có video nào trong hàng đợi
               </p>
-              <p className="text-[11px] text-zinc-500 mt-1">
+              <p className="text-[11px] text-[var(--sv-ink-3)] mt-1">
                 Khi bạn bấm Xuất video MP4, tiến trình sẽ chạy nền tại đây để bạn chỉnh tiếp các video khác.
               </p>
             </div>
@@ -227,31 +232,31 @@ export function ExportQueueDrawer({
               return (
                 <div
                   key={job.id}
-                  className="rounded-xl bg-[#121722] border border-white/[0.07] p-3 space-y-2"
+                  className="rounded-xl sv-card p-3 space-y-2"
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
                         {job.status === "running" && (
-                          <Loader2 className="w-3.5 h-3.5 text-teal-400 animate-spin shrink-0" />
+                          <Loader2 className="w-3.5 h-3.5 text-[var(--sv-accent)] animate-spin shrink-0" />
                         )}
                         {job.status === "completed" && (
-                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          <CheckCircle2 className="w-3.5 h-3.5 text-[var(--sv-ok)] shrink-0" />
                         )}
                         {job.status === "failed" && (
-                          <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                          <AlertCircle className="w-3.5 h-3.5 text-[var(--sv-rec)] shrink-0" />
                         )}
                         {job.status === "queued" && (
                           <Clock className="w-3.5 h-3.5 text-sky-400 shrink-0" />
                         )}
                         <span
-                          className="text-xs font-semibold text-zinc-100 font-mono truncate"
+                          className="text-xs font-semibold text-[var(--sv-ink)] font-mono truncate"
                           title={displayName}
                         >
                           {displayName}
                         </span>
                       </div>
-                      <div className="text-[11px] text-zinc-400 mt-0.5">
+                      <div className="text-[11px] text-[var(--sv-ink-3)] mt-0.5">
                         {job.clipCount} clip • {job.segmentCount} đoạn •{" "}
                         {job.frameAccurate ? "Cắt chính xác" : "Cắt nhanh"}
                       </div>
@@ -267,16 +272,16 @@ export function ExportQueueDrawer({
                   {job.status === "running" && (
                     <div className="space-y-1">
                       <div className="flex items-center justify-between text-[11px]">
-                        <span className="text-zinc-300 truncate">
+                        <span className="text-[var(--sv-ink-2)] truncate">
                           {job.statusText}
                         </span>
-                        <span className="font-mono tabular-nums text-teal-300 shrink-0 ml-2">
+                        <span className="font-num tabular-nums text-[var(--sv-accent)] shrink-0 ml-2">
                           {Math.round(job.percent)}%
                         </span>
                       </div>
-                      <div className="w-full h-1.5 bg-white/[0.08] rounded-full overflow-hidden">
+                      <div className="w-full h-1.5 bg-[var(--sv-glass-pill)] rounded-full overflow-hidden">
                         <div
-                          className="h-full bg-teal-500 transition-all duration-150"
+                          className="h-full bg-teal-500 transition-[width] duration-150 sv-progress-shimmer"
                           style={{
                             width: `${Math.min(100, Math.max(0, Math.round(job.percent)))}%`,
                           }}
@@ -286,26 +291,26 @@ export function ExportQueueDrawer({
                   )}
 
                   {job.status === "queued" && (
-                    <div className="text-[11px] text-zinc-400">
+                    <div className="text-[11px] text-[var(--sv-ink-3)]">
                       {job.statusText}
                     </div>
                   )}
 
                   {job.status === "completed" && job.result && (
                     <div className="space-y-1">
-                      <div className="text-[11px] text-emerald-300/90 font-mono">
+                      <div className="text-[11px] text-[var(--sv-ok)]/90 font-num">
                         {formatDuration(job.result.durationSecs)} •{" "}
                         {formatBytes(job.result.fileSizeBytes)}
                         {job.result.resolution ? ` • ${job.result.resolution}` : ""}
                         {encLabel ? ` • ${encLabel}` : ""}
                       </div>
                       {job.statusText.includes("chờ job khác") && (
-                        <div className="text-[10px] text-amber-300/90">
+                        <div className="text-[10px] text-[var(--sv-pend)]/90">
                           {job.statusText}
                         </div>
                       )}
                       {job.result.deletedSources > 0 && (
-                        <div className="text-[10px] text-zinc-400">
+                        <div className="text-[10px] text-[var(--sv-ink-3)]">
                           Đã xóa {job.result.deletedSources} file gốc sau khi xong.
                         </div>
                       )}
@@ -313,7 +318,7 @@ export function ExportQueueDrawer({
                   )}
 
                   {job.status === "failed" && (
-                    <div className="text-[11px] text-rose-300/95 bg-rose-500/10 border border-rose-500/20 rounded-lg px-2.5 py-1.5 break-words">
+                    <div className="text-[11px] text-[var(--sv-rec)]/95 bg-rose-500/10 border border-rose-500/20 rounded-lg px-2.5 py-1.5 break-words">
                       {job.error || job.statusText}
                     </div>
                   )}
@@ -323,7 +328,7 @@ export function ExportQueueDrawer({
                       <button
                         type="button"
                         onClick={() => onCancelOrRemove(job.id)}
-                        className="px-2.5 py-1 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-[11px] text-rose-200 cursor-pointer"
+                        className="px-2.5 py-1 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-[11px] text-[var(--sv-rec)] cursor-pointer"
                       >
                         Hủy
                       </button>
@@ -333,7 +338,7 @@ export function ExportQueueDrawer({
                       <button
                         type="button"
                         onClick={() => onCancelOrRemove(job.id)}
-                        className="px-2.5 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.12] text-[11px] text-zinc-200 cursor-pointer"
+                        className="px-2.5 py-1 rounded-md bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] text-[11px] text-[var(--sv-ink-2)] cursor-pointer"
                       >
                         Bỏ khỏi hàng đợi
                       </button>
@@ -345,9 +350,9 @@ export function ExportQueueDrawer({
                           <button
                             type="button"
                             onClick={() => onViewJobLogs(job.id)}
-                            className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/[0.06] hover:bg-teal-500/20 border border-white/[0.08] hover:border-teal-500/35 text-[11px] font-medium text-zinc-200 hover:text-teal-200 cursor-pointer"
+                            className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-[var(--sv-glass-card)] hover:bg-teal-500/20 border border-[var(--sv-border)] hover:border-[var(--sv-accent-line)] text-[11px] font-medium text-[var(--sv-ink-2)] hover:text-[var(--sv-accent)] cursor-pointer"
                           >
-                            <ScrollText className="w-3 h-3 text-teal-400" />
+                            <ScrollText className="w-3 h-3 text-[var(--sv-accent)]" />
                             <span>Xem log</span>
                           </button>
                         )}
@@ -362,7 +367,7 @@ export function ExportQueueDrawer({
                         <button
                           type="button"
                           onClick={() => onCancelOrRemove(job.id)}
-                          className="px-2.5 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.12] text-[11px] text-zinc-300 cursor-pointer"
+                          className="px-2.5 py-1 rounded-md bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] text-[11px] text-[var(--sv-ink-2)] cursor-pointer"
                         >
                           Xóa
                         </button>
@@ -371,10 +376,20 @@ export function ExportQueueDrawer({
 
                     {job.status === "completed" && job.result && (
                       <>
+                        {onUploadToDrive && job.result.recording && (
+                          <button
+                            type="button"
+                            onClick={() => onUploadToDrive(job)}
+                            className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-[11px] font-medium text-sky-400 cursor-pointer"
+                          >
+                            <CloudUpload className="w-3 h-3" />
+                            <span>Đẩy lên Drive</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => onOpenFolder(job.result!.outputPath)}
-                          className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/[0.07] hover:bg-white/[0.14] text-[11px] text-zinc-100 cursor-pointer"
+                          className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] text-[11px] text-[var(--sv-ink)] cursor-pointer"
                         >
                           <FolderOpen className="w-3 h-3" />
                           <span>Mở thư mục</span>
@@ -394,7 +409,7 @@ export function ExportQueueDrawer({
                         <button
                           type="button"
                           onClick={() => onCancelOrRemove(job.id)}
-                          className="px-2 py-1 rounded-md hover:bg-white/[0.08] text-[11px] text-zinc-400 cursor-pointer"
+                          className="px-2 py-1 rounded-md hover:bg-[var(--sv-glass-pill)] text-[11px] text-[var(--sv-ink-3)] cursor-pointer"
                         >
                           Ẩn
                         </button>
@@ -408,5 +423,6 @@ export function ExportQueueDrawer({
         </div>
       </div>
     </div>
+    </ModalPortal>
   );
 }

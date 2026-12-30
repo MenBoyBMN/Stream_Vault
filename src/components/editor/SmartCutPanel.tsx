@@ -66,7 +66,7 @@ export function SmartCutPanel({
 
   if (!clip) {
     return (
-      <div className="text-[11px] text-zinc-400 leading-relaxed">
+      <div className="text-[11px] text-[var(--sv-ink-3)] leading-relaxed">
         Chọn một clip ở Kho Clip để quét tự động cảnh đứng hình, ít chuyển động, khoảng lặng và mở Lưới cảnh (Storyboard).
       </div>
     );
@@ -81,12 +81,12 @@ export function SmartCutPanel({
       {/* Scan Controls */}
       <div className="rounded-lg sv-well p-2.5 space-y-2">
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-zinc-200">
-            <Sparkles className="w-3.5 h-3.5 text-teal-400" />
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--sv-ink-2)]">
+            <Sparkles className="w-3.5 h-3.5 text-[var(--sv-accent)]" />
             <span>Phân tích cục bộ (100% Local)</span>
           </div>
           {hasAnalysis && clip.analysis?.fromCache && (
-            <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/25 text-emerald-300">
+            <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/25 text-[var(--sv-ok)]">
               Cache
             </span>
           )}
@@ -95,26 +95,26 @@ export function SmartCutPanel({
         {isScanning ? (
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-[11px] gap-2">
-              <span className="text-teal-200 truncate flex items-center gap-1.5">
+              <span className="text-[var(--sv-accent)] truncate flex items-center gap-1.5">
                 <Loader2 className="w-3 h-3 animate-spin shrink-0" />
                 <span className="truncate">
                   {clip.analysisStatusText || "Đang phân tích..."}
                 </span>
               </span>
-              <span className="font-mono tabular-nums text-teal-300 shrink-0">
+              <span className="font-num tabular-nums text-[var(--sv-accent)] shrink-0">
                 {progressPct}%
               </span>
             </div>
-            <div className="w-full h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+            <div className="w-full h-1.5 rounded-full bg-[var(--sv-glass-pill)] overflow-hidden">
               <div
-                className="h-full bg-teal-500 transition-all duration-150"
+                className="h-full bg-teal-500 transition-[width] duration-150 sv-progress-shimmer"
                 style={{ width: `${Math.max(2, progressPct)}%` }}
               />
             </div>
             <button
               type="button"
               onClick={onCancelScan}
-              className="w-full py-1 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-[11px] font-medium text-rose-200 flex items-center justify-center gap-1.5 cursor-pointer"
+              className="w-full py-1 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-[11px] font-medium text-[var(--sv-rec)] flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <Square className="w-3 h-3 fill-current" />
               <span>Hủy quét</span>
@@ -127,7 +127,7 @@ export function SmartCutPanel({
                 type="button"
                 disabled={!ffmpegAvailable || batchScanning}
                 onClick={() => onScanClip(hasAnalysis)}
-                className="flex-1 py-1.5 px-2.5 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:bg-white/[0.06] disabled:text-zinc-500 text-[11px] font-semibold text-white flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+                className="flex-1 py-1.5 px-2.5 rounded-lg sv-btn-primary disabled:bg-[var(--sv-glass-card)] disabled:text-[var(--sv-ink-3)] text-[11px] font-semibold text-white flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
               >
                 <Zap className="w-3.5 h-3.5" />
                 <span>
@@ -139,9 +139,9 @@ export function SmartCutPanel({
                   type="button"
                   onClick={onOpenStoryboard}
                   title="Mở Lưới cảnh (Storyboard)"
-                  className="px-2.5 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.13] border border-white/[0.1] text-[11px] text-zinc-100 flex items-center gap-1 cursor-pointer shrink-0"
+                  className="px-2.5 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.13] border border-[var(--sv-border-strong)] text-[11px] text-[var(--sv-ink)] flex items-center gap-1 cursor-pointer shrink-0"
                 >
-                  <Grid className="w-3.5 h-3.5 text-teal-400" />
+                  <Grid className="w-3.5 h-3.5 text-[var(--sv-accent)]" />
                   <span>Lưới cảnh</span>
                 </button>
               )}
@@ -152,7 +152,7 @@ export function SmartCutPanel({
                 type="button"
                 disabled={!ffmpegAvailable || batchScanning}
                 onClick={onScanAllClips}
-                className="w-full py-1 px-2 rounded-md bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.08] disabled:opacity-40 text-[10.5px] text-zinc-300 cursor-pointer"
+                className="w-full py-1 px-2 rounded-md bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] disabled:opacity-40 text-[10.5px] text-[var(--sv-ink-2)] cursor-pointer"
               >
                 {batchScanning
                   ? "Đang quét hàng loạt..."
@@ -163,13 +163,13 @@ export function SmartCutPanel({
         )}
 
         {clip.analysisError && !isScanning && (
-          <div className="text-[10.5px] text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-md px-2 py-1.5">
+          <div className="text-[10.5px] text-[var(--sv-rec)] bg-rose-500/10 border border-rose-500/25 rounded-md px-2 py-1.5">
             {clip.analysisError}
           </div>
         )}
 
         {hasAnalysis && clip.analysis && (
-          <div className="text-[10px] font-mono text-zinc-400 flex items-center justify-between pt-0.5">
+          <div className="text-[10px] font-num text-[var(--sv-ink-3)] flex items-center justify-between pt-0.5">
             <span>
               {clip.analysis.sampleCount} mẫu (mỗi {clip.analysis.sampleIntervalSecs}s)
             </span>
@@ -183,7 +183,7 @@ export function SmartCutPanel({
         <>
           {/* Presets */}
           <div className="space-y-1.5">
-            <div className="text-[11px] font-medium text-zinc-300">
+            <div className="text-[11px] font-medium text-[var(--sv-ink-2)]">
               Chế độ lọc nhanh
             </div>
             <div className="grid grid-cols-3 gap-1">
@@ -198,8 +198,8 @@ export function SmartCutPanel({
                     title={preset.description}
                     className={`py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors ${
                       active
-                        ? "bg-teal-500/20 border-teal-400 text-teal-200"
-                        : "bg-[#0B0E15] border-white/[0.08] text-zinc-300 hover:border-white/[0.16]"
+                        ? "bg-teal-500/20 border-teal-400 text-[var(--sv-accent)]"
+                        : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] text-[var(--sv-ink-2)] hover:border-[var(--sv-border-strong)]"
                     }`}
                   >
                     {preset.label}
@@ -208,14 +208,14 @@ export function SmartCutPanel({
               })}
             </div>
             {presetId !== "custom" && (
-              <p className="text-[10px] text-zinc-500 leading-snug">
+              <p className="text-[10px] text-[var(--sv-ink-3)] leading-snug">
                 {SMART_CUT_PRESETS[presetId].description}
               </p>
             )}
           </div>
 
           {/* Toggle rules */}
-          <div className="space-y-1.5 text-[11px] text-zinc-300">
+          <div className="space-y-1.5 text-[11px] text-[var(--sv-ink-2)]">
             <label className="flex items-center gap-2 cursor-pointer">
               <input
                 type="checkbox"
@@ -250,7 +250,7 @@ export function SmartCutPanel({
               <span>Im lặng kéo dài</span>
             </label>
             {options.cutSilence && (
-              <label className="flex items-center gap-2 cursor-pointer pl-5 text-[10.5px] text-zinc-400">
+              <label className="flex items-center gap-2 cursor-pointer pl-5 text-[10.5px] text-[var(--sv-ink-3)]">
                 <input
                   type="checkbox"
                   checked={options.silenceRequiresLowMotion}
@@ -268,11 +268,11 @@ export function SmartCutPanel({
           </div>
 
           {/* Collapsible Advanced Sliders */}
-          <div className="border-t border-white/[0.06] pt-2">
+          <div className="border-t border-[var(--sv-border)] pt-2">
             <button
               type="button"
               onClick={() => setAdvancedOpen((v) => !v)}
-              className="w-full flex items-center justify-between text-[11px] text-zinc-400 hover:text-zinc-200 cursor-pointer"
+              className="w-full flex items-center justify-between text-[11px] text-[var(--sv-ink-3)] hover:text-[var(--sv-ink-2)] cursor-pointer"
             >
               <span>Tinh chỉnh độ nhạy</span>
               {advancedOpen ? (
@@ -283,11 +283,11 @@ export function SmartCutPanel({
             </button>
 
             {advancedOpen && (
-              <div className="mt-2.5 space-y-2.5 text-[10.5px] text-zinc-400">
+              <div className="mt-2.5 space-y-2.5 text-[10.5px] text-[var(--sv-ink-3)]">
                 <div>
                   <div className="flex justify-between mb-0.5">
                     <span>Đoạn thừa tối thiểu</span>
-                    <span className="font-mono text-zinc-200">
+                    <span className="font-num text-[var(--sv-ink-2)]">
                       {options.minDeadSecs}s
                     </span>
                   </div>
@@ -310,7 +310,7 @@ export function SmartCutPanel({
                 <div>
                   <div className="flex justify-between mb-0.5">
                     <span>Đệm an toàn đầu/đuôi</span>
-                    <span className="font-mono text-zinc-200">
+                    <span className="font-num text-[var(--sv-ink-2)]">
                       {options.paddingSecs.toFixed(1)}s
                     </span>
                   </div>
@@ -333,7 +333,7 @@ export function SmartCutPanel({
                 <div>
                   <div className="flex justify-between mb-0.5">
                     <span>Độ nhạy chuyển động</span>
-                    <span className="font-mono text-zinc-200">
+                    <span className="font-num text-[var(--sv-ink-2)]">
                       {Math.round(options.lowMotionThreshold * 100)}%
                     </span>
                   </div>
@@ -356,7 +356,7 @@ export function SmartCutPanel({
                 <div>
                   <div className="flex justify-between mb-0.5">
                     <span>Ngưỡng im lặng</span>
-                    <span className="font-mono text-zinc-200">
+                    <span className="font-num text-[var(--sv-ink-2)]">
                       {options.silenceDbThreshold} dB
                     </span>
                   </div>
@@ -380,20 +380,20 @@ export function SmartCutPanel({
           </div>
 
           {/* Impact Summary & Apply */}
-          <div className="rounded-lg bg-[#090B10] border border-white/[0.08] p-2.5 space-y-2">
+          <div className="rounded-lg bg-[var(--sv-bg-well)] border border-[var(--sv-border)] p-2.5 space-y-2">
             <div className="flex items-center justify-between text-[11px]">
-              <span className="text-zinc-400">Phát hiện cảnh thừa</span>
-              <span className="font-mono font-semibold text-rose-300">
+              <span className="text-[var(--sv-ink-3)]">Phát hiện cảnh thừa</span>
+              <span className="font-num font-semibold text-[var(--sv-rec)]">
                 {smartCutResult.deadRegions.length} đoạn
               </span>
             </div>
             <div className="flex items-center justify-between text-[11px]">
-              <span className="text-zinc-400">Ước tính sau cắt</span>
-              <span className="font-mono font-semibold text-teal-300">
+              <span className="text-[var(--sv-ink-3)]">Ước tính sau cắt</span>
+              <span className="font-num font-semibold text-[var(--sv-accent)]">
                 {formatDuration(
                   Math.max(0, clip.durationSecs - smartCutResult.savedSecs)
                 )}{" "}
-                <span className="text-emerald-300">
+                <span className="text-[var(--sv-ok)]">
                   (-{Math.round(smartCutResult.savedPercent)}%)
                 </span>
               </span>
@@ -404,7 +404,7 @@ export function SmartCutPanel({
                 type="button"
                 disabled={smartCutResult.deadRegions.length === 0}
                 onClick={() => onApplySmartCut(smartCutResult.keptSegments)}
-                className="flex-1 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 disabled:opacity-35 text-[11px] font-semibold text-amber-200 flex items-center justify-center gap-1 cursor-pointer disabled:cursor-not-allowed"
+                className="flex-1 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 disabled:opacity-35 text-[11px] font-semibold text-[var(--sv-pend)] flex items-center justify-center gap-1 cursor-pointer disabled:cursor-not-allowed"
               >
                 <Scissors className="w-3.5 h-3.5" />
                 <span>Áp dụng cắt</span>
@@ -412,7 +412,7 @@ export function SmartCutPanel({
               <button
                 type="button"
                 onClick={onOpenStoryboard}
-                className="px-2.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-[11px] font-semibold text-white flex items-center gap-1 cursor-pointer"
+                className="px-2.5 py-1.5 rounded-lg sv-btn-primary text-[11px] font-semibold text-white flex items-center gap-1 cursor-pointer"
               >
                 <Grid className="w-3.5 h-3.5" />
                 <span>Duyệt lưới</span>
@@ -423,7 +423,7 @@ export function SmartCutPanel({
           {/* Dead Regions List */}
           {smartCutResult.deadRegions.length > 0 && (
             <div className="space-y-1">
-              <div className="text-[10.5px] font-medium text-zinc-400">
+              <div className="text-[10.5px] font-medium text-[var(--sv-ink-3)]">
                 Danh sách cảnh thừa gợi ý ({smartCutResult.deadRegions.length})
               </div>
               <div className="max-h-40 overflow-y-auto space-y-1 pr-0.5">
@@ -434,9 +434,9 @@ export function SmartCutPanel({
                     className="rounded-md bg-rose-500/8 hover:bg-rose-500/15 border border-rose-500/20 px-2 py-1 flex items-center justify-between gap-2 cursor-pointer transition-colors"
                   >
                     <div className="min-w-0">
-                      <div className="text-[10.5px] font-mono tabular-nums text-zinc-200">
+                      <div className="text-[10.5px] font-num tabular-nums text-[var(--sv-ink-2)]">
                         {formatTimeSec(reg.startSecs)} → {formatTimeSec(reg.endSecs)}{" "}
-                        <span className="text-zinc-500">
+                        <span className="text-[var(--sv-ink-3)]">
                           ({formatDuration(reg.endSecs - reg.startSecs)})
                         </span>
                       </div>
@@ -444,7 +444,7 @@ export function SmartCutPanel({
                         {reg.reasons.map((r) => (
                           <span
                             key={r}
-                            className="text-[9px] px-1 rounded bg-rose-500/20 text-rose-200"
+                            className="text-[9px] px-1 rounded bg-rose-500/20 text-[var(--sv-rec)]"
                           >
                             {formatDeadReasonLabel(r)}
                           </span>
@@ -458,7 +458,7 @@ export function SmartCutPanel({
                         e.stopPropagation();
                         onRestoreDeadRegion(reg);
                       }}
-                      className="p-1 rounded hover:bg-white/[0.1] text-zinc-400 hover:text-teal-300 shrink-0 cursor-pointer"
+                      className="p-1 rounded hover:bg-[var(--sv-glass-card-hover)] text-[var(--sv-ink-3)] hover:text-[var(--sv-accent)] shrink-0 cursor-pointer"
                     >
                       <RotateCcw className="w-3 h-3" />
                     </button>

@@ -385,4 +385,152 @@ mod tests {
         assert!(validate_proxy_url(Some("ftp://127.0.0.1:21")).is_err());
         assert!(validate_proxy_url(Some("127.0.0.1:8080")).is_err());
     }
+
+    #[test]
+    fn pin_validation_hashing_and_verification() {
+        assert!(validate_pin_format("1234").is_ok());
+        assert!(validate_pin_format("098765").is_ok());
+        assert!(validate_pin_format("123").is_err());
+        assert!(validate_pin_format("1234567").is_err());
+        assert!(validate_pin_format("12a4").is_err());
+
+        let salt = "test-salt-123";
+        let hash = hash_app_pin("2468", salt);
+        assert!(hash.starts_with("pbkdf2:200000:"));
+        assert!(!is_legacy_pin_hash(&hash));
+        assert!(verify_app_pin("2468", salt, &hash));
+        assert!(!verify_app_pin("2469", salt, &hash));
+        assert!(!verify_app_pin("2468", "other-salt", &hash));
+
+        // Legacy sv-pin-v1 SHA-256 hash remains verifiable for seamless auto-upgrade.
+        let legacy = hash_legacy_sha256_pin("2468", salt);
+        assert!(is_legacy_pin_hash(&legacy));
+        assert!(verify_app_pin("2468", salt, &legacy));
+        assert!(!verify_app_pin("2469", salt, &legacy));
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc4231_vector_2() {
+        let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(
+            bytes_to_hex(&mac),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
+}
+
+pub fn bytes_to_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut hex, "{:02x}", b);
+    }
+    hex
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// RFC 2104 HMAC-SHA256 using `sha2`.
+pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let out = outer.finalize();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    arr
+}
+
+/// RFC 2898 PBKDF2-HMAC-SHA256 (32-byte derived key).
+pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut block_input = Vec::with_capacity(salt.len() + 4);
+    block_input.extend_from_slice(salt);
+    block_input.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256(password, &block_input);
+    let mut dk = u;
+    for _ in 1..iterations.max(1) {
+        u = hmac_sha256(password, &u);
+        for i in 0..32 {
+            dk[i] ^= u[i];
+        }
+    }
+    dk
+}
+
+const PIN_PBKDF2_ITERS: u32 = 200_000;
+
+pub fn validate_pin_format(pin: &str) -> Result<(), String> {
+    let trimmed = pin.trim();
+    if !(4..=6).contains(&trimmed.len()) || !trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return Err("Mã PIN phải gồm từ 4 đến 6 chữ số.".to_string());
+    }
+    Ok(())
+}
+
+fn hash_legacy_sha256_pin(pin: &str, salt: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(format!("sv-pin-v1:{}:{}", salt, pin.trim()).as_bytes());
+    bytes_to_hex(&hasher.finalize())
+}
+
+pub fn is_legacy_pin_hash(stored_hash: &str) -> bool {
+    !stored_hash.starts_with("pbkdf2:") && !stored_hash.is_empty()
+}
+
+pub fn hash_app_pin(pin: &str, salt: &str) -> String {
+    let dk = pbkdf2_hmac_sha256(pin.trim().as_bytes(), salt.as_bytes(), PIN_PBKDF2_ITERS);
+    format!("pbkdf2:{}:{}", PIN_PBKDF2_ITERS, bytes_to_hex(&dk))
+}
+
+pub fn verify_app_pin(pin: &str, salt: &str, expected_hash: &str) -> bool {
+    if expected_hash.is_empty() {
+        return false;
+    }
+    if let Some(rest) = expected_hash.strip_prefix("pbkdf2:") {
+        let Some((iter_str, hex_hash)) = rest.split_once(':') else {
+            return false;
+        };
+        let Ok(iters) = iter_str.parse::<u32>() else {
+            return false;
+        };
+        if !(10_000..=2_000_000).contains(&iters) {
+            return false;
+        }
+        let dk = pbkdf2_hmac_sha256(pin.trim().as_bytes(), salt.as_bytes(), iters);
+        let candidate = bytes_to_hex(&dk);
+        return constant_time_eq(candidate.as_bytes(), hex_hash.as_bytes());
+    }
+    // Backward compatibility with legacy sv-pin-v1 SHA-256 hashes.
+    let candidate = hash_legacy_sha256_pin(pin, salt);
+    constant_time_eq(candidate.as_bytes(), expected_hash.as_bytes())
 }

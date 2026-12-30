@@ -142,10 +142,12 @@ export function computeSmartCut(
   const rawDeadRegions: DeadRegion[] = [];
   let runStart = -1;
 
+  const effectiveMinDeadSecs = Math.max(interval, options.minDeadSecs);
+
   const finalizeRun = (startIdx: number, endIdxExclusive: number) => {
     const rawStart = startIdx * interval;
     const rawEnd = Math.min(duration, endIdxExclusive * interval);
-    if (rawEnd - rawStart < options.minDeadSecs) return;
+    if (rawEnd - rawStart < effectiveMinDeadSecs) return;
 
     const paddedStart = rawStart + options.paddingSecs;
     const paddedEnd = rawEnd - options.paddingSecs;
@@ -243,7 +245,66 @@ export function computeSmartCut(
     finalKept = [{ startSecs: 0, endSecs: duration }];
   }
 
-  const keptTotal = finalKept.reduce(
+  const normalizedKept = finalKept.map((s) => ({
+    startSecs: Number(Math.max(0, s.startSecs).toFixed(2)),
+    endSecs: Number(Math.min(duration, s.endSecs).toFixed(2)),
+  }));
+
+  // Derive deadRegions strictly as the complement of normalizedKept so deadRegions and
+  // savedSecs always match the exact timeline segments applied to the editor.
+  const syncedDeadRegions: DeadRegion[] = [];
+  let deadCursor = 0;
+  for (const seg of normalizedKept) {
+    if (seg.startSecs > deadCursor + 0.05) {
+      const gapStart = deadCursor;
+      const gapEnd = seg.startSecs;
+      const overlapping = deadRegions.filter(
+        (d) => d.endSecs > gapStart && d.startSecs < gapEnd
+      );
+      const reasonSet = new Set<DeadReason>();
+      let motionSum = 0;
+      let dbSum = 0;
+      let n = 0;
+      for (const d of overlapping) {
+        d.reasons.forEach((r) => reasonSet.add(r));
+        motionSum += d.avgMotion;
+        dbSum += d.avgAudioDb;
+        n += 1;
+      }
+      syncedDeadRegions.push({
+        id: `dead_${syncedDeadRegions.length}_${Math.round(gapStart * 10)}`,
+        startSecs: Number(gapStart.toFixed(2)),
+        endSecs: Number(gapEnd.toFixed(2)),
+        reasons: reasonSet.size > 0 ? Array.from(reasonSet) : ["lowMotion"],
+        avgMotion: n > 0 ? motionSum / n : 0,
+        avgAudioDb: n > 0 ? dbSum / n : -60,
+      });
+    }
+    deadCursor = Math.max(deadCursor, seg.endSecs);
+  }
+  if (duration > deadCursor + 0.05) {
+    const overlapping = deadRegions.filter((d) => d.endSecs > deadCursor);
+    const reasonSet = new Set<DeadReason>();
+    let motionSum = 0;
+    let dbSum = 0;
+    let n = 0;
+    for (const d of overlapping) {
+      d.reasons.forEach((r) => reasonSet.add(r));
+      motionSum += d.avgMotion;
+      dbSum += d.avgAudioDb;
+      n += 1;
+    }
+    syncedDeadRegions.push({
+      id: `dead_${syncedDeadRegions.length}_${Math.round(deadCursor * 10)}`,
+      startSecs: Number(deadCursor.toFixed(2)),
+      endSecs: Number(duration.toFixed(2)),
+      reasons: reasonSet.size > 0 ? Array.from(reasonSet) : ["lowMotion"],
+      avgMotion: n > 0 ? motionSum / n : 0,
+      avgAudioDb: n > 0 ? dbSum / n : -60,
+    });
+  }
+
+  const keptTotal = normalizedKept.reduce(
     (acc, s) => acc + Math.max(0, s.endSecs - s.startSecs),
     0
   );
@@ -251,11 +312,8 @@ export function computeSmartCut(
   const savedPercent = duration > 0 ? Math.min(100, (savedSecs / duration) * 100) : 0;
 
   return {
-    deadRegions,
-    keptSegments: finalKept.map((s) => ({
-      startSecs: Number(Math.max(0, s.startSecs).toFixed(2)),
-      endSecs: Number(Math.min(duration, s.endSecs).toFixed(2)),
-    })),
+    deadRegions: syncedDeadRegions,
+    keptSegments: normalizedKept,
     savedSecs,
     savedPercent,
   };

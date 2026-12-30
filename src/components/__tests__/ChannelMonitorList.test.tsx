@@ -251,11 +251,103 @@ describe("ChannelMonitorList custom grouping UI", () => {
     );
 
     expect(screen.getByText("Offline 10 ngày")).toBeTruthy();
+    expect(screen.getByText("Chaturbate")).toBeTruthy();
     const starBtn = screen.getByRole("button", {
       name: /Gắn sao ưu tiên cho offline_channel/i,
     });
     expect(starBtn.getAttribute("aria-pressed")).toBe("false");
     fireEvent.click(starBtn);
     expect(onToggleStar).toHaveBeenCalledWith(offlineCh);
+  });
+
+  it("renders full platform name and all 3 reference images on ChannelCard", async () => {
+    const { ChannelCard } = await import("../ChannelCard");
+    const ch: Channel = {
+      ...makeChannel("c-img", "fps_shaka", "recording"),
+      platform: "twitch",
+      avatarImages: ["a.png", "b.png", "c.png"],
+    };
+
+    render(
+      <ChannelCard
+        channel={ch}
+        previewPort={0}
+        defaultResolution="1080p"
+        defaultRecordMode="auto"
+        defaultScreenshotEnabled={false}
+        defaultScreenshotIntervalSecs={15}
+        onWatch={vi.fn()}
+        onStop={vi.fn()}
+        onResume={vi.fn()}
+        onApprove={vi.fn()}
+        onDecline={vi.fn()}
+        onCheckNow={vi.fn()}
+        onToggleEnabled={vi.fn()}
+        onChangeResolution={vi.fn()}
+        onChangeEngine={vi.fn()}
+        onChangeRecordMode={vi.fn()}
+        onChangeScreenshotConfig={vi.fn()}
+        onCaptureScreenshotNow={vi.fn()}
+        onPreviewScreenshot={vi.fn()}
+        onRename={vi.fn(async () => {})}
+        onDelete={vi.fn()}
+        onAddImages={vi.fn()}
+        onRemoveImage={vi.fn()}
+        onPreviewImage={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText("Twitch")).toBeTruthy();
+    expect(screen.queryByText("TW")).toBeNull();
+    expect(screen.getByAltText("fps_shaka #1")).toBeTruthy();
+    expect(screen.getByAltText("fps_shaka #2")).toBeTruthy();
+    expect(screen.getByAltText("fps_shaka #3")).toBeTruthy();
+  });
+
+  it("renders finalizing MP4 status and percentage progress on ChannelCard", async () => {
+    const { ChannelCard } = await import("../ChannelCard");
+    const ch: Channel = {
+      ...makeChannel("c-fin", "absi", "finalizing"),
+      platform: "kick",
+      recordedDurationSecs: 1192,
+      recordedBytes: 948_000_000,
+      resolvedResolution: "1080p",
+      finalizeProgress: 42,
+    };
+
+    render(
+      <ChannelCard
+        channel={ch}
+        previewPort={0}
+        defaultResolution="1080p"
+        defaultRecordMode="auto"
+        defaultScreenshotEnabled={false}
+        defaultScreenshotIntervalSecs={15}
+        onWatch={vi.fn()}
+        onStop={vi.fn()}
+        onResume={vi.fn()}
+        onApprove={vi.fn()}
+        onDecline={vi.fn()}
+        onCheckNow={vi.fn()}
+        onToggleEnabled={vi.fn()}
+        onChangeResolution={vi.fn()}
+        onChangeEngine={vi.fn()}
+        onChangeRecordMode={vi.fn()}
+        onChangeScreenshotConfig={vi.fn()}
+        onCaptureScreenshotNow={vi.fn()}
+        onPreviewScreenshot={vi.fn()}
+        onRename={vi.fn(async () => {})}
+        onDelete={vi.fn()}
+        onAddImages={vi.fn()}
+        onRemoveImage={vi.fn()}
+        onPreviewImage={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText("Kick")).toBeTruthy();
+    expect(screen.getByText("Đang xuất MP4 · 42%")).toBeTruthy();
+    expect(screen.getByText("Đang xuất 42%")).toBeTruthy();
+    const bar = screen.getByRole("progressbar", { name: /Tiến độ xuất MP4 của absi/i });
+    expect(bar.getAttribute("aria-valuenow")).toBe("42");
   });
 });

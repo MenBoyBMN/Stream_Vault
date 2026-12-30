@@ -6,6 +6,7 @@ use crate::tools::is_completed_video_file;
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use crate::security::RwLockExt;
 use std::sync::{Arc, RwLock};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
@@ -27,6 +28,37 @@ impl ActiveWriteGuard {
             }
         }
         Self { set, keys }
+    }
+
+    /// Atomically chooses a non-colliding path using `picker` while holding the write lock on
+    /// `active_write_paths`, then inserts all returned reserve keys before releasing the lock.
+    /// Eliminates TOCTOU filename overwrite races between concurrent finalizers.
+    pub fn reserve_unique<F>(
+        set: Arc<RwLock<HashSet<String>>>,
+        picker: F,
+    ) -> (PathBuf, Self)
+    where
+        F: FnOnce(&HashSet<String>) -> PathBuf,
+    {
+        let (chosen, keys) = match set.write() {
+            Ok(mut guard) => {
+                let p = picker(&guard);
+                let mkv = p.with_extension("mkv");
+                let mut inserted = Vec::with_capacity(2);
+                for path in [&p, &mkv] {
+                    let k = normalize_path_key(path);
+                    if !k.is_empty() && guard.insert(k.clone()) {
+                        inserted.push(k);
+                    }
+                }
+                (p, inserted)
+            }
+            Err(_) => {
+                let p = picker(&HashSet::new());
+                (p, Vec::new())
+            }
+        };
+        (chosen, Self { set, keys })
     }
 
     /// Registers an additional path under this guard until the guard is dropped.
@@ -211,6 +243,35 @@ async fn remove_thumbnail_file(
     locks.remove(recording_id);
 }
 
+fn failed_external_probe_cache(
+) -> &'static std::sync::Mutex<HashMap<String, (u64, u64)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (u64, u64)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn file_mtime_secs(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn is_file_settled(path: &Path, min_age_secs: u64) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return true;
+    };
+    match std::time::SystemTime::now().duration_since(modified) {
+        Ok(age) => age.as_secs() >= min_age_secs,
+        Err(_) => true,
+    }
+}
+
 /// Synchronizes SQLite `recordings` with the video files currently present in `save_dir`.
 /// Returns `(entries_in_save_dir, changed)`.
 pub async fn sync_recordings_with_save_dir(
@@ -218,11 +279,27 @@ pub async fn sync_recordings_with_save_dir(
     app_data_dir: &Path,
     ffmpeg_path: Option<&Path>,
     save_dir: &str,
-    active_write_paths: &HashSet<String>,
+    active_write_paths: &Arc<RwLock<HashSet<String>>>,
     thumb_semaphore: &Arc<Semaphore>,
     thumb_locks: &crate::preview_server::ThumbLockMap,
 ) -> Result<(Vec<RecordingEntry>, bool), String> {
     let save_dir_owned = save_dir.to_string();
+    // Safety guard: if an external drive/NAS is temporarily unmounted or inaccessible,
+    // never wipe the recordings DB.
+    let dir_ok = {
+        let s = save_dir_owned.clone();
+        tokio::task::spawn_blocking(move || {
+            let p = Path::new(&s);
+            p.is_dir() && std::fs::read_dir(p).is_ok()
+        })
+        .await
+        .unwrap_or(false)
+    };
+    if !dir_ok {
+        let existing = db.list_recordings().unwrap_or_default();
+        return Ok((existing, false));
+    }
+    let save_dir_path = Path::new(save_dir);
     let scanned = tokio::task::spawn_blocking(move || scan_save_dir_videos(&save_dir_owned))
         .await
         .map_err(|e| format!("Lỗi quét thư mục video: {}", e))?;
@@ -232,40 +309,70 @@ pub async fn sync_recordings_with_save_dir(
         scanned_map.entry(item.norm_key.clone()).or_insert(item);
     }
 
-    let db_rows = db.list_recordings()?;
-    let save_dir_path = Path::new(save_dir);
+    // Prefer keeping real recordings (!is_external) over scanned external rows when deduplicating.
+    let mut db_rows = db.list_recordings()?;
+    db_rows.sort_by_key(|r| r.is_external);
     let mut seen_keys: HashSet<String> = HashSet::new();
     let mut changed = false;
+
+    let is_actively_written = |key: &str| -> bool {
+        active_write_paths.read_unpoisoned().contains(key)
+    };
 
     for rec in db_rows {
         let rec_path = Path::new(&rec.file_path);
         let key = normalize_path_key(rec_path);
 
-        if active_write_paths.contains(&key) {
+        if is_actively_written(&key) {
             seen_keys.insert(key);
             continue;
         }
 
         if let Some(disk_file) = scanned_map.get(&key) {
             if !seen_keys.insert(key.clone()) {
-                // Duplicate DB entry pointing to the same path
+                // Duplicate DB entry pointing to the same path (real rows were sorted first)
                 let _ = db.delete_recording(&rec.id);
                 remove_thumbnail_file(app_data_dir, thumb_locks, &rec.id).await;
                 changed = true;
                 continue;
             }
 
+            let mtime = file_mtime_secs(&disk_file.path);
+            let skip_failed_probe = {
+                if let Ok(guard) = failed_external_probe_cache().lock() {
+                    guard.get(&key).copied() == Some((disk_file.file_size_bytes, mtime))
+                } else {
+                    false
+                }
+            };
+
             if rec.file_size_bytes != disk_file.file_size_bytes
-                || (rec.is_external && rec.duration_secs == 0 && ffmpeg_path.is_some())
+                || (rec.is_external
+                    && rec.duration_secs == 0
+                    && ffmpeg_path.is_some()
+                    && !skip_failed_probe)
             {
                 let (new_dur, new_res) = if rec.is_external {
                     if let Some(ff) = ffmpeg_path {
                         match probe_media_file(ff, &disk_file.path).await {
-                            Ok(info) => (
-                                Some(info.duration_secs.round().max(1.0) as u64),
-                                Some(Some(format!("{}p", info.height))),
-                            ),
-                            Err(_) => (None, None),
+                            Ok(info) => {
+                                if let Ok(mut guard) = failed_external_probe_cache().lock() {
+                                    guard.remove(&key);
+                                }
+                                (
+                                    Some(info.duration_secs.round().max(1.0) as u64),
+                                    Some(Some(format!("{}p", info.height))),
+                                )
+                            }
+                            Err(_) => {
+                                if let Ok(mut guard) = failed_external_probe_cache().lock() {
+                                    if guard.len() >= 512 {
+                                        guard.clear();
+                                    }
+                                    guard.insert(key.clone(), (disk_file.file_size_bytes, mtime));
+                                }
+                                (None, None)
+                            }
                         }
                     } else {
                         (None, None)
@@ -288,26 +395,47 @@ pub async fn sync_recordings_with_save_dir(
             }
         } else {
             let exists_on_disk = rec_path.is_file();
+            let completed_on_disk = exists_on_disk && is_completed_video_file(rec_path);
             let under_save_dir = is_path_under_dir(rec_path, save_dir_path);
 
-            // Remove if deleted from disk, or if inside current save_dir (should have been scanned),
-            // or if it's an external entry from another directory.
-            if !exists_on_disk || under_save_dir || rec.is_external {
-                let _ = db.delete_recording(&rec.id);
-                remove_thumbnail_file(app_data_dir, thumb_locks, &rec.id).await;
-                changed = true;
+            // Never delete a DB row if a valid completed video file actually exists on disk
+            // (prevents TOCTOU race when finalization finishes mid-scan).
+            if !completed_on_disk && (!exists_on_disk || !under_save_dir || rec.is_external) {
+                if !is_actively_written(&key) {
+                    let _ = db.delete_recording(&rec.id);
+                    remove_thumbnail_file(app_data_dir, thumb_locks, &rec.id).await;
+                    changed = true;
+                }
+            } else if completed_on_disk {
+                seen_keys.insert(key);
             }
         }
     }
 
     // Discover newly placed external videos in `save_dir`
     for (key, disk_file) in scanned_map {
-        if seen_keys.contains(&key) || active_write_paths.contains(&key) {
+        if seen_keys.contains(&key) || is_actively_written(&key) {
             continue;
         }
 
-        // Skip files currently locked exclusively (e.g. mid-copy on Windows)
-        if std::fs::File::open(&disk_file.path).is_err() {
+        // Skip files modified < 3s ago or currently unreadable (mid-copy/mid-finalize on Windows)
+        let probe_path = disk_file.path.clone();
+        let settled_and_readable = tokio::task::spawn_blocking(move || {
+            is_file_settled(&probe_path, 3) && std::fs::File::open(&probe_path).is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        if !settled_and_readable {
+            continue;
+        }
+        // Re-check live active writes AND indexed DB path right before inserting as external
+        if is_actively_written(&key) {
+            continue;
+        }
+        if db
+            .exists_recording_with_path(&disk_file.path.to_string_lossy())
+            .unwrap_or(false)
+        {
             continue;
         }
 
@@ -338,6 +466,11 @@ pub async fn sync_recordings_with_save_dir(
             ended_at: disk_file.modified_iso.clone(),
             is_edited: false,
             is_external: true,
+            is_pinned: false,
+            stream_title: None,
+            peak_viewers: None,
+            cloud_synced_at: None,
+            cloud_remote_path: None,
         };
 
         if db.insert_recording(&entry).is_ok() {
@@ -434,6 +567,11 @@ mod tests {
             ended_at: Utc::now().to_rfc3339(),
             is_edited: true,
             is_external: false,
+            is_pinned: false,
+            stream_title: None,
+            peak_viewers: None,
+            cloud_synced_at: None,
+            cloud_remote_path: None,
         })
         .unwrap();
 
@@ -454,12 +592,25 @@ mod tests {
             ended_at: Utc::now().to_rfc3339(),
             is_edited: false,
             is_external: false,
+            is_pinned: false,
+            stream_title: None,
+            peak_viewers: None,
+            cloud_synced_at: None,
+            cloud_remote_path: None,
         })
         .unwrap();
 
         let sem = Arc::new(Semaphore::new(2));
         let locks = Arc::new(Mutex::new(HashMap::new()));
-        let active = HashSet::new();
+        let active = Arc::new(RwLock::new(HashSet::new()));
+
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&ext_path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
 
         let (list, changed) = sync_recordings_with_save_dir(
             &db,
@@ -536,12 +687,25 @@ mod tests {
             ended_at: Utc::now().to_rfc3339(),
             is_edited: false,
             is_external: true,
+            is_pinned: false,
+            stream_title: None,
+            peak_viewers: None,
+            cloud_synced_at: None,
+            cloud_remote_path: None,
         })
         .unwrap();
 
         let sem = Arc::new(Semaphore::new(2));
         let locks = Arc::new(Mutex::new(HashMap::new()));
-        let active = HashSet::new();
+        let active = Arc::new(RwLock::new(HashSet::new()));
+
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&valid_video)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
 
         let (list, changed) = sync_recordings_with_save_dir(
             &db,
@@ -559,6 +723,102 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].file_name, "2026-12-15_p1.mp4");
         assert!(!list.iter().any(|r| r.id == "stale-tmp-1"));
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn sync_preserves_db_when_save_dir_unmounted_and_prefers_real_over_external() {
+        let temp_root =
+            std::env::temp_dir().join(format!("sv_lib_sync_safe_{}", Uuid::new_v4()));
+        let save_dir = temp_root.join("Videos");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let file_path = save_dir.join("real_clip.mp4");
+        std::fs::write(&file_path, b"real-video-data").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        db.insert_recording(&RecordingEntry {
+            id: "ext-dup".into(),
+            channel_id: "external".into(),
+            channel_name: "real_clip".into(),
+            platform: Platform::Generic,
+            streamer_slug: "external".into(),
+            file_path: file_path.to_string_lossy().to_string(),
+            file_name: "real_clip.mp4".into(),
+            part_number: 1,
+            duration_secs: 5,
+            file_size_bytes: 15,
+            resolution: None,
+            started_at: now.to_rfc3339(),
+            ended_at: now.to_rfc3339(),
+            is_edited: false,
+            is_external: true,
+            is_pinned: false,
+            stream_title: None,
+            peak_viewers: None,
+            cloud_synced_at: None,
+            cloud_remote_path: None,
+        })
+        .unwrap();
+        db.insert_recording(&RecordingEntry {
+            id: "real-1".into(),
+            channel_id: "ch-cb".into(),
+            channel_name: "ModelA".into(),
+            platform: Platform::Chaturbate,
+            streamer_slug: "modela".into(),
+            file_path: file_path.to_string_lossy().to_string(),
+            file_name: "real_clip.mp4".into(),
+            part_number: 2,
+            duration_secs: 45,
+            file_size_bytes: 15,
+            resolution: Some("1080p".into()),
+            started_at: (now - chrono::Duration::seconds(60)).to_rfc3339(),
+            ended_at: now.to_rfc3339(),
+            is_edited: false,
+            is_external: false,
+            is_pinned: false,
+            stream_title: None,
+            peak_viewers: None,
+            cloud_synced_at: None,
+            cloud_remote_path: None,
+        })
+        .unwrap();
+
+        let sem = Arc::new(Semaphore::new(2));
+        let locks = Arc::new(Mutex::new(HashMap::new()));
+        let active = Arc::new(RwLock::new(HashSet::new()));
+
+        let (list, changed) = sync_recordings_with_save_dir(
+            &db,
+            &temp_root,
+            None,
+            &save_dir.to_string_lossy(),
+            &active,
+            &sem,
+            &locks,
+        )
+        .await
+        .unwrap();
+        assert!(changed);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "real-1");
+        assert!(!list[0].is_external);
+
+        let missing_dir = temp_root.join("UnmountedDrive");
+        let (list_after, changed_after) = sync_recordings_with_save_dir(
+            &db,
+            &temp_root,
+            None,
+            &missing_dir.to_string_lossy(),
+            &active,
+            &sem,
+            &locks,
+        )
+        .await
+        .unwrap();
+        assert!(!changed_after);
+        assert_eq!(list_after.len(), 1);
 
         let _ = std::fs::remove_dir_all(&temp_root);
     }

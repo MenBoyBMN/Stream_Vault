@@ -26,7 +26,9 @@ import type {
   JunkScanReport,
   LogCategory,
   NetworkDiagnosticReport,
+  OpenLoginWindowResult,
   Platform,
+  PlatformAuthSession,
   PlatformSpec,
   QuickNote,
   RecordingEntry,
@@ -40,13 +42,15 @@ import type {
 const nowIso = () => new Date().toISOString();
 
 const MOCK_PLATFORMS: PlatformSpec[] = [
-  { id: "youtube", label: "YouTube", shortTag: "YT", category: "Phổ biến & Gaming", defaultImpersonate: false, minPollSecs: 45, supportsStreamlink: true, urlExample: "https://www.youtube.com/@channel/live" },
-  { id: "twitch", label: "Twitch", shortTag: "TW", category: "Phổ biến & Gaming", defaultImpersonate: false, minPollSecs: 30, supportsStreamlink: true, urlExample: "https://twitch.tv/username" },
-  { id: "kick", label: "Kick", shortTag: "KK", category: "Phổ biến & Gaming", defaultImpersonate: true, minPollSecs: 30, supportsStreamlink: true, urlExample: "https://kick.com/username" },
-  { id: "tiktok", label: "TikTok Live", shortTag: "TT", category: "Mạng xã hội", defaultImpersonate: true, minPollSecs: 45, supportsStreamlink: false, urlExample: "https://www.tiktok.com/@username/live" },
-  { id: "facebook", label: "Facebook Live", shortTag: "FB", category: "Mạng xã hội", defaultImpersonate: true, minPollSecs: 60, supportsStreamlink: false, urlExample: "https://www.facebook.com/page/live" },
-  { id: "chaturbate", label: "Chaturbate", shortTag: "CB", category: "Cam / 18+", defaultImpersonate: true, minPollSecs: 30, supportsStreamlink: true, urlExample: "https://chaturbate.com/streamer/" },
-  { id: "directStream", label: "Luồng trực tiếp", shortTag: "RAW", category: "Trực tiếp & Khác", defaultImpersonate: false, minPollSecs: 20, supportsStreamlink: false, urlExample: "https://example.com/live/index.m3u8" },
+  { id: "youtube", label: "YouTube", shortTag: "YT", category: "Phổ biến & Gaming", defaultImpersonate: false, minPollSecs: 45, supportsStreamlink: true, urlExample: "https://www.youtube.com/@channel/live", supportsInAppLogin: true, webviewLoginCaveat: "Google có thể chặn đăng nhập trực tiếp trong cửa sổ WebView nhúng (báo \"trình duyệt không an toàn\"). Nếu gặp chặn, hãy xuất file cookies.txt (hoặc dùng Firefox) và chọn ở mục Cookie chung dự phòng trong Cài đặt → Tài khoản & Cookie." },
+  { id: "twitch", label: "Twitch", shortTag: "TW", category: "Phổ biến & Gaming", defaultImpersonate: false, minPollSecs: 30, supportsStreamlink: true, urlExample: "https://twitch.tv/username", supportsInAppLogin: true },
+  { id: "kick", label: "Kick", shortTag: "KK", category: "Phổ biến & Gaming", defaultImpersonate: true, minPollSecs: 30, supportsStreamlink: true, urlExample: "https://kick.com/username", supportsInAppLogin: true },
+  { id: "tiktok", label: "TikTok Live", shortTag: "TT", category: "Mạng xã hội", defaultImpersonate: true, minPollSecs: 45, supportsStreamlink: false, urlExample: "https://www.tiktok.com/@username/live", supportsInAppLogin: true },
+  { id: "facebook", label: "Facebook Live", shortTag: "FB", category: "Mạng xã hội", defaultImpersonate: true, minPollSecs: 60, supportsStreamlink: false, urlExample: "https://www.facebook.com/page/live", supportsInAppLogin: true },
+  { id: "directStream", label: "Luồng trực tiếp", shortTag: "RAW", category: "Trực tiếp & Khác", defaultImpersonate: false, minPollSecs: 20, supportsStreamlink: false, urlExample: "https://example.com/live/index.m3u8", supportsInAppLogin: false },
+  { id: "chaturbate", label: "Chaturbate", shortTag: "CB", category: "Mở rộng (18+)", defaultImpersonate: true, minPollSecs: 30, supportsStreamlink: true, urlExample: "https://chaturbate.com/streamer/", supportsInAppLogin: true },
+  { id: "myFreeCams", label: "MyFreeCams", shortTag: "MFC", category: "Mở rộng (18+)", defaultImpersonate: false, minPollSecs: 25, supportsStreamlink: false, urlExample: "https://app.myfreecams.com/room/ten_phong", supportsInAppLogin: true },
+  { id: "sinParty", label: "SinParty", shortTag: "SP", category: "Mở rộng (18+)", defaultImpersonate: false, minPollSecs: 25, supportsStreamlink: false, urlExample: "https://sinparty.com/live/ten_phong", supportsInAppLogin: true },
 ];
 
 const emptyPlatMap = {} as Record<Platform, AppSettings["platforms"][Platform]>;
@@ -56,17 +60,28 @@ const MOCK_STATE: AppStateSnapshot = {
   engineStatus: {
     ffmpegAvailable: true,
     ffmpegPath: "C:\\ffmpeg\\bin\\ffmpeg.exe",
-    ffmpegVersion: "7.1",
+    ffmpegVersion: "ffmpeg version 7.1-essentials_build-www.gyan.dev",
+    ffmpegShortVersion: "7.1",
+    ffmpegManaged: false,
     ffprobeAvailable: true,
     ytdlpAvailable: true,
     ytdlpPath: "C:\\Users\\Admin\\AppData\\Roaming\\com.streamvault.desktop\\tools\\yt-dlp.exe",
     ytdlpVersion: "2026.11.18",
+    ytdlpManaged: true,
     streamlinkAvailable: true,
     streamlinkPath: "C:\\Program Files\\Streamlink\\bin\\streamlink.exe",
     streamlinkVersion: "7.0.0",
     diskFreeBytes: 248 * 1024 * 1024 * 1024,
     diskTotalBytes: 512 * 1024 * 1024 * 1024,
     saveDirUsedBytes: 42.6 * 1024 * 1024 * 1024,
+    toolAutoUpdate: {
+      phase: "idle",
+      message: null,
+      lastCheckedAt: nowIso(),
+      lastUpdatedAt: null,
+      ytdlpLatestVersion: "2026.11.18",
+      ffmpegLatestVersion: "7.1",
+    },
   },
   settings: {
     saveDir: "D:\\Videos\\StreamVault",
@@ -89,6 +104,26 @@ const MOCK_STATE: AppStateSnapshot = {
     autoCleanupJunk: true,
     autoCheckUpdates: true,
     skippedUpdateVersion: null,
+    autoUpdateTools: true,
+    autoSelfHealEnabled: true,
+    lastToolsUpdateCheckAt: nowIso(),
+    cloudSync: {
+      mode: "disabled",
+      trigger: "editedOnly",
+      remoteName: "gdrive",
+      remoteBaseFolder: "StreamVault",
+      localDriveDir: null,
+      folderLayout: "platformChannel",
+      maxConcurrentUploads: 1,
+      bandwidthLimitMbps: 0,
+      deleteLocalAfterUpload: false,
+      postProcessCommand: null,
+    },
+    bossKeyEnabled: true,
+    bossKeyShortcut: "Ctrl+Shift+H",
+    appPinEnabled: false,
+    pinIdleLockMinutes: 0,
+    pinLockOnBossKey: true,
     ffmpegPathOverride: null,
     ytdlpPathOverride: null,
     streamlinkPathOverride: null,
@@ -96,6 +131,10 @@ const MOCK_STATE: AppStateSnapshot = {
     adultProxyUrl: null,
     forceIpv4: true,
     useSystemProxy: true,
+    autoCookieOnDemand: true,
+    globalCookiesPath: null,
+    globalCookiesFromBrowser: null,
+    platformAuthSessions: {},
     platforms: emptyPlatMap,
   },
   channels: [
@@ -379,9 +418,16 @@ export function getMockJunkReport(): JunkScanReport {
         fileCount: 3,
         totalBytes: 420 * 1024,
       },
+      {
+        id: "analysisCache",
+        label: "Cache phân tích SmartCut & Storyboard",
+        description: "Dữ liệu quét chuyển động, waveform và ảnh lưới sprite sheet trong AppData/editor_analysis. Tự động dọn bản quá 14 ngày hoặc video gốc đã xóa.",
+        fileCount: 1,
+        totalBytes: 12 * 1024 * 1024,
+      },
     ],
-    totalBytes: 185 * 1024 * 1024 + 420 * 1024,
-    totalFiles: 5,
+    totalBytes: 185 * 1024 * 1024 + 420 * 1024 + 12 * 1024 * 1024,
+    totalFiles: 6,
     activeRecordingsSkipped: 0,
     activeExportSkipped: false,
   };
@@ -567,7 +613,7 @@ export function getMockNetworkDiagnostics(): Promise<NetworkDiagnosticReport> {
     effectiveProxy: null,
     systemProxy: null,
     forceIpv4: true,
-    summary: "Tất cả 5/5 nền tảng 18+ đều thông suốt.",
+    summary: "Tất cả 5/5 máy chủ nền tảng mở rộng đều thông suốt.",
     results: [
       {
         platform: "chaturbate",
@@ -743,7 +789,7 @@ let mockActivityLogs: ActivityLogEntry[] = [
     level: "info",
     category: "recording",
     stage: "recording_started",
-    summary: "Bắt đầu ghi hình Part #1 (HlsRelay, 1080p)",
+    summary: "Bắt đầu ghi hình Phần 1 (HlsRelay, 1080p)",
     channelId: "ch-2",
     channelName: "shroud",
     platform: "twitch",
@@ -833,7 +879,7 @@ let mockActivityLogs: ActivityLogEntry[] = [
     level: "info",
     category: "system",
     stage: "startup",
-    summary: "StreamVault v0.1.13 khởi động (windows/x86_64)",
+    summary: "StreamVault v0.1.16 khởi động (windows/x86_64)",
     channelId: null,
     channelName: null,
     platform: null,
@@ -911,11 +957,15 @@ export function getMockActivityLogSummary(): Promise<ActivityLogSummary> {
       category: e.category,
       stage: e.stage,
       errorCode: e.errorCode ?? `${e.level.toUpperCase()}_${e.stage.toUpperCase()}`,
+      latestLevel: e.level,
       count: 1,
       latestTs: e.ts,
       latestEntryId: e.id,
       sampleSummary: e.summary,
       affectedChannels: e.channelName ? [e.channelName] : [],
+      sampleChannelId: e.channelId,
+      samplePlatform: e.platform,
+      sampleDetails: e.details,
       sampleSessionId: e.sessionId,
       sampleJobId: e.jobId,
     }));
@@ -1192,4 +1242,40 @@ export function mockExecuteFullUninstall(
     scheduled: true,
     message: "[Dev Preview] Đã mô phỏng lệnh xóa StreamVault thành công.",
   });
+}
+
+export function mockOpenPlatformLoginWindow(
+  platform: Platform
+): Promise<OpenLoginWindowResult> {
+  const spec = MOCK_PLATFORMS.find((p) => p.id === platform);
+  return Promise.resolve({
+    platform,
+    loginUrl: spec?.urlExample ?? "https://example.com/login",
+    proxyApplied: false,
+    caveat: spec?.webviewLoginCaveat ?? null,
+  });
+}
+
+export function mockCompletePlatformLogin(
+  platform: Platform
+): Promise<PlatformAuthSession> {
+  const session: PlatformAuthSession = {
+    status: "active",
+    cookieCount: 8,
+    updatedAt: nowIso(),
+    consecutiveAuthFailures: 0,
+    lastError: null,
+  };
+  MOCK_STATE.settings.platformAuthSessions = {
+    ...MOCK_STATE.settings.platformAuthSessions,
+    [platform]: session,
+  };
+  return Promise.resolve(session);
+}
+
+export function mockLogoutPlatformAuth(platform: Platform): Promise<AppSettings> {
+  const next = { ...MOCK_STATE.settings.platformAuthSessions };
+  delete next[platform];
+  MOCK_STATE.settings.platformAuthSessions = next;
+  return Promise.resolve({ ...MOCK_STATE.settings });
 }

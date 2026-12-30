@@ -22,7 +22,9 @@ impl Database {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
-             PRAGMA foreign_keys = ON;",
+             PRAGMA foreign_keys = ON;
+             PRAGMA cache_size = -16000;
+             PRAGMA temp_store = MEMORY;",
         )
         .map_err(|e| format!("Lỗi cấu hình SQLite PRAGMA: {}", e))?;
         let db = Self {
@@ -104,6 +106,36 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_notes_pinned_updated
                 ON notes(pinned DESC, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS session_bookmarks (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                recording_id TEXT,
+                channel_id TEXT NOT NULL,
+                offset_secs REAL NOT NULL,
+                label TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_session_bookmarks_session
+                ON session_bookmarks(session_id, offset_secs ASC);
+            CREATE INDEX IF NOT EXISTS idx_session_bookmarks_recording
+                ON session_bookmarks(recording_id, offset_secs ASC);
+
+            CREATE TABLE IF NOT EXISTS cloud_upload_jobs (
+                job_id TEXT PRIMARY KEY,
+                recording_id TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                destination_label TEXT NOT NULL,
+                status TEXT NOT NULL,
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_cloud_upload_jobs_status
+                ON cloud_upload_jobs(status, created_at ASC);
+            CREATE INDEX IF NOT EXISTS idx_recordings_file_path_nocase
+                ON recordings(file_path COLLATE NOCASE);
             "#,
         )
         .map_err(|e| format!("Lỗi tạo schema SQLite: {}", e))?;
@@ -170,6 +202,34 @@ impl Database {
             conn.execute("ALTER TABLE channels ADD COLUMN last_live_at TEXT", [])
                 .map_err(|e| format!("Lỗi nâng cấp schema channels (last_live_at): {}", e))?;
         }
+        if !cols.iter().any(|c| c == "title_include_keywords") {
+            conn.execute(
+                "ALTER TABLE channels ADD COLUMN title_include_keywords TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )
+            .map_err(|e| format!("Lỗi nâng cấp schema channels (title_include_keywords): {}", e))?;
+        }
+        if !cols.iter().any(|c| c == "title_exclude_keywords") {
+            conn.execute(
+                "ALTER TABLE channels ADD COLUMN title_exclude_keywords TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )
+            .map_err(|e| format!("Lỗi nâng cấp schema channels (title_exclude_keywords): {}", e))?;
+        }
+        if !cols.iter().any(|c| c == "auto_split_max_minutes_override") {
+            conn.execute(
+                "ALTER TABLE channels ADD COLUMN auto_split_max_minutes_override INTEGER",
+                [],
+            )
+            .map_err(|e| format!("Lỗi nâng cấp schema channels (auto_split_max_minutes_override): {}", e))?;
+        }
+        if !cols.iter().any(|c| c == "auto_split_max_mb_override") {
+            conn.execute(
+                "ALTER TABLE channels ADD COLUMN auto_split_max_mb_override INTEGER",
+                [],
+            )
+            .map_err(|e| format!("Lỗi nâng cấp schema channels (auto_split_max_mb_override): {}", e))?;
+        }
 
         // Safe migration for `recordings.is_edited`
         let rec_cols = {
@@ -196,6 +256,29 @@ impl Database {
                 [],
             )
             .map_err(|e| format!("Lỗi nâng cấp schema recordings (is_external): {}", e))?;
+        }
+        if !rec_cols.iter().any(|c| c == "is_pinned") {
+            conn.execute(
+                "ALTER TABLE recordings ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| format!("Lỗi nâng cấp schema recordings (is_pinned): {}", e))?;
+        }
+        if !rec_cols.iter().any(|c| c == "stream_title") {
+            conn.execute("ALTER TABLE recordings ADD COLUMN stream_title TEXT", [])
+                .map_err(|e| format!("Lỗi nâng cấp schema recordings (stream_title): {}", e))?;
+        }
+        if !rec_cols.iter().any(|c| c == "peak_viewers") {
+            conn.execute("ALTER TABLE recordings ADD COLUMN peak_viewers INTEGER", [])
+                .map_err(|e| format!("Lỗi nâng cấp schema recordings (peak_viewers): {}", e))?;
+        }
+        if !rec_cols.iter().any(|c| c == "cloud_synced_at") {
+            conn.execute("ALTER TABLE recordings ADD COLUMN cloud_synced_at TEXT", [])
+                .map_err(|e| format!("Lỗi nâng cấp schema recordings (cloud_synced_at): {}", e))?;
+        }
+        if !rec_cols.iter().any(|c| c == "cloud_remote_path") {
+            conn.execute("ALTER TABLE recordings ADD COLUMN cloud_remote_path TEXT", [])
+                .map_err(|e| format!("Lỗi nâng cấp schema recordings (cloud_remote_path): {}", e))?;
         }
 
         conn.execute_batch(
@@ -264,6 +347,11 @@ impl Database {
                     parsed.save_dir = default_save_dir.to_string();
                 }
                 parsed.ensure_all_platforms();
+                let mut needs_resave = Platform::REMOVED_SLUGS.iter().any(|k| {
+                    let needle = format!("\"{}\"", k);
+                    let needle_lower = format!("\"{}\"", k.to_ascii_lowercase());
+                    json_str.contains(&needle) || json_str.contains(&needle_lower)
+                });
                 if !parsed.adult_impersonate_migrated {
                     for p in [Platform::BongaCams, Platform::Cam4, Platform::CamSoda] {
                         if let Some(cfg) = parsed.platforms.get_mut(&p) {
@@ -271,6 +359,18 @@ impl Database {
                         }
                     }
                     parsed.adult_impersonate_migrated = true;
+                    needs_resave = true;
+                }
+                if !parsed.platform_impersonate_v2_migrated {
+                    for p in [Platform::Bigo] {
+                        if let Some(cfg) = parsed.platforms.get_mut(&p) {
+                            cfg.impersonate_browser = true;
+                        }
+                    }
+                    parsed.platform_impersonate_v2_migrated = true;
+                    needs_resave = true;
+                }
+                if needs_resave {
                     if let Ok(updated_json) = serde_json::to_string(&parsed) {
                         let _ = conn.execute(
                             "INSERT INTO kv_settings (key, value) VALUES ('app_settings', ?1)
@@ -433,7 +533,8 @@ impl Database {
             .prepare(
                 "SELECT id, url, platform, streamer_slug, display_name, enabled, resolution_override,
                         engine_override, record_mode_override, status, status_detail, current_part, last_checked_at, created_at, avatar_images,
-                        screenshot_enabled_override, screenshot_interval_override, is_starred, last_live_at
+                        screenshot_enabled_override, screenshot_interval_override, is_starred, last_live_at,
+                        title_include_keywords, title_exclude_keywords, auto_split_max_minutes_override, auto_split_max_mb_override
                  FROM channels
                  ORDER BY created_at ASC",
             )
@@ -460,6 +561,20 @@ impl Database {
                     .and_then(|v| if v >= 4 { Some(v as u64) } else { None });
                 let is_starred: bool = row.get::<_, i64>(17).unwrap_or(0) != 0;
                 let last_live_at: Option<String> = row.get(18).unwrap_or(None);
+                let title_inc_json: String = row.get(19).unwrap_or_else(|_| "[]".to_string());
+                let title_exc_json: String = row.get(20).unwrap_or_else(|_| "[]".to_string());
+                let title_include_keywords: Vec<String> =
+                    serde_json::from_str(&title_inc_json).unwrap_or_default();
+                let title_exclude_keywords: Vec<String> =
+                    serde_json::from_str(&title_exc_json).unwrap_or_default();
+                let auto_split_max_minutes_override: Option<u64> = row
+                    .get::<_, Option<i64>>(21)
+                    .unwrap_or(None)
+                    .and_then(|v| if v > 0 { Some(v as u64) } else { None });
+                let auto_split_max_mb_override: Option<u64> = row
+                    .get::<_, Option<i64>>(22)
+                    .unwrap_or(None)
+                    .and_then(|v| if v > 0 { Some(v as u64) } else { None });
                 let stored_status = ChannelStatus::from_str_lossy(&status_str);
                 let startup_status = if enabled_i == 0 {
                     ChannelStatus::Idle
@@ -503,6 +618,14 @@ impl Database {
                     last_screenshot_at: None,
                     is_starred,
                     last_live_at,
+                    finalize_progress: None,
+                    live_title: None,
+                    live_viewer_count: None,
+                    live_category: None,
+                    title_include_keywords,
+                    title_exclude_keywords,
+                    auto_split_max_minutes_override,
+                    auto_split_max_mb_override,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -522,11 +645,18 @@ impl Database {
             ch.screenshot_enabled_override.map(|b| if b { 1 } else { 0 });
         let screenshot_interval_int: Option<i64> =
             ch.screenshot_interval_override.map(|v| v as i64);
+        let title_inc_json =
+            serde_json::to_string(&ch.title_include_keywords).unwrap_or_else(|_| "[]".to_string());
+        let title_exc_json =
+            serde_json::to_string(&ch.title_exclude_keywords).unwrap_or_else(|_| "[]".to_string());
+        let split_min_int: Option<i64> = ch.auto_split_max_minutes_override.map(|v| v as i64);
+        let split_mb_int: Option<i64> = ch.auto_split_max_mb_override.map(|v| v as i64);
         conn.execute(
             "INSERT INTO channels (id, url, platform, streamer_slug, display_name, enabled, resolution_override,
                                    engine_override, record_mode_override, status, status_detail, current_part, last_checked_at, created_at, avatar_images,
-                                   screenshot_enabled_override, screenshot_interval_override, is_starred, last_live_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                                   screenshot_enabled_override, screenshot_interval_override, is_starred, last_live_at,
+                                   title_include_keywords, title_exclude_keywords, auto_split_max_minutes_override, auto_split_max_mb_override)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
              ON CONFLICT(id) DO UPDATE SET
                 url = excluded.url,
                 platform = excluded.platform,
@@ -544,7 +674,11 @@ impl Database {
                 screenshot_enabled_override = excluded.screenshot_enabled_override,
                 screenshot_interval_override = excluded.screenshot_interval_override,
                 is_starred = excluded.is_starred,
-                last_live_at = excluded.last_live_at",
+                last_live_at = excluded.last_live_at,
+                title_include_keywords = excluded.title_include_keywords,
+                title_exclude_keywords = excluded.title_exclude_keywords,
+                auto_split_max_minutes_override = excluded.auto_split_max_minutes_override,
+                auto_split_max_mb_override = excluded.auto_split_max_mb_override",
             params![
                 ch.id,
                 ch.url,
@@ -565,16 +699,135 @@ impl Database {
                 screenshot_interval_int,
                 if ch.is_starred { 1 } else { 0 },
                 ch.last_live_at,
+                title_inc_json,
+                title_exc_json,
+                split_min_int,
+                split_mb_int,
             ],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
     }
 
+    /// Updates an existing channel row WITHOUT inserting it if deleted concurrently
+    /// (prevents background state updates from resurrecting deleted channels).
+    pub fn update_channel_existing(&self, ch: &Channel) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let avatar_json = serde_json::to_string(&ch.avatar_images).unwrap_or_else(|_| "[]".to_string());
+        let screenshot_enabled_int: Option<i64> =
+            ch.screenshot_enabled_override.map(|b| if b { 1 } else { 0 });
+        let screenshot_interval_int: Option<i64> =
+            ch.screenshot_interval_override.map(|v| v as i64);
+        let title_inc_json =
+            serde_json::to_string(&ch.title_include_keywords).unwrap_or_else(|_| "[]".to_string());
+        let title_exc_json =
+            serde_json::to_string(&ch.title_exclude_keywords).unwrap_or_else(|_| "[]".to_string());
+        let split_min_int: Option<i64> = ch.auto_split_max_minutes_override.map(|v| v as i64);
+        let split_mb_int: Option<i64> = ch.auto_split_max_mb_override.map(|v| v as i64);
+        conn.execute(
+            "UPDATE channels SET
+                url = ?2,
+                platform = ?3,
+                streamer_slug = ?4,
+                display_name = ?5,
+                enabled = ?6,
+                resolution_override = ?7,
+                engine_override = ?8,
+                record_mode_override = ?9,
+                status = ?10,
+                status_detail = ?11,
+                current_part = ?12,
+                last_checked_at = ?13,
+                avatar_images = ?14,
+                screenshot_enabled_override = ?15,
+                screenshot_interval_override = ?16,
+                is_starred = ?17,
+                last_live_at = ?18,
+                title_include_keywords = ?19,
+                title_exclude_keywords = ?20,
+                auto_split_max_minutes_override = ?21,
+                auto_split_max_mb_override = ?22
+             WHERE id = ?1",
+            params![
+                ch.id,
+                ch.url,
+                ch.platform.as_str(),
+                ch.streamer_slug,
+                ch.display_name,
+                if ch.enabled { 1 } else { 0 },
+                ch.resolution_override.map(|r| r.as_str().to_string()),
+                ch.engine_override.map(|e| e.as_str().to_string()),
+                ch.record_mode_override.map(|m| m.as_str().to_string()),
+                ch.status.as_str(),
+                ch.status_detail,
+                ch.current_part,
+                ch.last_checked_at,
+                avatar_json,
+                screenshot_enabled_int,
+                screenshot_interval_int,
+                if ch.is_starred { 1 } else { 0 },
+                ch.last_live_at,
+                title_inc_json,
+                title_exc_json,
+                split_min_int,
+                split_mb_int,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn purge_removed_platform_channels(&self) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let removed_ids: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id FROM channels
+                     WHERE LOWER(platform) IN ('instagram', 'douyin', 'twitter', 'douyu', 'huya', 'trovo', 'vkplay', 'soop', 'rumble', 'niconico')",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            rows.flatten().collect()
+        };
+        if removed_ids.is_empty() {
+            return Ok(removed_ids);
+        }
+
+        conn.execute(
+            "DELETE FROM channels
+             WHERE LOWER(platform) IN ('instagram', 'douyin', 'twitter', 'douyu', 'huya', 'trovo', 'vkplay', 'soop', 'rumble', 'niconico')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        if let Ok(mut groups) = Self::load_channel_groups_with_conn(&conn) {
+            let removed_set: std::collections::HashSet<&str> =
+                removed_ids.iter().map(String::as_str).collect();
+            let mut changed = false;
+            for g in &mut groups {
+                let before = g.channel_ids.len();
+                g.channel_ids.retain(|cid| !removed_set.contains(cid.as_str()));
+                if g.channel_ids.len() != before {
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = Self::save_channel_groups_with_conn(&conn, &groups);
+            }
+        }
+        Ok(removed_ids)
+    }
+
     pub fn delete_channel(&self, id: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM channels WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
+        let _ = conn.execute(
+            "DELETE FROM session_bookmarks WHERE channel_id = ?1 AND (recording_id IS NULL OR recording_id = '')",
+            params![id],
+        );
         if let Ok(mut groups) = Self::load_channel_groups_with_conn(&conn) {
             let mut changed = false;
             for g in &mut groups {
@@ -591,13 +844,127 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_channels_batch(&self, channels: &[Channel]) -> Result<(), String> {
+        if channels.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "UPDATE channels SET
+                        url = ?2, platform = ?3, streamer_slug = ?4, display_name = ?5,
+                        enabled = ?6, resolution_override = ?7, engine_override = ?8,
+                        record_mode_override = ?9, status = ?10, status_detail = ?11,
+                        current_part = ?12, last_checked_at = ?13, created_at = ?14,
+                        avatar_images = ?15, screenshot_enabled_override = ?16,
+                        screenshot_interval_override = ?17, is_starred = ?18, last_live_at = ?19,
+                        title_include_keywords = ?20, title_exclude_keywords = ?21,
+                        auto_split_max_minutes_override = ?22, auto_split_max_mb_override = ?23
+                     WHERE id = ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            for ch in channels {
+                let avatar_json = serde_json::to_string(&ch.avatar_images)
+                    .unwrap_or_else(|_| "[]".to_string());
+                let include_json = serde_json::to_string(&ch.title_include_keywords)
+                    .unwrap_or_else(|_| "[]".to_string());
+                let exclude_json = serde_json::to_string(&ch.title_exclude_keywords)
+                    .unwrap_or_else(|_| "[]".to_string());
+                stmt.execute(params![
+                    ch.id,
+                    ch.url,
+                    ch.platform.as_str(),
+                    ch.streamer_slug,
+                    ch.display_name,
+                    if ch.enabled { 1 } else { 0 },
+                    ch.resolution_override.map(|r| serde_json::to_string(&r).unwrap_or_default().trim_matches('"').to_string()),
+                    ch.engine_override.map(|e| serde_json::to_string(&e).unwrap_or_default().trim_matches('"').to_string()),
+                    ch.record_mode_override.map(|m| serde_json::to_string(&m).unwrap_or_default().trim_matches('"').to_string()),
+                    serde_json::to_string(&ch.status).unwrap_or_default().trim_matches('"').to_string(),
+                    ch.status_detail,
+                    ch.current_part,
+                    ch.last_checked_at,
+                    ch.created_at,
+                    avatar_json,
+                    ch.screenshot_enabled_override.map(|b| if b { 1i64 } else { 0i64 }),
+                    ch.screenshot_interval_override.map(|v| v as i64),
+                    if ch.is_starred { 1i64 } else { 0i64 },
+                    ch.last_live_at,
+                    include_json,
+                    exclude_json,
+                    ch.auto_split_max_minutes_override.map(|v| v as i64),
+                    ch.auto_split_max_mb_override.map(|v| v as i64),
+                ])
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_channels_batch(&self, ids: &[String]) -> Result<usize, String> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut removed = 0usize;
+        for id in ids {
+            removed += tx
+                .execute("DELETE FROM channels WHERE id = ?1", params![id])
+                .map_err(|e| e.to_string())?;
+            let _ = tx.execute(
+                "DELETE FROM session_bookmarks WHERE channel_id = ?1 AND (recording_id IS NULL OR recording_id = '')",
+                params![id],
+            );
+        }
+        let id_set: std::collections::HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
+        if let Ok(mut groups) = Self::load_channel_groups_with_conn(&tx) {
+            let mut changed = false;
+            for g in &mut groups {
+                let before = g.channel_ids.len();
+                g.channel_ids.retain(|cid| !id_set.contains(cid.as_str()));
+                if g.channel_ids.len() != before {
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = Self::save_channel_groups_with_conn(&tx, &groups);
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(removed)
+    }
+
+    pub fn exists_recording_with_path(&self, file_path: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM recordings WHERE file_path = ?1 COLLATE NOCASE LIMIT 1",
+                params![file_path],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(found.is_some())
+    }
+
+    pub fn checkpoint_wal(&self) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+    }
+
     pub fn insert_recording(&self, rec: &RecordingEntry) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT INTO recordings (id, channel_id, channel_name, platform, streamer_slug,
                                      file_path, file_name, part_number, duration_secs,
-                                     file_size_bytes, resolution, started_at, ended_at, is_edited, is_external)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                                     file_size_bytes, resolution, started_at, ended_at, is_edited, is_external,
+                                     is_pinned, stream_title, peak_viewers, cloud_synced_at, cloud_remote_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
              ON CONFLICT(id) DO UPDATE SET
                 channel_id = excluded.channel_id,
                 channel_name = excluded.channel_name,
@@ -612,7 +979,12 @@ impl Database {
                 started_at = excluded.started_at,
                 ended_at = excluded.ended_at,
                 is_edited = excluded.is_edited,
-                is_external = excluded.is_external",
+                is_external = excluded.is_external,
+                is_pinned = excluded.is_pinned,
+                stream_title = excluded.stream_title,
+                peak_viewers = excluded.peak_viewers,
+                cloud_synced_at = COALESCE(excluded.cloud_synced_at, recordings.cloud_synced_at),
+                cloud_remote_path = COALESCE(excluded.cloud_remote_path, recordings.cloud_remote_path)",
             params![
                 rec.id,
                 rec.channel_id,
@@ -629,6 +1001,11 @@ impl Database {
                 rec.ended_at,
                 if rec.is_edited { 1 } else { 0 },
                 if rec.is_external { 1 } else { 0 },
+                if rec.is_pinned { 1 } else { 0 },
+                rec.stream_title,
+                rec.peak_viewers.map(|v| v as i64),
+                rec.cloud_synced_at,
+                rec.cloud_remote_path,
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -658,6 +1035,13 @@ impl Database {
                 )
                 .map_err(|e| e.to_string())?;
             }
+            (None, Some(res)) => {
+                conn.execute(
+                    "UPDATE recordings SET file_size_bytes = ?1, resolution = ?2 WHERE id = ?3",
+                    params![file_size_bytes as i64, res, id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
             _ => {
                 conn.execute(
                     "UPDATE recordings SET file_size_bytes = ?1 WHERE id = ?2",
@@ -675,7 +1059,8 @@ impl Database {
             .prepare(
                 "SELECT id, channel_id, channel_name, platform, streamer_slug,
                         file_path, file_name, part_number, duration_secs,
-                        file_size_bytes, resolution, started_at, ended_at, is_edited, is_external
+                        file_size_bytes, resolution, started_at, ended_at, is_edited, is_external,
+                        is_pinned, stream_title, peak_viewers, cloud_synced_at, cloud_remote_path
                  FROM recordings
                  ORDER BY started_at DESC",
             )
@@ -686,6 +1071,14 @@ impl Database {
                 let platform_str: String = row.get(3)?;
                 let is_edited_i: i64 = row.get(13).unwrap_or(0);
                 let is_external_i: i64 = row.get(14).unwrap_or(0);
+                let is_pinned_i: i64 = row.get(15).unwrap_or(0);
+                let stream_title: Option<String> = row.get(16).unwrap_or(None);
+                let peak_viewers: Option<u64> = row
+                    .get::<_, Option<i64>>(17)
+                    .unwrap_or(None)
+                    .and_then(|v| if v >= 0 { Some(v as u64) } else { None });
+                let cloud_synced_at: Option<String> = row.get(18).unwrap_or(None);
+                let cloud_remote_path: Option<String> = row.get(19).unwrap_or(None);
                 Ok(RecordingEntry {
                     id: row.get(0)?,
                     channel_id: row.get(1)?,
@@ -702,6 +1095,11 @@ impl Database {
                     ended_at: row.get(12)?,
                     is_edited: is_edited_i != 0,
                     is_external: is_external_i != 0,
+                    is_pinned: is_pinned_i != 0,
+                    stream_title,
+                    peak_viewers,
+                    cloud_synced_at,
+                    cloud_remote_path,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -718,13 +1116,22 @@ impl Database {
         conn.query_row(
             "SELECT id, channel_id, channel_name, platform, streamer_slug,
                     file_path, file_name, part_number, duration_secs,
-                    file_size_bytes, resolution, started_at, ended_at, is_edited, is_external
+                    file_size_bytes, resolution, started_at, ended_at, is_edited, is_external,
+                    is_pinned, stream_title, peak_viewers, cloud_synced_at, cloud_remote_path
              FROM recordings WHERE id = ?1",
             params![id],
             |row| {
                 let platform_str: String = row.get(3)?;
                 let is_edited_i: i64 = row.get(13).unwrap_or(0);
                 let is_external_i: i64 = row.get(14).unwrap_or(0);
+                let is_pinned_i: i64 = row.get(15).unwrap_or(0);
+                let stream_title: Option<String> = row.get(16).unwrap_or(None);
+                let peak_viewers: Option<u64> = row
+                    .get::<_, Option<i64>>(17)
+                    .unwrap_or(None)
+                    .and_then(|v| if v >= 0 { Some(v as u64) } else { None });
+                let cloud_synced_at: Option<String> = row.get(18).unwrap_or(None);
+                let cloud_remote_path: Option<String> = row.get(19).unwrap_or(None);
                 Ok(RecordingEntry {
                     id: row.get(0)?,
                     channel_id: row.get(1)?,
@@ -741,6 +1148,11 @@ impl Database {
                     ended_at: row.get(12)?,
                     is_edited: is_edited_i != 0,
                     is_external: is_external_i != 0,
+                    is_pinned: is_pinned_i != 0,
+                    stream_title,
+                    peak_viewers,
+                    cloud_synced_at,
+                    cloud_remote_path,
                 })
             },
         )
@@ -748,12 +1160,266 @@ impl Database {
         .map_err(|e| e.to_string())
     }
 
-    pub fn delete_recording(&self, id: &str) -> Result<Option<String>, String> {
-        let rec = self.get_recording(id)?;
+    pub fn set_recording_pinned(&self, id: &str, pinned: bool) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM recordings WHERE id = ?1", params![id])
+        let changed = conn
+            .execute(
+                "UPDATE recordings SET is_pinned = ?1 WHERE id = ?2",
+                params![if pinned { 1 } else { 0 }, id],
+            )
             .map_err(|e| e.to_string())?;
-        Ok(rec.map(|r| r.file_path))
+        if changed == 0 {
+            return Err("Không tìm thấy video trong thư viện.".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn mark_recording_cloud_synced(
+        &self,
+        recording_id: &str,
+        synced_at: &str,
+        remote_path: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE recordings SET cloud_synced_at = ?1, cloud_remote_path = ?2 WHERE id = ?3",
+            params![synced_at, remote_path, recording_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn insert_session_bookmark(
+        &self,
+        bm: &crate::models::SessionBookmark,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO session_bookmarks (id, session_id, recording_id, channel_id, offset_secs, label, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                bm.id,
+                bm.session_id,
+                bm.recording_id,
+                bm.channel_id,
+                bm.offset_secs,
+                bm.label,
+                bm.created_at,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_bookmarks_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<crate::models::SessionBookmark>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, session_id, recording_id, channel_id, offset_secs, label, created_at
+                 FROM session_bookmarks
+                 WHERE session_id = ?1
+                 ORDER BY offset_secs ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![session_id], |row| {
+                Ok(crate::models::SessionBookmark {
+                    id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    recording_id: row.get(2)?,
+                    channel_id: row.get(3)?,
+                    offset_secs: row.get(4)?,
+                    label: row.get(5)?,
+                    created_at: row.get(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn list_bookmarks_for_recording(
+        &self,
+        recording_id: &str,
+    ) -> Result<Vec<crate::models::SessionBookmark>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, session_id, recording_id, channel_id, offset_secs, label, created_at
+                 FROM session_bookmarks
+                 WHERE recording_id = ?1
+                 ORDER BY offset_secs ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![recording_id], |row| {
+                Ok(crate::models::SessionBookmark {
+                    id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    recording_id: row.get(2)?,
+                    channel_id: row.get(3)?,
+                    offset_secs: row.get(4)?,
+                    label: row.get(5)?,
+                    created_at: row.get(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn link_session_bookmarks_to_recording(
+        &self,
+        session_id: &str,
+        recording_id: &str,
+    ) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let updated = conn
+            .execute(
+                "UPDATE session_bookmarks
+                 SET recording_id = ?1
+                 WHERE session_id = ?2 AND (recording_id IS NULL OR recording_id = '')",
+                params![recording_id, session_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(updated)
+    }
+
+    pub fn delete_session_bookmark(&self, bookmark_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM session_bookmarks WHERE id = ?1",
+            params![bookmark_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_recording(&self, id: &str) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let file_path: Option<String> = conn
+            .query_row(
+                "SELECT file_path FROM recordings WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if file_path.is_some() {
+            conn.execute("DELETE FROM recordings WHERE id = ?1", params![id])
+                .map_err(|e| e.to_string())?;
+            let _ = conn.execute(
+                "DELETE FROM session_bookmarks WHERE recording_id = ?1",
+                params![id],
+            );
+        }
+        Ok(file_path)
+    }
+
+    pub fn delete_recordings_batch(&self, ids: &[String]) -> Result<usize, String> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut deleted = 0usize;
+        for id in ids {
+            deleted += tx
+                .execute("DELETE FROM recordings WHERE id = ?1", params![id])
+                .map_err(|e| e.to_string())?;
+            let _ = tx.execute(
+                "DELETE FROM session_bookmarks WHERE recording_id = ?1",
+                params![id],
+            );
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(deleted)
+    }
+
+    pub fn upsert_cloud_upload_job(
+        &self,
+        job_id: &str,
+        recording_id: &str,
+        file_path: &str,
+        destination_label: &str,
+        status: &str,
+        retry_count: u32,
+        error: Option<&str>,
+        created_at: &str,
+    ) -> Result<(), String> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO cloud_upload_jobs
+                (job_id, recording_id, file_path, destination_label, status, retry_count, error, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(job_id) DO UPDATE SET
+                status = excluded.status,
+                retry_count = excluded.retry_count,
+                error = excluded.error,
+                destination_label = excluded.destination_label,
+                updated_at = excluded.updated_at",
+            params![
+                job_id,
+                recording_id,
+                file_path,
+                destination_label,
+                status,
+                retry_count as i64,
+                error,
+                created_at,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_pending_cloud_upload_jobs(
+        &self,
+    ) -> Result<Vec<(String, String, String, String, u32)>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT job_id, recording_id, file_path, destination_label, retry_count
+                 FROM cloud_upload_jobs
+                 WHERE status IN ('queued', 'uploading', 'verifying')
+                 ORDER BY created_at ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?.max(0) as u32,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn delete_cloud_upload_job(&self, job_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM cloud_upload_jobs WHERE job_id = ?1",
+            params![job_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn clear_finished_cloud_upload_jobs(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM cloud_upload_jobs WHERE status NOT IN ('queued', 'uploading', 'verifying')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
 }
 
@@ -799,6 +1465,14 @@ mod tests {
             last_screenshot_at: None,
             is_starred: true,
             last_live_at: Some("2026-12-10T12:00:00Z".into()),
+            finalize_progress: None,
+            live_title: None,
+            live_viewer_count: None,
+            live_category: None,
+            title_include_keywords: vec!["ranked".into()],
+            title_exclude_keywords: vec!["rerun".into()],
+            auto_split_max_minutes_override: Some(60),
+            auto_split_max_mb_override: Some(2048),
         };
         db.upsert_channel(&ch).unwrap();
         let list = db.list_channels().unwrap();
@@ -943,6 +1617,11 @@ mod tests {
             ended_at: "2026-01-02T00:01:00Z".into(),
             is_edited: true,
             is_external: false,
+            is_pinned: false,
+            stream_title: None,
+            peak_viewers: None,
+            cloud_synced_at: None,
+            cloud_remote_path: None,
         };
         db.insert_recording(&edited).unwrap();
         let fetched = db.get_recording("rec2").unwrap().unwrap();
@@ -1072,5 +1751,248 @@ mod tests {
 
         db.delete_note("n2").unwrap();
         assert_eq!(db.list_notes().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn purge_removed_platform_channels_prunes_groups_and_preserves_recordings() {
+        let db = Database::open_in_memory().unwrap();
+        let make_ch = |id: &str, plat: &str| Channel {
+            id: id.into(),
+            url: format!("https://example.com/{}", id),
+            platform: Platform::YouTube,
+            streamer_slug: id.into(),
+            display_name: plat.into(),
+            enabled: true,
+            resolution_override: None,
+            engine_override: None,
+            record_mode_override: None,
+            status: ChannelStatus::Monitoring,
+            status_detail: None,
+            active_session_id: None,
+            current_part: 0,
+            recording_started_at: None,
+            live_detected_at: None,
+            recorded_bytes: 0,
+            recorded_duration_secs: 0,
+            resolved_resolution: None,
+            grace_until: None,
+            last_checked_at: None,
+            created_at: "2026-12-27T00:00:00Z".into(),
+            avatar_images: vec![],
+            screenshot_enabled_override: None,
+            screenshot_interval_override: None,
+            last_screenshot_at: None,
+            is_starred: false,
+            last_live_at: None,
+            finalize_progress: None,
+            live_title: None,
+            live_viewer_count: None,
+            live_category: None,
+            title_include_keywords: Vec::new(),
+            title_exclude_keywords: Vec::new(),
+            auto_split_max_minutes_override: None,
+            auto_split_max_mb_override: None,
+        };
+        db.upsert_channel(&make_ch("keep-yt", "youtube")).unwrap();
+        db.upsert_channel(&make_ch("drop-du", "douyu")).unwrap();
+        // Force legacy platform string into DB directly
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE channels SET platform = 'douyu' WHERE id = 'drop-du'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO recordings (id, channel_id, channel_name, platform, streamer_slug, file_path, file_name, part_number, duration_secs, file_size_bytes, resolution, started_at, ended_at, is_edited, is_external)
+                 VALUES ('rec-1', 'drop-du', 'Legacy Douyu', 'douyu', '12829986', 'D:\\rec.mp4', 'rec.mp4', 1, 60, 1024, '720p', '2026-12-27T00:00:00Z', '2026-12-27T00:01:00Z', 0, 0)",
+                [],
+            )
+            .unwrap();
+        }
+        db.save_channel_groups(&[ChannelGroup {
+            id: "g1".into(),
+            name: "Test".into(),
+            collapsed: false,
+            channel_ids: vec!["keep-yt".into(), "drop-du".into()],
+        }])
+        .unwrap();
+
+        let removed = db.purge_removed_platform_channels().unwrap();
+        assert_eq!(removed, vec!["drop-du".to_string()]);
+        let remaining = db.list_channels().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "keep-yt");
+        let groups = db.load_channel_groups().unwrap();
+        assert_eq!(groups[0].channel_ids, vec!["keep-yt".to_string()]);
+        let recs = db.list_recordings().unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].platform, Platform::Generic);
+    }
+
+    #[test]
+    fn load_settings_migrates_rumble_and_bigo_impersonate_to_true() {
+        let db = Database::open_in_memory().unwrap();
+        let legacy_json = r#"{
+            "saveDir": "D:\\Videos",
+            "defaultResolution": "1080p",
+            "pollIntervalSecs": 45,
+            "gracePeriodSecs": 240,
+            "maxConcurrentRecordings": 5,
+            "minFreeDiskGb": 5,
+            "minimizeToTray": true,
+            "discreetMode": true,
+            "autoStart": false,
+            "globalMonitoringPaused": false,
+            "ffmpegPathOverride": null,
+            "ytdlpPathOverride": null,
+            "adultImpersonateMigrated": true,
+            "platforms": {
+                "rumble": { "cookiesPath": null, "cookiesFromBrowser": null, "proxyUrl": null, "impersonateBrowser": false },
+                "bigo": { "cookiesPath": null, "cookiesFromBrowser": null, "proxyUrl": null, "impersonateBrowser": false },
+                "douyu": { "cookiesPath": null, "cookiesFromBrowser": null, "proxyUrl": null, "impersonateBrowser": false }
+            }
+        }"#;
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO kv_settings (key, value) VALUES ('app_settings', ?1)",
+                params![legacy_json],
+            )
+            .unwrap();
+        }
+
+        let loaded = db.load_settings("D:\\Fallback").unwrap();
+        assert!(loaded.platform_impersonate_v2_migrated);
+        assert!(loaded.platforms[&Platform::Bigo].impersonate_browser);
+        let saved_json: String = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT value FROM kv_settings WHERE key = 'app_settings'", [], |r| r.get(0))
+            .unwrap();
+        assert!(!saved_json.contains("\"rumble\""));
+    }
+
+    #[test]
+    fn bookmarks_crud_link_and_cloud_sync_marker() {
+        let db = Database::open_in_memory().unwrap();
+        let bm = crate::models::SessionBookmark {
+            id: "bm-1".into(),
+            session_id: "sess-1".into(),
+            recording_id: None,
+            channel_id: "ch-1".into(),
+            offset_secs: 42.5,
+            label: "Great moment".into(),
+            created_at: "2026-12-28T00:00:00Z".into(),
+        };
+        db.insert_session_bookmark(&bm).unwrap();
+        assert_eq!(db.list_bookmarks_for_session("sess-1").unwrap().len(), 1);
+        assert_eq!(db.list_bookmarks_for_recording("rec-1").unwrap().len(), 0);
+
+        let linked = db.link_session_bookmarks_to_recording("sess-1", "rec-1").unwrap();
+        assert_eq!(linked, 1);
+        let for_rec = db.list_bookmarks_for_recording("rec-1").unwrap();
+        assert_eq!(for_rec.len(), 1);
+        assert_eq!(for_rec[0].label, "Great moment");
+
+        db.delete_session_bookmark("bm-1").unwrap();
+        assert!(db.list_bookmarks_for_recording("rec-1").unwrap().is_empty());
+
+        let rec = RecordingEntry {
+            id: "rec-cloud-1".into(),
+            channel_id: "ch-1".into(),
+            channel_name: "Alpha".into(),
+            platform: Platform::Twitch,
+            streamer_slug: "alpha".into(),
+            file_path: "D:\\Videos\\a.mp4".into(),
+            file_name: "a.mp4".into(),
+            part_number: 1,
+            duration_secs: 30,
+            file_size_bytes: 1024,
+            resolution: Some("1080p".into()),
+            started_at: "2026-12-28T00:00:00Z".into(),
+            ended_at: "2026-12-28T00:00:30Z".into(),
+            is_edited: true,
+            is_external: false,
+            is_pinned: false,
+            stream_title: None,
+            peak_viewers: None,
+            cloud_synced_at: None,
+            cloud_remote_path: None,
+        };
+        db.insert_recording(&rec).unwrap();
+        db.mark_recording_cloud_synced(
+            "rec-cloud-1",
+            "2026-12-28T01:00:00Z",
+            "gdrive:StreamVault/twitch/Alpha/a.mp4",
+        )
+        .unwrap();
+        let fetched = db.get_recording("rec-cloud-1").unwrap().unwrap();
+        assert_eq!(fetched.cloud_synced_at.as_deref(), Some("2026-12-28T01:00:00Z"));
+        assert_eq!(
+            fetched.cloud_remote_path.as_deref(),
+            Some("gdrive:StreamVault/twitch/Alpha/a.mp4")
+        );
+    }
+
+    #[test]
+    fn cloud_upload_jobs_persistence_and_exists_recording_path() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_cloud_upload_job(
+            "job-1",
+            "rec-1",
+            "D:\\Videos\\a.mp4",
+            "gdrive:StreamVault/a.mp4",
+            "uploading",
+            0,
+            None,
+            "2026-12-29T00:00:00Z",
+        )
+        .unwrap();
+        db.upsert_cloud_upload_job(
+            "job-2",
+            "rec-2",
+            "D:\\Videos\\b.mp4",
+            "gdrive:StreamVault/b.mp4",
+            "done",
+            0,
+            None,
+            "2026-12-29T00:01:00Z",
+        )
+        .unwrap();
+        let pending = db.list_pending_cloud_upload_jobs().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0, "job-1");
+
+        db.clear_finished_cloud_upload_jobs().unwrap();
+        assert_eq!(db.list_pending_cloud_upload_jobs().unwrap().len(), 1);
+
+        let rec = RecordingEntry {
+            id: "rec-path-1".into(),
+            channel_id: "ch-1".into(),
+            channel_name: "Alpha".into(),
+            platform: Platform::Twitch,
+            streamer_slug: "alpha".into(),
+            file_path: "D:\\Videos\\CaseTest.mp4".into(),
+            file_name: "CaseTest.mp4".into(),
+            part_number: 1,
+            duration_secs: 10,
+            file_size_bytes: 512,
+            resolution: Some("1080p".into()),
+            started_at: "2026-12-29T00:00:00Z".into(),
+            ended_at: "2026-12-29T00:00:10Z".into(),
+            is_edited: false,
+            is_external: false,
+            is_pinned: false,
+            stream_title: None,
+            peak_viewers: None,
+            cloud_synced_at: None,
+            cloud_remote_path: None,
+        };
+        db.insert_recording(&rec).unwrap();
+        assert!(db.exists_recording_with_path("d:\\videos\\casetest.mp4").unwrap());
+        assert!(!db.exists_recording_with_path("d:\\videos\\missing.mp4").unwrap());
+        db.checkpoint_wal();
     }
 }

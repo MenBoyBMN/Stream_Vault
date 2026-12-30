@@ -5,11 +5,12 @@ import type {
   ActivityLogSummary,
   Channel,
   EngineStatus,
+  SystemHealthReport,
 } from "../../types";
 
 const mockEntries: ActivityLogEntry[] = [
   {
-    id: 202,
+    id: 204,
     ts: "2026-12-18T11:05:00.123Z",
     level: "error",
     category: "finalize",
@@ -27,49 +28,71 @@ const mockEntries: ActivityLogEntry[] = [
     details: "Invalid data found when processing input",
   },
   {
-    id: 201,
-    ts: "2026-12-18T11:01:00.000Z",
+    id: 203,
+    ts: "2026-12-18T11:02:00.000Z",
     level: "info",
-    category: "signal",
-    stage: "live_detected",
-    summary: "Phát hiện kênh đang live (1080p)",
-    channelId: "ch-1",
-    channelName: "shroud",
-    platform: "twitch",
-    sessionId: "sess-42",
+    category: "system",
+    stage: "general",
+    summary: "Tool 'yt-dlp' ready",
+    channelId: null,
+    channelName: null,
+    platform: null,
+    sessionId: null,
     jobId: null,
     errorCode: null,
     exitCode: null,
-    durationMs: 420,
+    durationMs: null,
+    command: null,
+    details: null,
+  },
+  {
+    id: 202,
+    ts: "2026-12-18T11:01:55.000Z",
+    level: "info",
+    category: "system",
+    stage: "general",
+    summary: "Tool 'yt-dlp' ready",
+    channelId: null,
+    channelName: null,
+    platform: null,
+    sessionId: null,
+    jobId: null,
+    errorCode: null,
+    exitCode: null,
+    durationMs: null,
     command: null,
     details: null,
   },
 ];
 
 const mockSummary: ActivityLogSummary = {
-  totalEntries: 2,
+  totalEntries: 3,
   errorCount24h: 1,
   warnCount24h: 0,
-  latestErrorId: 202,
+  latestErrorId: 204,
   debugMode: false,
   categoryCounts: [
-    { category: "signal", total: 1, errors: 0, warns: 0 },
+    { category: "signal", total: 0, errors: 0, warns: 0 },
     { category: "recording", total: 0, errors: 0, warns: 0 },
     { category: "finalize", total: 1, errors: 1, warns: 0 },
     { category: "editor", total: 0, errors: 0, warns: 0 },
     { category: "library", total: 0, errors: 0, warns: 0 },
-    { category: "system", total: 0, errors: 0, warns: 0 },
+    { category: "system", total: 2, errors: 0, warns: 0 },
   ],
   issueClusters: [
     {
       category: "finalize",
       stage: "finalize_fail",
       errorCode: "FINALIZE_FAIL",
+      latestLevel: "error",
       count: 3,
       latestTs: "2026-12-18T11:05:00.123Z",
-      latestEntryId: 202,
+      latestEntryId: 204,
       sampleSummary: "Đóng gói MP4 thất bại: moov atom not found",
       affectedChannels: ["shroud"],
+      sampleChannelId: "ch-1",
+      samplePlatform: "twitch",
+      sampleDetails: "Invalid data found when processing input",
       sampleSessionId: "sess-42",
       sampleJobId: null,
     },
@@ -79,6 +102,39 @@ const mockSummary: ActivityLogSummary = {
   pendingApprovals: 0,
   activeExportJobs: 0,
   globalMonitoringPaused: false,
+};
+
+const mockHealthReport: SystemHealthReport = {
+  checkedAt: "2026-12-18T11:06:00.000Z",
+  overallStatus: "warn",
+  orphanedSessionCount: 2,
+  issueChannelCount: 1,
+  items: [
+    {
+      id: "tools",
+      title: "Công cụ ghi hình (FFmpeg / yt-dlp)",
+      status: "ok",
+      summary: "FFmpeg 7.1 • yt-dlp 2026.12.01",
+      detail: null,
+      fixActionId: null,
+      fixLabel: null,
+      settingsCategory: "engines",
+      affectedPlatform: null,
+      affectedChannelId: null,
+    },
+    {
+      id: "orphaned_sessions",
+      title: "Phiên ghi hình tạm (.ts) chưa đóng gói",
+      status: "warn",
+      summary: "Phát hiện 2 phiên tạm chưa được ghép thành MP4.",
+      detail: null,
+      fixActionId: "recover_orphaned_sessions",
+      fixLabel: "Khôi phục 2 phiên",
+      settingsCategory: null,
+      affectedPlatform: null,
+      affectedChannelId: null,
+    },
+  ],
 };
 
 const queryActivityLogsMock = vi.fn(async (_filter?: unknown) => ({
@@ -92,11 +148,16 @@ const getActivityLogTraceMock = vi.fn(
   async (_sessionId?: unknown, _jobId?: unknown) => [...mockEntries].reverse()
 );
 const setActivityLogDebugModeMock = vi.fn(async (enabled: boolean) => enabled);
-const clearActivityLogsMock = vi.fn(async (_cat?: unknown) => 2);
+const clearActivityLogsMock = vi.fn(async (_cat?: unknown) => 3);
 const exportActivityLogsToFileMock = vi.fn(async (req: { filePath: string }) => ({
   filePath: req.filePath,
-  exportedCount: 2,
+  exportedCount: 3,
   fileSizeBytes: 2048,
+}));
+const runSystemHealthCheckMock = vi.fn(async () => mockHealthReport);
+const recoverOrphanedSessionsMock = vi.fn(async () => 2);
+const setAutoSelfHealMock = vi.fn(async (enabled: boolean) => ({
+  autoSelfHealEnabled: enabled,
 }));
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({
@@ -115,6 +176,9 @@ vi.mock("../../lib/api", () => ({
     clearActivityLogs: (cat?: unknown) => clearActivityLogsMock(cat),
     exportActivityLogsToFile: (req: { filePath: string }) =>
       exportActivityLogsToFileMock(req),
+    runSystemHealthCheck: () => runSystemHealthCheckMock(),
+    recoverOrphanedSessions: () => recoverOrphanedSessionsMock(),
+    setAutoSelfHeal: (enabled: boolean) => setAutoSelfHealMock(enabled),
     onActivityLogBatch: vi.fn(async () => () => {}),
     openLogsFolder: vi.fn(async () => {}),
     openPathInFolder: vi.fn(async () => {}),
@@ -171,7 +235,7 @@ const sampleEngineStatus: EngineStatus = {
   saveDirUsedBytes: 10 * 1024 * 1024 * 1024,
 };
 
-describe("Sidebar navigation order and ActivityLogView", () => {
+describe("Sidebar navigation order and redesigned ActivityLogView", () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
@@ -208,7 +272,7 @@ describe("Sidebar navigation order and ActivityLogView", () => {
     expect(labels[logsIdx]).toContain("7");
   });
 
-  it("renders 6 stream tabs, inspects entry details, traces session, groups issues, and opens export modal", async () => {
+  it("defaults to Sự cố & Sửa lỗi, runs health check, deduplicates events, expands raw details, traces session, and exports logs", async () => {
     render(
       <ActivityLogView
         channels={sampleChannels}
@@ -217,22 +281,51 @@ describe("Sidebar navigation order and ActivityLogView", () => {
       />
     );
 
+    // Default tab is Sự cố & Sửa lỗi with human-readable diagnosis & 1-click fix button
     await waitFor(() => {
-      expect(
-        screen.getAllByText(/Đóng gói MP4 thất bại: moov atom not found/).length
-      ).toBeGreaterThan(0);
+      expect(screen.getAllByText(/Lỗi đóng gói MP4/).length).toBeGreaterThan(0);
+    });
+    expect(screen.getByText("3 lần")).toBeTruthy();
+
+    // Run 1-click recovery directly from cluster diagnosis card
+    fireEvent.click(
+      screen.getByRole("button", { name: /Khôi phục phiên \.ts mồ côi/i })
+    );
+    await waitFor(() => {
+      expect(recoverOrphanedSessionsMock).toHaveBeenCalledTimes(1);
     });
 
-    // Verify all 6 stream category tabs exist
-    expect(screen.getByRole("button", { name: /Tất cả luồng/i })).toBeTruthy();
-    expect(screen.getByRole("button", { name: /Nhận tín hiệu/i })).toBeTruthy();
-    expect(screen.getByRole("button", { name: /Ghi hình/i })).toBeTruthy();
-    expect(screen.getByRole("button", { name: /Tạo MP4 & Khôi phục/i })).toBeTruthy();
-    expect(screen.getByRole("button", { name: /Chỉnh sửa & Xuất/i })).toBeTruthy();
-    expect(screen.getByRole("button", { name: /Thư viện & Bảo trì/i })).toBeTruthy();
-    expect(screen.getByRole("button", { name: /Hệ thống & Công cụ/i })).toBeTruthy();
+    // Run System Health Check
+    fireEvent.click(screen.getByRole("button", { name: /Quét sức khỏe/i }));
+    await waitFor(() => {
+      expect(runSystemHealthCheckMock).toHaveBeenCalledTimes(1);
+      expect(screen.getByText(/Kết quả quét sức khỏe hệ thống/i)).toBeTruthy();
+      expect(screen.getByText("Khôi phục 2 phiên")).toBeTruthy();
+    });
 
-    // Detail inspector displays stderr and sanitized command
+    // Toggle Self-Healing switch
+    fireEvent.click(screen.getByRole("switch"));
+    await waitFor(() => {
+      expect(setAutoSelfHealMock).toHaveBeenCalledWith(false);
+    });
+
+    // Switch to Luồng sự kiện tab
+    fireEvent.click(screen.getByRole("button", { name: /Luồng sự kiện/i }));
+    await waitFor(() => {
+      expect(screen.getByText("×2")).toBeTruthy();
+    });
+
+    // Raw stderr & command are collapsed by default
+    expect(
+      screen.queryByText(/Invalid data found when processing input/)
+    ).toBeNull();
+
+    // Expand technical details accordion
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: /Chi tiết kỹ thuật \(Lệnh chạy & Stderr gốc\)/i,
+      })
+    );
     expect(
       screen.getByText(/Invalid data found when processing input/)
     ).toBeTruthy();
@@ -246,12 +339,6 @@ describe("Sidebar navigation order and ActivityLogView", () => {
       expect(getActivityLogTraceMock).toHaveBeenCalledWith("sess-42", null);
     });
     fireEvent.click(screen.getByRole("button", { name: "Đóng truy vết" }));
-
-    // Switch to Grouped Issue Clusters tab
-    fireEvent.click(screen.getByRole("button", { name: /Tổng hợp sự cố/i }));
-    await waitFor(() => {
-      expect(screen.getByText("3 lần")).toBeTruthy();
-    });
 
     // Open Export modal and export with privacy masking enabled
     fireEvent.click(screen.getByRole("button", { name: /Xuất file log/i }));

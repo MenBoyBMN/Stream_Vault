@@ -11,19 +11,19 @@ use crate::channel_share::{
 use crate::cleaner::{CleanJunkRequest, CleanJunkResult, JunkScanReport};
 use crate::editor::{
     create_preview_proxy_file, detect_available_video_encoders, probe_media_file,
-    remove_proxy_for_source, run_editor_export, run_editor_export_with_job_id,
+    remove_proxy_for_source, run_editor_export, run_editor_export_with_queue,
     AvailableVideoEncoder, DeferredSourceDelete, EditorExportQueueJob, EditorExportRequest,
     EditorExportResult, EditorImageInfo, EditorMediaInfo, ExportEncoder,
 };
 use crate::models::{
-    ActiveWorkStatus, AppSettings, AppStateSnapshot, BulkAddResult, BulkDeleteChannelsResult,
-    BulkDeleteRecordingsResult, Channel, ChannelGroup, ChannelStatus, EnginePreference,
-    EngineStatus, NetworkDiagnosticReport, Platform, PlatformSpec, QuickNote, RecordMode,
-    RecordingEntry, RefreshAllResult, ResolutionCap, SaveQuickNoteRequest,
+    ActiveWorkStatus, AppSettings, AppStateSnapshot, AuthSessionStatus, BulkAddResult,
+    BulkDeleteChannelsResult, BulkDeleteRecordingsResult, Channel, ChannelGroup, ChannelStatus,
+    EnginePreference, EngineStatus, NetworkDiagnosticReport, OpenLoginWindowResult, Platform,
+    PlatformAuthSession, PlatformSpec, QuickNote, RecordMode, RecordingEntry, RefreshAllResult,
+    ResolutionCap, SaveQuickNoteRequest,
 };
 use crate::monitor::AppCore;
-use crate::platform::{parse_channel_url, supported_platform_specs};
-use crate::resolver::{probe_channel, ProbeResult};
+use crate::platform::{parse_channel_url, resolve_channel_url_async, supported_platform_specs};
 use crate::security::{
     is_allowed_image_extension, is_allowed_video_extension, is_path_within_dir, is_safe_filename,
     is_valid_id, safe_join_under, validate_binary_override, validate_proxy_url, RwLockExt,
@@ -31,9 +31,9 @@ use crate::security::{
 use crate::tools::{
     diagnose_adult_network, download_or_update_ffmpeg, download_or_update_ytdlp,
     is_windows_autostart_enabled, open_in_file_explorer, resolve_effective_proxy,
-    resolve_ffmpeg_path, resolve_streamlink_path, resolve_ytdlp_path, set_windows_autostart,
+    resolve_ffmpeg_path, set_windows_autostart,
 };
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,14 +41,37 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 
 #[tauri::command]
-pub async fn get_app_state(core: State<'_, Arc<AppCore>>) -> Result<AppStateSnapshot, String> {
-    core.refresh_engine_status().await;
+pub fn get_app_state(core: State<'_, Arc<AppCore>>) -> Result<AppStateSnapshot, String> {
     Ok(core.snapshot())
 }
 
 #[tauri::command]
 pub fn get_supported_platforms() -> Vec<PlatformSpec> {
     supported_platform_specs()
+}
+
+fn resolve_proxy_for_raw_url(settings: &AppSettings, raw_url: &str) -> Option<String> {
+    if let Ok(parsed) = crate::platform::parse_channel_url(raw_url) {
+        return resolve_effective_proxy(settings, parsed.platform);
+    }
+    let lower = raw_url.trim().to_ascii_lowercase();
+    if lower.contains("stripchat")
+        || lower.contains("chaturbate")
+        || lower.contains("bongacams")
+        || lower.contains("cam4")
+        || lower.contains("camsoda")
+        || lower.contains("myfreecams")
+        || lower.contains("mfc.im")
+        || lower.contains("sinparty")
+    {
+        return resolve_effective_proxy(settings, Platform::Stripchat);
+    }
+    settings
+        .global_proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 #[tauri::command]
@@ -61,7 +84,11 @@ pub async fn add_channel(
     engine_override: Option<EnginePreference>,
     record_mode_override: Option<RecordMode>,
 ) -> Result<Channel, String> {
-    let parsed = parse_channel_url(&url)?;
+    let (effective_proxy, force_ipv4) = {
+        let settings = core.settings.read_unpoisoned();
+        (resolve_proxy_for_raw_url(&settings, &url), settings.force_ipv4)
+    };
+    let parsed = resolve_channel_url_async(&url, effective_proxy.as_deref(), force_ipv4).await?;
     let custom_name = display_name
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -102,6 +129,14 @@ pub async fn add_channel(
         last_screenshot_at: None,
         is_starred: false,
         last_live_at: None,
+        finalize_progress: None,
+        live_title: None,
+        live_viewer_count: None,
+        live_category: None,
+        title_include_keywords: Vec::new(),
+        title_exclude_keywords: Vec::new(),
+        auto_split_max_minutes_override: None,
+        auto_split_max_mb_override: None,
     };
 
     core.db.upsert_channel(&channel)?;
@@ -126,18 +161,24 @@ pub async fn add_channels_bulk(
     let mut added = Vec::new();
     let mut skipped = Vec::new();
 
+    let settings_snapshot = core.settings.read_unpoisoned().clone();
+    let force_ipv4 = settings_snapshot.force_ipv4;
+
     for raw in urls {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let parsed = match parse_channel_url(trimmed) {
-            Ok(p) => p,
-            Err(err) => {
-                skipped.push(format!("{} — {}", trimmed, err));
-                continue;
-            }
-        };
+        let effective_proxy = resolve_proxy_for_raw_url(&settings_snapshot, trimmed);
+        let parsed =
+            match resolve_channel_url_async(trimmed, effective_proxy.as_deref(), force_ipv4).await
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    skipped.push(format!("{} — {}", trimmed, err));
+                    continue;
+                }
+            };
 
         let is_dup = {
             let map = core.channels.read_unpoisoned();
@@ -177,6 +218,14 @@ pub async fn add_channels_bulk(
             last_screenshot_at: None,
             is_starred: false,
             last_live_at: None,
+            finalize_progress: None,
+            live_title: None,
+            live_viewer_count: None,
+            live_category: None,
+            title_include_keywords: Vec::new(),
+            title_exclude_keywords: Vec::new(),
+            auto_split_max_minutes_override: None,
+            auto_split_max_mb_override: None,
         };
 
         if let Err(err) = core.db.upsert_channel(&channel) {
@@ -304,13 +353,22 @@ pub async fn delete_channel(
         let mut cf = core.consecutive_record_failures.lock().await;
         cf.remove(&id);
     }
+    {
+        core.channels_needing_cookies.lock().await.remove(&id);
+        core.self_heal_engine_swapped_channels.lock().await.remove(&id);
+        core.pending_post_finalize_status.lock().await.remove(&id);
+    }
     core.enqueue_finalize_session(Some(app.clone()), &id, ChannelStatus::Idle, None)
         .await;
 
-    core.db.delete_channel(&id)?;
+    // Remove from in-memory map FIRST so concurrent update_channel_state calls cannot see it.
     {
         let mut map = core.channels.write_unpoisoned();
         map.remove(&id);
+    }
+    core.db.delete_channel(&id)?;
+    if let Ok(groups) = core.db.load_channel_groups() {
+        let _ = app.emit("channel-groups-updated", &groups);
     }
     if img_dir.is_dir() {
         let _ = tokio::fs::remove_dir_all(&img_dir).await;
@@ -363,6 +421,7 @@ pub async fn add_channel_images(
         .await
         .map_err(|e| format!("Không tạo được thư mục lưu ảnh kênh: {}", e))?;
 
+    const MAX_AVATAR_BYTES: u64 = 10 * 1024 * 1024;
     let mut added_names: Vec<String> = Vec::new();
     for raw_path in source_paths.into_iter().take(remaining) {
         let src = PathBuf::from(raw_path.trim());
@@ -370,6 +429,12 @@ pub async fn add_channel_images(
             continue;
         }
         let ext = sanitize_image_ext(&src)?;
+        let meta = tokio::fs::metadata(&src)
+            .await
+            .map_err(|e| format!("Không đọc được kích thước ảnh: {}", e))?;
+        if meta.len() > MAX_AVATAR_BYTES {
+            return Err("Ảnh đại diện kênh vượt quá giới hạn 10 MB.".to_string());
+        }
         let file_name = format!("{}.{}", Uuid::new_v4(), ext);
         let dest = target_dir.join(&file_name);
         tokio::fs::copy(&src, &dest)
@@ -506,17 +571,34 @@ pub async fn check_channel_now(
         let mut cf = core.consecutive_record_failures.lock().await;
         cf.remove(&id);
     }
+    {
+        core.channels_needing_cookies.lock().await.remove(&id);
+        core.self_heal_engine_swapped_channels.lock().await.remove(&id);
+        core.pending_post_finalize_status.lock().await.remove(&id);
+    }
+    let mut skip_poll = false;
     core.update_channel_state(&id, |ch| {
         ch.enabled = true;
-        if !matches!(ch.status, ChannelStatus::Recording | ChannelStatus::Finalizing) {
-            ch.status = ChannelStatus::Monitoring;
-            ch.status_detail = Some("Đang kiểm tra ngay...".to_string());
-            ch.live_detected_at = None;
+        match ch.status {
+            ChannelStatus::Recording | ChannelStatus::Finalizing | ChannelStatus::Checking => {
+                skip_poll = true;
+            }
+            ChannelStatus::GraceWait => {
+                // Keep GraceWait status & session intact; immediate poll retries reconnect.
+                ch.status_detail = Some("Đang thử nối lại ngay...".to_string());
+            }
+            _ => {
+                ch.status = ChannelStatus::Monitoring;
+                ch.status_detail = Some("Đang kiểm tra ngay...".to_string());
+                ch.live_detected_at = None;
+            }
         }
     });
     core.emit_state(&app);
     core.sync_alert_window(&app);
-    core.schedule_immediate_poll(&id).await;
+    if !skip_poll {
+        core.schedule_immediate_poll(&id).await;
+    }
     Ok(())
 }
 
@@ -545,7 +627,10 @@ pub async fn check_all_channels_now(
 
         for ch in map.values_mut() {
             if AppCore::is_channel_refreshable(ch) {
-                ch.status = ChannelStatus::Monitoring;
+                // Preserve Private badge so refresh does not flash Private rooms to Monitoring.
+                if ch.status != ChannelStatus::Private {
+                    ch.status = ChannelStatus::Monitoring;
+                }
                 ch.status_detail = Some("Đang kiểm tra ngay...".to_string());
                 ch.live_detected_at = None;
                 queued.push(ch.id.clone());
@@ -557,8 +642,8 @@ pub async fn check_all_channels_now(
         (updated, queued, skipped_count)
     };
 
-    for ch in &updated_channels {
-        let _ = core.db.upsert_channel(ch);
+    if !updated_channels.is_empty() {
+        let _ = core.db.update_channels_batch(&updated_channels);
     }
 
     if !queued_ids.is_empty() {
@@ -584,33 +669,7 @@ pub async fn stop_channel_recording(
     core: State<'_, Arc<AppCore>>,
     id: String,
 ) -> Result<(), String> {
-    {
-        let mut lock = core.sessions.lock().await;
-        if let Some(sess) = lock.get_mut(&id) {
-            sess.stop_requested_by_user = true;
-        }
-    }
-    {
-        let mut pa = core.pending_approvals.lock().await;
-        pa.remove(&id);
-    }
-    {
-        let mut ds = core.declined_offline_streak.lock().await;
-        ds.remove(&id);
-    }
-    {
-        let mut cf = core.consecutive_record_failures.lock().await;
-        cf.remove(&id);
-    }
-    core.enqueue_finalize_session(
-        Some(app.clone()),
-        &id,
-        ChannelStatus::PausedByUser,
-        Some("Đã ngừng quay theo yêu cầu".to_string()),
-    )
-    .await;
-    core.sync_alert_window(&app);
-    Ok(())
+    core.inner().stop_channel_recording_internal(&app, &id).await
 }
 
 #[tauri::command]
@@ -619,9 +678,28 @@ pub async fn resume_channel_recording(
     core: State<'_, Arc<AppCore>>,
     id: String,
 ) -> Result<(), String> {
+    let cur_status = {
+        let map = core.channels.read_unpoisoned();
+        map.get(&id).map(|c| c.status)
+    };
+    if matches!(
+        cur_status,
+        Some(ChannelStatus::Recording) | Some(ChannelStatus::Finalizing)
+    ) {
+        return Ok(());
+    }
     {
         let mut cf = core.consecutive_record_failures.lock().await;
         cf.remove(&id);
+    }
+    {
+        core.channels_needing_cookies.lock().await.remove(&id);
+        core.self_heal_engine_swapped_channels.lock().await.remove(&id);
+        core.pending_post_finalize_status.lock().await.remove(&id);
+    }
+    if cur_status == Some(ChannelStatus::GraceWait) {
+        core.schedule_immediate_poll(&id).await;
+        return Ok(());
     }
     core.update_channel_state(&id, |ch| {
         ch.enabled = true;
@@ -639,149 +717,7 @@ pub async fn approve_channel_recording(
     core: State<'_, Arc<AppCore>>,
     id: String,
 ) -> Result<(), String> {
-    let settings = core.settings.read_unpoisoned().clone();
-    let ch = {
-        let map = core.channels.read_unpoisoned();
-        map.get(&id)
-            .cloned()
-            .ok_or_else(|| "Không tìm thấy kênh.".to_string())?
-    };
-
-    if matches!(
-        ch.status,
-        ChannelStatus::Recording | ChannelStatus::Finalizing
-    ) {
-        return Ok(());
-    }
-
-    {
-        let mut ds = core.declined_offline_streak.lock().await;
-        ds.remove(&id);
-    }
-    {
-        let mut cf = core.consecutive_record_failures.lock().await;
-        cf.remove(&id);
-    }
-
-    let cached_opt = {
-        let pa = core.pending_approvals.lock().await;
-        pa.get(&id).cloned()
-    };
-
-    if let Some(cached) = cached_opt {
-        if Utc::now() - cached.last_verified_at <= Duration::seconds(30) {
-            match core
-                .start_fresh_recording(&app, &id, &cached.stream, Utc::now().to_rfc3339(), true)
-                .await
-            {
-                Ok(()) => return Ok(()),
-                Err(err) => {
-                    if err.contains("song song tối đa")
-                        || err.contains("Ổ cứng")
-                        || err.contains("Quá tải")
-                    {
-                        return Err(err);
-                    }
-                    // Stale stream token or transient FFmpeg spawn error -> fall through to re-probe
-                }
-            }
-        }
-    }
-
-    let prev_status = ch.status;
-    let prev_detail = ch.status_detail.clone();
-    core.update_channel_state(&id, |c| {
-        c.status_detail = Some("Đang lấy luồng để ghi hình...".to_string());
-    });
-    core.emit_state(&app);
-
-    let ytdlp_path = resolve_ytdlp_path(&settings, &core.app_data_dir);
-    let streamlink_path = resolve_streamlink_path(&settings, &core.app_data_dir);
-    let ffmpeg_path = resolve_ffmpeg_path(&settings, &core.app_data_dir);
-    let cap = ch
-        .resolution_override
-        .unwrap_or(settings.default_resolution)
-        .max_height();
-    let platform_cfg = settings.platforms.get(&ch.platform).cloned();
-    let effective_proxy = resolve_effective_proxy(&settings, ch.platform);
-
-    let probe = probe_channel(
-        ytdlp_path.as_deref(),
-        streamlink_path.as_deref(),
-        ffmpeg_path.as_deref(),
-        &ch,
-        cap,
-        platform_cfg.as_ref(),
-        effective_proxy.as_deref(),
-        settings.force_ipv4,
-    )
-    .await;
-    let now_str = Utc::now().to_rfc3339();
-
-    match probe {
-        ProbeResult::Live(fresh_stream) => {
-            match core
-                .start_fresh_recording(&app, &id, &fresh_stream, now_str, true)
-                .await
-            {
-                Ok(()) => Ok(()),
-                Err(err) => {
-                    if !err.contains("Ổ cứng") && !err.contains("Quá tải") {
-                        core.update_channel_state(&id, |c| {
-                            c.status = prev_status;
-                            c.status_detail = prev_detail;
-                        });
-                        core.emit_state(&app);
-                    }
-                    Err(err)
-                }
-            }
-        }
-        ProbeResult::Offline => {
-            {
-                let mut pa = core.pending_approvals.lock().await;
-                pa.remove(&id);
-            }
-            core.update_channel_state(&id, |c| {
-                c.status = ChannelStatus::Monitoring;
-                c.status_detail = Some("Buổi live đã kết thúc".to_string());
-                c.live_detected_at = None;
-                c.resolved_resolution = None;
-                c.last_checked_at = Some(now_str);
-            });
-            core.emit_state(&app);
-            core.sync_alert_window(&app);
-            Err("Kênh đã tắt livestream.".to_string())
-        }
-        ProbeResult::AwayOrPrivate(reason) => {
-            {
-                let mut pa = core.pending_approvals.lock().await;
-                pa.remove(&id);
-            }
-            core.update_channel_state(&id, |c| {
-                c.status = ChannelStatus::Private;
-                c.status_detail = Some(reason.clone());
-                c.live_detected_at = None;
-                c.resolved_resolution = None;
-                c.last_checked_at = Some(now_str);
-            });
-            core.emit_state(&app);
-            core.sync_alert_window(&app);
-            Err(reason)
-        }
-        ProbeResult::RateLimited(msg)
-        | ProbeResult::LoginRequired(msg)
-        | ProbeResult::GeoBlocked(msg)
-        | ProbeResult::Error(msg) => {
-            core.update_channel_state(&id, |c| {
-                c.status = prev_status;
-                c.status_detail = prev_detail;
-                c.last_checked_at = Some(now_str);
-            });
-            core.emit_state(&app);
-            Err(msg)
-        }
-    }
+    core.approve_channel_recording_internal(&app, &id).await
 }
 
 #[tauri::command]
@@ -790,29 +726,7 @@ pub async fn decline_channel_recording(
     core: State<'_, Arc<AppCore>>,
     id: String,
 ) -> Result<(), String> {
-    {
-        let mut pa = core.pending_approvals.lock().await;
-        pa.remove(&id);
-    }
-    {
-        let mut ds = core.declined_offline_streak.lock().await;
-        ds.insert(id.clone(), 0);
-    }
-
-    core.update_channel_state(&id, |c| {
-        c.status = ChannelStatus::DeclinedLive;
-        c.status_detail = Some("Đã bỏ qua buổi live hiện tại".to_string());
-        c.live_detected_at = None;
-        c.resolved_resolution = None;
-    });
-    {
-        let mut np = core.next_poll_at.lock().await;
-        np.insert(id, Utc::now() + Duration::seconds(60));
-    }
-
-    core.emit_state(&app);
-    core.sync_alert_window(&app);
-    Ok(())
+    core.decline_channel_recording_internal(&app, &id).await
 }
 
 #[tauri::command]
@@ -862,32 +776,134 @@ pub async fn set_channel_starred(
 }
 
 #[tauri::command]
+pub async fn update_channel_automation(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+    id: String,
+    title_include_keywords: Vec<String>,
+    title_exclude_keywords: Vec<String>,
+    auto_split_max_minutes_override: Option<u64>,
+    auto_split_max_mb_override: Option<u64>,
+) -> Result<Channel, String> {
+    let inc = crate::filename_template::normalize_keywords(&title_include_keywords);
+    let exc = crate::filename_template::normalize_keywords(&title_exclude_keywords);
+    let min_ov = auto_split_max_minutes_override.filter(|&v| v > 0);
+    let mb_ov = auto_split_max_mb_override.filter(|&v| v > 0);
+
+    let exists = {
+        let map = core.channels.read_unpoisoned();
+        map.contains_key(&id)
+    };
+    if !exists {
+        return Err("Không tìm thấy kênh.".to_string());
+    }
+
+    let was_filtered = {
+        let map = core.channels.read_unpoisoned();
+        map.get(&id)
+            .map(|c| c.status == ChannelStatus::FilteredOut)
+            .unwrap_or(false)
+    };
+
+    core.update_channel_state(&id, |ch| {
+        ch.title_include_keywords = inc.clone();
+        ch.title_exclude_keywords = exc.clone();
+        ch.auto_split_max_minutes_override = min_ov;
+        ch.auto_split_max_mb_override = mb_ov;
+    });
+    let updated = {
+        let map = core.channels.read_unpoisoned();
+        map.get(&id)
+            .cloned()
+            .ok_or_else(|| "Không tìm thấy kênh.".to_string())?
+    };
+    core.emit_state(&app);
+    if was_filtered && updated.enabled {
+        core.schedule_immediate_poll(&id).await;
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn preview_filename_template(
+    core: State<'_, Arc<AppCore>>,
+    save_dir: Option<String>,
+    preset: crate::models::FolderLayoutPreset,
+    template: String,
+) -> String {
+    let dir = save_dir
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| core.settings.read_unpoisoned().save_dir.clone());
+    crate::filename_template::preview_filename(&dir, preset, &template)
+}
+
+#[tauri::command]
+pub async fn set_recording_pinned(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+    id: String,
+    pinned: bool,
+) -> Result<(), String> {
+    core.db.set_recording_pinned(&id, pinned)?;
+    core.emit_recordings(&app);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn delete_recording(
     app: AppHandle,
     core: State<'_, Arc<AppCore>>,
     id: String,
     delete_file: bool,
 ) -> Result<(), String> {
-    if let Some(rec) = core.db.get_recording(&id)? {
+    let rec_opt = core.db.get_recording(&id)?;
+    if let Some(ref rec) = rec_opt {
+        let p = Path::new(&rec.file_path);
+        let key = crate::library_sync::normalize_path_key(p);
+        if core.active_write_paths.read_unpoisoned().contains(&key) {
+            return Err("Video đang được ghi hoặc xử lý, không thể xóa lúc này.".to_string());
+        }
         if let Some(lock_msg) = core
             .editor_export_queue
-            .active_source_lock_for_path(Path::new(&rec.file_path))
+            .active_source_lock_for_path(p)
             .await
         {
             return Err(lock_msg);
         }
+        if core
+            .cloud_upload_queue
+            .active_upload_path_keys()
+            .await
+            .contains(&key)
+        {
+            return Err("Video đang trong hàng đợi tải lên Google Drive. Hãy hủy upload trước khi xóa.".to_string());
+        }
     }
-    let path_opt = core.db.delete_recording(&id)?;
-    remove_recording_thumbnail(&core, &id).await;
+
+    // Delete disk file FIRST when delete_file == true so a Windows sharing violation never
+    // leaves an orphaned video on disk that gets re-imported as External without metadata.
     if delete_file {
-        if let Some(p) = path_opt {
-            let path = Path::new(&p);
+        if let Some(ref rec) = rec_opt {
+            let path = Path::new(&rec.file_path);
             let save_dir = core.settings.read_unpoisoned().save_dir.clone();
             remove_proxy_for_source(&save_dir, path).await;
             if path.is_file() {
-                let _ = tokio::fs::remove_file(path).await;
+                tokio::fs::remove_file(path)
+                    .await
+                    .map_err(|e| format!("Không thể xóa file video (đang được mở bởi ứng dụng khác?): {}", e))?;
             }
+            // Evict any registered editor_media tokens pointing to this deleted file
+            let norm = crate::library_sync::normalize_path_key(path);
+            core.editor_media
+                .write_unpoisoned()
+                .retain(|_, v| crate::library_sync::normalize_path_key(v) != norm);
         }
+    }
+
+    let _ = core.db.delete_recording(&id)?;
+    remove_recording_thumbnail(&core, &id).await;
+    if delete_file {
         core.refresh_engine_status().await;
         core.recover_storage_full_channels(&app).await;
         core.emit_state(&app);
@@ -916,7 +932,7 @@ pub async fn update_settings(
 ) -> Result<AppSettings, String> {
     settings.poll_interval_secs = settings.poll_interval_secs.clamp(15, 3600);
     settings.grace_period_secs = settings.grace_period_secs.clamp(30, 1800);
-    settings.max_concurrent_recordings = settings.max_concurrent_recordings.clamp(1, 60);
+    settings.max_concurrent_recordings = settings.max_concurrent_recordings.clamp(1, 120);
     settings.min_free_disk_gb = settings.min_free_disk_gb.clamp(1, 500);
     settings.max_folder_size_gb = settings.max_folder_size_gb.clamp(0, 100_000);
     settings.live_screenshot_interval_secs = settings.live_screenshot_interval_secs.clamp(4, 3600);
@@ -934,15 +950,71 @@ pub async fn update_settings(
     )?;
     settings.global_proxy_url = validate_proxy_url(settings.global_proxy_url.as_deref())?;
     settings.adult_proxy_url = validate_proxy_url(settings.adult_proxy_url.as_deref())?;
+    settings.global_cookies_path = settings
+        .global_cookies_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    settings.global_cookies_from_browser = settings
+        .global_cookies_from_browser
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     for cfg in settings.platforms.values_mut() {
         cfg.proxy_url = validate_proxy_url(cfg.proxy_url.as_deref())?;
     }
+    // Always preserve migration flag so omitted JSON fields cannot reset user impersonate choices.
+    settings.adult_impersonate_migrated = true;
     settings.ensure_all_platforms();
 
-    let (prev_autostart, prev_ghost_mode) = {
+    let (
+        prev_autostart,
+        prev_ghost_mode,
+        prev_poll_interval,
+        prev_max_conc,
+        prev_record_mode,
+        prev_auto_update_tools,
+        network_or_tool_changed,
+        backend_auth_sessions,
+        backend_last_tools_check,
+        backend_pin_enabled,
+        backend_pin_hash,
+        backend_pin_salt,
+        backend_impersonate_v2_migrated,
+    ) = {
         let lock = core.settings.read_unpoisoned();
-        (lock.auto_start, lock.ghost_mode)
+        let net_changed = lock.global_proxy_url != settings.global_proxy_url
+            || lock.adult_proxy_url != settings.adult_proxy_url
+            || lock.force_ipv4 != settings.force_ipv4
+            || lock.use_system_proxy != settings.use_system_proxy
+            || lock.ffmpeg_path_override != settings.ffmpeg_path_override
+            || lock.ytdlp_path_override != settings.ytdlp_path_override
+            || lock.streamlink_path_override != settings.streamlink_path_override
+            || lock.auto_cookie_on_demand != settings.auto_cookie_on_demand
+            || lock.global_cookies_path != settings.global_cookies_path
+            || lock.global_cookies_from_browser != settings.global_cookies_from_browser
+            || lock.platforms != settings.platforms;
+        (
+            lock.auto_start,
+            lock.ghost_mode,
+            lock.poll_interval_secs,
+            lock.max_concurrent_recordings,
+            lock.default_record_mode,
+            lock.auto_update_tools,
+            net_changed,
+            lock.platform_auth_sessions.clone(),
+            lock.last_tools_update_check_at.clone(),
+            lock.app_pin_enabled,
+            lock.app_pin_hash.clone(),
+            lock.app_pin_salt.clone(),
+            lock.platform_impersonate_v2_migrated,
+        )
     };
+    // Preserve backend-managed fields so stale frontend drafts cannot overwrite them.
+    settings.platform_auth_sessions = backend_auth_sessions;
+    settings.last_tools_update_check_at = backend_last_tools_check;
+    settings.app_pin_enabled = backend_pin_enabled;
+    settings.app_pin_hash = backend_pin_hash;
+    settings.app_pin_salt = backend_pin_salt;
+    settings.platform_impersonate_v2_migrated = backend_impersonate_v2_migrated;
     if settings.ghost_mode {
         settings.auto_start = true;
         settings.minimize_to_tray = true;
@@ -974,6 +1046,9 @@ pub async fn update_settings(
     crate::sync_tray_ghost_appearance(&app, settings.ghost_mode);
 
     core.refresh_engine_status().await;
+    if !prev_auto_update_tools && settings.auto_update_tools {
+        core.tool_update_wake.notify_one();
+    }
     core.recover_storage_full_channels(&app).await;
     {
         let core_recovery = Arc::clone(core.inner());
@@ -999,7 +1074,71 @@ pub async fn update_settings(
         crate::hide_alert_window(&app);
     }
 
-    Ok(settings)
+    // Wake affected channels immediately when network/tool/poll/concurrency/record-mode settings change.
+    let mut wake_ids: Vec<String> = Vec::new();
+    if network_or_tool_changed || settings.poll_interval_secs < prev_poll_interval {
+        let map = core.channels.read_unpoisoned();
+        for ch in map.values() {
+            if ch.enabled
+                && matches!(
+                    ch.status,
+                    ChannelStatus::Error
+                        | ChannelStatus::RateLimited
+                        | ChannelStatus::LoginRequired
+                        | ChannelStatus::GeoBlocked
+                )
+            {
+                wake_ids.push(ch.id.clone());
+            }
+        }
+    }
+    if settings.max_concurrent_recordings > prev_max_conc {
+        let map = core.channels.read_unpoisoned();
+        for ch in map.values() {
+            if ch.enabled
+                && ch.status == ChannelStatus::Monitoring
+                && ch
+                    .status_detail
+                    .as_deref()
+                    .map(|d| d.contains("chờ slot"))
+                    .unwrap_or(false)
+            {
+                wake_ids.push(ch.id.clone());
+            }
+        }
+    }
+    if !wake_ids.is_empty() {
+        core.schedule_immediate_polls(&wake_ids).await;
+    }
+
+    if prev_record_mode != crate::models::RecordMode::Auto
+        && settings.default_record_mode == crate::models::RecordMode::Auto
+    {
+        let auto_pending_ids: Vec<String> = {
+            let map = core.channels.read_unpoisoned();
+            map.values()
+                .filter(|c| {
+                    c.enabled
+                        && c.status == ChannelStatus::PendingApproval
+                        && c.record_mode_override.is_none()
+                })
+                .map(|c| c.id.clone())
+                .collect()
+        };
+        if !auto_pending_ids.is_empty() {
+            for cid in &auto_pending_ids {
+                core.update_channel_state(cid, |c| {
+                    c.status = ChannelStatus::Monitoring;
+                    c.status_detail = Some("Chuyển sang tự động ghi hình...".to_string());
+                });
+            }
+            core.schedule_immediate_polls(&auto_pending_ids).await;
+            core.emit_state(&app);
+            core.sync_alert_window(&app);
+        }
+    }
+
+    Ok(settings.redacted_for_frontend())
 }
 
 #[tauri::command]
@@ -1047,9 +1186,19 @@ pub async fn toggle_global_monitoring(
 pub async fn refresh_engine_status(
     app: AppHandle,
     core: State<'_, Arc<AppCore>>,
+    check_remote_updates: Option<bool>,
 ) -> Result<EngineStatus, String> {
     let status = core.refresh_engine_status().await;
     core.emit_state(&app);
+    if check_remote_updates.unwrap_or(false) {
+        let core_cloned = Arc::clone(core.inner());
+        let app_cloned = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = core_cloned
+                .run_tools_auto_update_cycle(&app_cloned, true, true)
+                .await;
+        });
+    }
     Ok(status)
 }
 
@@ -1058,11 +1207,35 @@ pub async fn download_or_update_ytdlp_cmd(
     app: AppHandle,
     core: State<'_, Arc<AppCore>>,
 ) -> Result<String, String> {
+    let _guard = core.tool_update_lock.lock().await;
     let proxy = {
         let s = core.settings.read_unpoisoned();
         resolve_effective_proxy(&s, Platform::Generic)
     };
-    let ver = download_or_update_ytdlp(&core.app_data_dir, proxy.as_deref()).await?;
+    let ver = match download_or_update_ytdlp(&core.app_data_dir, proxy.as_deref()).await {
+        Ok(v) => {
+            crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+                crate::activity_log::LogLevel::Info,
+                LogCategory::System,
+                "tools_manual_update",
+                format!("Đã cài đặt / cập nhật thủ công yt-dlp ({})", v),
+            ));
+            v
+        }
+        Err(e) => {
+            crate::activity_log::record(
+                crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Warn,
+                    LogCategory::System,
+                    "tools_manual_update",
+                    format!("Cập nhật thủ công yt-dlp thất bại: {}", e),
+                )
+                .error_code("TOOL_UPDATE_YTDLP_FAIL")
+                .details(e.clone()),
+            );
+            return Err(e);
+        }
+    };
     core.refresh_engine_status().await;
     core.recover_storage_full_channels(&app).await;
     core.emit_state(&app);
@@ -1074,11 +1247,36 @@ pub async fn download_or_update_ffmpeg_cmd(
     app: AppHandle,
     core: State<'_, Arc<AppCore>>,
 ) -> Result<String, String> {
+    let _guard = core.tool_update_lock.lock().await;
     let proxy = {
         let s = core.settings.read_unpoisoned();
         resolve_effective_proxy(&s, Platform::Generic)
     };
-    let ver = download_or_update_ffmpeg(&core.app_data_dir, proxy.as_deref()).await?;
+    let ver = match download_or_update_ffmpeg(&core.app_data_dir, proxy.as_deref()).await {
+        Ok(v) => {
+            let short = crate::tools::parse_ffmpeg_short_version(&v).unwrap_or_else(|| v.clone());
+            crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+                crate::activity_log::LogLevel::Info,
+                LogCategory::System,
+                "tools_manual_update",
+                format!("Đã cài đặt / cập nhật thủ công FFmpeg ({})", short),
+            ));
+            v
+        }
+        Err(e) => {
+            crate::activity_log::record(
+                crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Warn,
+                    LogCategory::System,
+                    "tools_manual_update",
+                    format!("Cập nhật thủ công FFmpeg thất bại: {}", e),
+                )
+                .error_code("TOOL_UPDATE_FFMPEG_FAIL")
+                .details(e.clone()),
+            );
+            return Err(e);
+        }
+    };
     core.refresh_engine_status().await;
     core.recover_storage_full_channels(&app).await;
     core.emit_state(&app);
@@ -1101,11 +1299,17 @@ pub fn open_logs_folder(core: State<'_, Arc<AppCore>>) -> Result<(), String> {
 }
 
 fn register_media_token(core: &AppCore, path: &Path) -> String {
+    const MAX_EDITOR_MEDIA_TOKENS: usize = 512;
     let target_str = path.to_string_lossy().to_string();
     let mut map = core.editor_media.write_unpoisoned();
     for (tok, existing) in map.iter() {
         if existing.to_string_lossy().eq_ignore_ascii_case(&target_str) {
             return tok.clone();
+        }
+    }
+    if map.len() >= MAX_EDITOR_MEDIA_TOKENS {
+        if let Some(evict_key) = map.keys().next().cloned() {
+            map.remove(&evict_key);
         }
     }
     let token = Uuid::new_v4().to_string();
@@ -1125,6 +1329,9 @@ pub async fn probe_and_register_editor_media(
     let path = PathBuf::from(trimmed);
     if !path.is_file() {
         return Err(format!("Không tìm thấy file video: {}", trimmed));
+    }
+    if !crate::security::is_allowed_video_extension(&path) {
+        return Err("Định dạng tệp video không được hỗ trợ.".to_string());
     }
 
     let settings = core.settings.read_unpoisoned().clone();
@@ -1157,6 +1364,8 @@ pub async fn probe_and_register_editor_media(
         duration_secs: probed.duration_secs,
         width: probed.width,
         height: probed.height,
+        display_width: probed.display_width,
+        display_height: probed.display_height,
         fps: probed.fps,
         has_audio: probed.has_audio,
         vcodec: probed.vcodec,
@@ -1216,6 +1425,9 @@ pub async fn create_editor_preview_proxy(
     let path = PathBuf::from(trimmed);
     if !path.is_file() {
         return Err(format!("Không tìm thấy file video: {}", trimmed));
+    }
+    if !crate::security::is_allowed_video_extension(&path) {
+        return Err("Định dạng tệp video không được hỗ trợ.".to_string());
     }
 
     let settings = core.settings.read_unpoisoned().clone();
@@ -1298,6 +1510,9 @@ pub async fn analyze_editor_media(
     if !path.is_file() {
         return Err(format!("Không tìm thấy file video: {}", trimmed));
     }
+    if !crate::security::is_allowed_video_extension(&path) {
+        return Err("Định dạng tệp video không được hỗ trợ.".to_string());
+    }
 
     let settings = core.settings.read_unpoisoned().clone();
     let ffmpeg_path = resolve_ffmpeg_path(&settings, &core.app_data_dir)
@@ -1312,6 +1527,12 @@ pub async fn analyze_editor_media(
             let _ = prev_tx.send(true);
         }
     }
+
+    let _analysis_permit = core
+        .editor_analysis_semaphore
+        .acquire()
+        .await
+        .map_err(|_| "Hệ thống phân tích đang bận.".to_string())?;
 
     let result = crate::editor_analysis::analyze_video_file(
         Some(&app),
@@ -1365,6 +1586,7 @@ fn emit_export_queue(app: &AppHandle, jobs: &[EditorExportQueueJob]) {
 
 fn insert_exported_recording_entry(
     core: &Arc<AppCore>,
+    app: &AppHandle,
     ffmpeg_path: &Path,
     request: &EditorExportRequest,
     result: &mut EditorExportResult,
@@ -1407,6 +1629,11 @@ fn insert_exported_recording_entry(
         ended_at: now_str,
         is_edited: true,
         is_external: false,
+        is_pinned: false,
+        stream_title: None,
+        peak_viewers: None,
+        cloud_synced_at: None,
+        cloud_remote_path: None,
     };
     match core.db.insert_recording(&entry) {
         Ok(()) => {
@@ -1429,6 +1656,11 @@ fn insert_exported_recording_entry(
                 )
                 .await;
             });
+            crate::cloud_sync::maybe_trigger_post_recording_pipeline(
+                Arc::clone(core),
+                app.clone(),
+                entry.clone(),
+            );
             result.recording = Some(entry);
         }
         Err(e) => {
@@ -1450,6 +1682,7 @@ async fn execute_deferred_source_deletes(
     let mut seen_paths = HashSet::new();
     let save_dir_path = Path::new(save_dir);
 
+    let active_upload_keys = core.cloud_upload_queue.active_upload_path_keys().await;
     for item in deletes {
         let out_check = Path::new(&item.output_path);
         if !out_check.is_file() {
@@ -1458,12 +1691,28 @@ async fn execute_deferred_source_deletes(
         let mut matched_tracked_path: Option<String> = None;
         if let Some(ref rid) = item.recording_id {
             if let Ok(Some(rec)) = core.db.get_recording(rid) {
+                if rec.is_pinned {
+                    crate::logger::info(&format!(
+                        "Skipped deferred source delete for pinned recording '{}'",
+                        rec.file_name
+                    ));
+                    continue;
+                }
                 matched_tracked_path = Some(rec.file_path);
             }
         }
         let p_norm = crate::library_sync::normalize_path_key(Path::new(&item.file_path));
         let out_norm = crate::library_sync::normalize_path_key(out_check);
         if p_norm.is_empty() || p_norm == out_norm || !seen_paths.insert(p_norm.clone()) {
+            continue;
+        }
+        if active_upload_keys.contains(&p_norm)
+            || core.active_write_paths.read_unpoisoned().contains(&p_norm)
+        {
+            crate::logger::info(&format!(
+                "Skipped deferred source delete for uploading/active file '{}'",
+                item.file_path
+            ));
             continue;
         }
 
@@ -1496,6 +1745,9 @@ async fn execute_deferred_source_deletes(
         };
 
         if removed_ok {
+            core.editor_media
+                .write_unpoisoned()
+                .retain(|_, v| crate::library_sync::normalize_path_key(v) != p_norm);
             if p_norm != out_norm {
                 *deleted_counts_by_owner
                     .entry(item.owner_job_id)
@@ -1540,7 +1792,7 @@ fn spawn_export_queue_worker(app: AppHandle, core: Arc<AppCore>) {
                 match resolve_ffmpeg_path(&settings, &core.app_data_dir) {
                     None => Err((false, "Chưa tìm thấy FFmpeg trên hệ thống.".to_string())),
                     Some(ffmpeg_path) => {
-                        match run_editor_export_with_job_id(
+                        match run_editor_export_with_queue(
                             &ffmpeg_path,
                             &settings.save_dir,
                             &request,
@@ -1548,6 +1800,7 @@ fn spawn_export_queue_worker(app: AppHandle, core: Arc<AppCore>) {
                             Some(&mut cancel_rx),
                             Some(&core.active_write_paths),
                             Some(&job_id),
+                            Some(&core.editor_export_queue),
                         )
                         .await
                         {
@@ -1555,6 +1808,7 @@ fn spawn_export_queue_worker(app: AppHandle, core: Arc<AppCore>) {
                                 if request.add_to_library {
                                     insert_exported_recording_entry(
                                         &core,
+                                        &app,
                                         &ffmpeg_path,
                                         &request,
                                         &mut res,
@@ -1766,7 +2020,7 @@ pub async fn export_edited_video(
     .await?;
 
     if request.add_to_library {
-        insert_exported_recording_entry(&core, &ffmpeg_path, &request, &mut result);
+        insert_exported_recording_entry(&core, &app, &ffmpeg_path, &request, &mut result);
     }
 
     if request.delete_sources_after && result.file_size_bytes > 0 {
@@ -1821,8 +2075,90 @@ pub async fn cancel_editor_export(
 }
 
 #[tauri::command]
-pub async fn open_path_in_folder(file_path: String) -> Result<(), String> {
-    open_in_file_explorer(&file_path)
+pub async fn preview_auto_prune(
+    core: State<'_, Arc<AppCore>>,
+) -> Result<crate::models::AutoPrunePreviewReport, String> {
+    Ok(core.preview_auto_prune().await)
+}
+
+#[tauri::command]
+pub async fn run_auto_prune_now(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+) -> Result<crate::models::AutoPruneResult, String> {
+    core.run_auto_prune(Some(&app), true, true).await
+}
+
+#[tauri::command]
+pub async fn test_notification_channel(
+    core: State<'_, Arc<AppCore>>,
+    target: String,
+    override_config: Option<crate::models::NotificationSettings>,
+) -> Result<String, String> {
+    let settings = core.settings.read_unpoisoned().clone();
+    let cfg = override_config.unwrap_or(settings.notifications);
+    let proxy = settings
+        .global_proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    crate::notifications::send_test_notification(&cfg, proxy, settings.force_ipv4, &target).await
+}
+
+fn has_allowed_extension(path: &Path, allowed: &[&str]) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| allowed.contains(&ext.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+pub async fn open_path_in_folder(
+    core: State<'_, Arc<AppCore>>,
+    file_path: String,
+) -> Result<(), String> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("Đường dẫn không hợp lệ.".to_string());
+    }
+    let target = PathBuf::from(trimmed);
+    let settings = core.settings.read_unpoisoned().clone();
+    let in_save = !settings.save_dir.trim().is_empty()
+        && crate::security::is_path_within_dir(&target, Path::new(&settings.save_dir));
+    let in_app_data = crate::security::is_path_within_dir(&target, &core.app_data_dir);
+    let in_cloud_local = settings
+        .cloud_sync
+        .local_drive_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|d| crate::security::is_path_within_dir(&target, Path::new(d)))
+        .unwrap_or(false);
+    let known_recording = core
+        .db
+        .exists_recording_with_path(&target.to_string_lossy())
+        .unwrap_or(false);
+    let known_export = if !(in_save || in_app_data || in_cloud_local || known_recording) {
+        let target_key = crate::library_sync::normalize_path_key(&target);
+        let export_jobs = core.editor_export_queue.list_jobs().await;
+        export_jobs.iter().any(|j| {
+            j.result
+                .as_ref()
+                .map(|r| crate::library_sync::normalize_path_key(Path::new(&r.output_path)) == target_key)
+                .unwrap_or(false)
+        }) || core.vod_download_queue.list().await.iter().any(|j| {
+            j.output_path
+                .as_deref()
+                .map(|p| crate::library_sync::normalize_path_key(Path::new(p)) == target_key)
+                .unwrap_or(false)
+        })
+    } else {
+        false
+    };
+    if !(in_save || in_app_data || in_cloud_local || known_recording || known_export) {
+        return Err("Chỉ cho phép mở tệp nằm trong thư mục lưu, thư mục dữ liệu hoặc bản xuất đã tạo.".to_string());
+    }
+    open_in_file_explorer(trimmed)
 }
 
 #[tauri::command]
@@ -1884,6 +2220,9 @@ pub async fn export_channels_to_file(
     let trimmed = file_path.trim();
     if trimmed.is_empty() {
         return Err("Đường dẫn file xuất không hợp lệ.".to_string());
+    }
+    if !has_allowed_extension(Path::new(trimmed), &["json", "txt"]) {
+        return Err("Chỉ hỗ trợ xuất danh sách kênh ra tệp .json hoặc .txt.".to_string());
     }
     let channels: Vec<Channel> = {
         let map = core.channels.read_unpoisoned();
@@ -2049,6 +2388,16 @@ pub async fn import_channels_bundle(
                 ch.record_mode_override = item.record_mode_override;
                 ch.screenshot_enabled_override = item.screenshot_enabled_override;
                 ch.screenshot_interval_override = item.screenshot_interval_override;
+                if let Some(starred) = item.is_starred {
+                    ch.is_starred = starred;
+                }
+                ch.title_include_keywords = item.title_include_keywords.clone();
+                ch.title_exclude_keywords = item.title_exclude_keywords.clone();
+                ch.auto_split_max_minutes_override = item
+                    .auto_split_max_minutes_override
+                    .filter(|&v| v > 0);
+                ch.auto_split_max_mb_override =
+                    item.auto_split_max_mb_override.filter(|&v| v > 0);
                 if !saved_avatars.is_empty() && ch.avatar_images.is_empty() {
                     ch.avatar_images = saved_avatars.clone();
                 }
@@ -2113,8 +2462,18 @@ pub async fn import_channels_bundle(
             screenshot_enabled_override: item.screenshot_enabled_override,
             screenshot_interval_override: item.screenshot_interval_override,
             last_screenshot_at: None,
-            is_starred: false,
+            is_starred: item.is_starred.unwrap_or(false),
             last_live_at: None,
+            finalize_progress: None,
+            live_title: None,
+            live_viewer_count: None,
+            live_category: None,
+            title_include_keywords: item.title_include_keywords,
+            title_exclude_keywords: item.title_exclude_keywords,
+            auto_split_max_minutes_override: item
+                .auto_split_max_minutes_override
+                .filter(|&v| v > 0),
+            auto_split_max_mb_override: item.auto_split_max_mb_override.filter(|&v| v > 0),
         };
 
         if let Err(err) = core.db.upsert_channel(&channel) {
@@ -2210,9 +2569,13 @@ pub async fn get_active_work_status(
     let active_recordings =
         core.active_session_count().await + core.finalizing_session_count().await;
     let active_editor_export = core.editor_export_queue.has_active_work().await;
+    let active_cloud_uploads = core.cloud_upload_queue.has_active_work().await;
+    let active_vod_downloads = core.vod_download_queue.has_active_work().await;
     Ok(ActiveWorkStatus {
         active_recordings,
         active_editor_export,
+        active_cloud_uploads,
+        active_vod_downloads,
     })
 }
 
@@ -2227,14 +2590,11 @@ pub async fn prepare_for_update(
         let mut settings = core.settings.write_unpoisoned();
         settings.global_monitoring_paused = true;
     }
-    let _ = core.editor_export_queue.cancel_all().await;
-    if core.has_active_sessions().await {
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            core.shutdown_all_recordings(),
-        )
-        .await;
-    }
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        core.shutdown_everything(),
+    )
+    .await;
     core.emit_state(&app);
     Ok(())
 }
@@ -2336,6 +2696,9 @@ pub async fn export_activity_logs_to_file(
     let trimmed_path = request.file_path.trim();
     if trimmed_path.is_empty() {
         return Err("Đường dẫn file xuất log không hợp lệ.".to_string());
+    }
+    if !has_allowed_extension(Path::new(trimmed_path), &["json", "csv", "txt"]) {
+        return Err("Chỉ hỗ trợ xuất nhật ký ra tệp .json, .csv hoặc .txt.".to_string());
     }
 
     let engine = core.refresh_engine_status().await;
@@ -2460,6 +2823,9 @@ pub fn export_notes_to_file(file_path: String, content: String) -> Result<(), St
     if trimmed.is_empty() {
         return Err("Đường dẫn file xuất ghi chú không hợp lệ.".to_string());
     }
+    if !has_allowed_extension(Path::new(trimmed), &["md", "txt", "json"]) {
+        return Err("Chỉ hỗ trợ xuất ghi chú ra tệp .md, .txt hoặc .json.".to_string());
+    }
     let path = Path::new(trimmed);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -2489,6 +2855,8 @@ pub async fn delete_channels_bulk(
         });
     }
 
+    let mut deleted_ids = Vec::new();
+    let mut img_dirs_to_remove = Vec::new();
     let mut deleted_count = 0usize;
     let mut errors = Vec::new();
 
@@ -2519,27 +2887,36 @@ pub async fn delete_channels_bulk(
             let mut cf = core.consecutive_record_failures.lock().await;
             cf.remove(id);
         }
+        {
+            core.channels_needing_cookies.lock().await.remove(id);
+            core.self_heal_engine_swapped_channels.lock().await.remove(id);
+            core.pending_post_finalize_status.lock().await.remove(id);
+        }
         core.enqueue_finalize_session(Some(app.clone()), id, ChannelStatus::Idle, None)
             .await;
 
-        if let Err(err) = core.db.delete_channel(id) {
-            errors.push(format!("{}: {}", id, err));
-            continue;
-        }
         {
             let mut map = core.channels.write_unpoisoned();
             map.remove(id);
         }
+        deleted_ids.push(id.clone());
         if let Some(dir) = img_dir {
+            img_dirs_to_remove.push(dir);
+        }
+        deleted_count += 1;
+        let mut np = core.next_poll_at.lock().await;
+        np.remove(id);
+    }
+
+    if !deleted_ids.is_empty() {
+        if let Err(err) = core.db.delete_channels_batch(&deleted_ids) {
+            errors.push(err);
+        }
+        for dir in img_dirs_to_remove {
             if dir.is_dir() {
                 let _ = tokio::fs::remove_dir_all(&dir).await;
             }
         }
-        {
-            let mut np = core.next_poll_at.lock().await;
-            np.remove(id);
-        }
-        deleted_count += 1;
     }
 
     if deleted_count > 0 {
@@ -2585,47 +2962,64 @@ pub async fn delete_recordings_bulk(
     }
 
     let save_dir = core.settings.read_unpoisoned().save_dir.clone();
+    let active_upload_keys = core.cloud_upload_queue.active_upload_path_keys().await;
+    let mut deleted_ids: Vec<String> = Vec::new();
     let mut deleted_count = 0usize;
     let mut freed_bytes = 0u64;
     let mut errors = Vec::new();
 
     for id in &target_ids {
-        if let Ok(Some(rec)) = core.db.get_recording(id) {
+        let rec_opt = core.db.get_recording(id).ok().flatten();
+        if let Some(ref rec) = rec_opt {
+            let path = Path::new(&rec.file_path);
+            let key = crate::library_sync::normalize_path_key(path);
+            if core.active_write_paths.read_unpoisoned().contains(&key) {
+                errors.push(format!("{}: Video đang được ghi hoặc xử lý", rec.file_name));
+                continue;
+            }
             if let Some(lock_msg) = core
                 .editor_export_queue
-                .active_source_lock_for_path(Path::new(&rec.file_path))
+                .active_source_lock_for_path(path)
                 .await
             {
                 errors.push(format!("{}: {}", rec.file_name, lock_msg));
                 continue;
             }
-        }
-        let path_opt = match core.db.delete_recording(id) {
-            Ok(p) => p,
-            Err(err) => {
-                errors.push(format!("{}: {}", id, err));
+            if active_upload_keys.contains(&key) {
+                errors.push(format!(
+                    "{}: Video đang trong hàng đợi tải lên Google Drive",
+                    rec.file_name
+                ));
                 continue;
             }
-        };
-        remove_recording_thumbnail(&core, id).await;
-        if delete_files {
-            if let Some(p) = path_opt {
-                let path = Path::new(&p);
+            if delete_files {
                 remove_proxy_for_source(&save_dir, path).await;
                 if path.is_file() {
                     let size = tokio::fs::metadata(path).await.map(|m| m.len()).unwrap_or(0);
                     match tokio::fs::remove_file(path).await {
                         Ok(()) => {
                             freed_bytes = freed_bytes.saturating_add(size);
+                            core.editor_media
+                                .write_unpoisoned()
+                                .retain(|_, v| crate::library_sync::normalize_path_key(v) != key);
                         }
                         Err(err) => {
-                            errors.push(format!("{}: {}", p, err));
+                            errors.push(format!("{}: {}", rec.file_name, err));
+                            continue;
                         }
                     }
                 }
             }
         }
+        deleted_ids.push(id.clone());
         deleted_count += 1;
+    }
+
+    if !deleted_ids.is_empty() {
+        let _ = core.db.delete_recordings_batch(&deleted_ids);
+        for id in &deleted_ids {
+            remove_recording_thumbnail(&core, id).await;
+        }
     }
 
     if deleted_count > 0 {
@@ -2663,12 +3057,16 @@ async fn collect_uninstall_blockers(
     let starting_recordings = core.starting_channels.lock().await.len();
     let active_editor_export = core.editor_export_queue.has_active_work().await;
     let active_analysis = !core.editor_analysis_cancels.lock().await.is_empty();
+    let active_cloud_uploads = core.cloud_upload_queue.has_active_work().await;
+    let active_vod_downloads = core.vod_download_queue.has_active_work().await;
     crate::uninstaller::UninstallActiveBlocker {
         active_recordings,
         finalizing_sessions,
         starting_recordings,
         active_editor_export,
         active_analysis,
+        active_cloud_uploads,
+        active_vod_downloads,
     }
 }
 
@@ -2764,4 +3162,963 @@ pub async fn execute_full_uninstall(
         scheduled: true,
         message: "StreamVault sẽ đóng lại và tự động xóa sạch dữ liệu liên quan.".to_string(),
     })
+}
+
+#[cfg(target_os = "windows")]
+mod win_backdrop {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Margins {
+        cx_left_width: i32,
+        cx_right_width: i32,
+        cy_top_height: i32,
+        cy_bottom_height: i32,
+    }
+
+    #[repr(C)]
+    struct DwmBlurBehind {
+        dw_flags: u32,
+        f_enable: i32,
+        h_rgn_blur: *mut c_void,
+        f_transition_on_maximized: i32,
+    }
+
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+
+    #[repr(C)]
+    struct WindowCompositionAttribData {
+        attrib: u32,
+        pv_data: *mut c_void,
+        cb_data: usize,
+    }
+
+    const DWM_BB_ENABLE: u32 = 1;
+    const DWM_BB_BLURREGION: u32 = 2;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+    const DWMWCP_ROUND: u32 = 2;
+    const DWMSBT_NONE: u32 = 1;
+
+    const ACCENT_DISABLED: u32 = 0;
+    const WCA_ACCENT_POLICY: u32 = 0x13;
+
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> *mut c_void;
+        fn DeleteObject(ho: *mut c_void) -> i32;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmEnableBlurBehindWindow(hwnd: *mut c_void, p_blur_behind: *const DwmBlurBehind) -> i32;
+        fn DwmExtendFrameIntoClientArea(hwnd: *mut c_void, p_mar_inset: *const Margins) -> i32;
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowPos(
+            hwnd: *mut c_void,
+            hwnd_insert_after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+    }
+
+    unsafe fn set_swca_accent(hwnd: *mut c_void, accent_state: u32, rgba: (u8, u8, u8, u8)) {
+        type SetWindowCompositionAttributeFn =
+            unsafe extern "system" fn(*mut c_void, *mut WindowCompositionAttribData) -> i32;
+
+        let module = GetModuleHandleA(b"user32.dll\0".as_ptr());
+        if module.is_null() {
+            return;
+        }
+        let proc = GetProcAddress(module, b"SetWindowCompositionAttribute\0".as_ptr());
+        if proc.is_null() {
+            return;
+        }
+        let func: SetWindowCompositionAttributeFn = std::mem::transmute(proc);
+
+        let mut policy = AccentPolicy {
+            accent_state,
+            accent_flags: 0,
+            gradient_color: (rgba.0 as u32)
+                | ((rgba.1 as u32) << 8)
+                | ((rgba.2 as u32) << 16)
+                | ((rgba.3 as u32) << 24),
+            animation_id: 0,
+        };
+        let mut data = WindowCompositionAttribData {
+            attrib: WCA_ACCENT_POLICY,
+            pv_data: (&mut policy as *mut AccentPolicy).cast(),
+            cb_data: std::mem::size_of::<AccentPolicy>(),
+        };
+        let _ = func(hwnd, &mut data);
+    }
+
+    pub unsafe fn apply(hwnd: *mut c_void, enabled: bool, is_dark: bool, _opacity: u8) {
+        let dark_val: u32 = if is_dark { 1 } else { 0 };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_val as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+
+        // Always keep DWMSBT_NONE & ACCENT_DISABLED so Windows 11 Build 26300 never
+        // paints its opaque #545454/#D8D8D8 fallback fill over our translucent window.
+        let none_backdrop = DWMSBT_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&none_backdrop as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        set_swca_accent(hwnd, ACCENT_DISABLED, (0, 0, 0, 0));
+
+        if enabled {
+            // Restore/ensure tao's empty-region DwmEnableBlurBehindWindow for native per-pixel alpha.
+            let rgn = CreateRectRgn(0, 0, -1, -1);
+            let bb = DwmBlurBehind {
+                dw_flags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+                f_enable: 1,
+                h_rgn_blur: rgn,
+                f_transition_on_maximized: 0,
+            };
+            let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
+            if !rgn.is_null() {
+                let _ = DeleteObject(rgn);
+            }
+        }
+
+        let shadow_margins = Margins {
+            cx_left_width: 1,
+            cx_right_width: 1,
+            cy_top_height: 1,
+            cy_bottom_height: 1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &shadow_margins);
+
+        let _ = SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+#[tauri::command]
+pub fn set_window_backdrop_effect(
+    app: AppHandle,
+    enabled: bool,
+    is_dark: bool,
+    opacity: Option<u8>,
+) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(win) = app.get_webview_window("main") {
+            let pct = opacity.unwrap_or(65).clamp(35, 90);
+            let win_clone = win.clone();
+            win.run_on_main_thread(move || {
+                let _ = win_clone.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
+                if let Ok(hwnd) = win_clone.hwnd() {
+                    unsafe {
+                        win_backdrop::apply(hwnd.0 as *mut std::ffi::c_void, enabled, is_dark, pct);
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, enabled, is_dark, opacity);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn open_platform_login_window(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+    platform: Platform,
+) -> Result<OpenLoginWindowResult, String> {
+    let login_url_str = crate::auth_sessions::platform_login_url(platform).ok_or_else(|| {
+        "Nền tảng này không hỗ trợ cửa sổ đăng nhập trực tiếp trong ứng dụng.".to_string()
+    })?;
+    let parsed_url = tauri::Url::parse(login_url_str)
+        .map_err(|e| format!("URL đăng nhập không hợp lệ: {}", e))?;
+    let label = crate::auth_sessions::login_window_label(platform);
+    let caveat = crate::auth_sessions::platform_webview_caveat(platform).map(|s| s.to_string());
+
+    let settings = core.settings.read_unpoisoned().clone();
+    let effective_proxy = resolve_effective_proxy(&settings, platform);
+    let normalized_proxy =
+        crate::auth_sessions::normalize_webview_proxy_url(effective_proxy.as_deref());
+    let proxy_applied = normalized_proxy.is_some();
+
+    if let Some(existing) = app.get_webview_window(&label) {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(OpenLoginWindowResult {
+            platform,
+            login_url: login_url_str.to_string(),
+            proxy_applied,
+            caveat,
+        });
+    }
+
+    let data_dir = crate::auth_sessions::auth_webview_data_dir(&core.app_data_dir, platform);
+    tokio::fs::create_dir_all(&data_dir)
+        .await
+        .map_err(|e| format!("Không tạo được thư mục dữ liệu đăng nhập: {}", e))?;
+
+    let plat_label = crate::auth_sessions::platform_display_label(platform);
+    let mut builder = tauri::WebviewWindowBuilder::new(
+        &app,
+        &label,
+        tauri::WebviewUrl::External(parsed_url),
+    )
+    .title(format!("Đăng nhập {} — StreamVault", plat_label))
+    .inner_size(540.0, 720.0)
+    .center()
+    .resizable(true)
+    .data_directory(data_dir);
+
+    if let Some(proxy_url) = normalized_proxy {
+        builder = builder.proxy_url(proxy_url);
+    }
+
+    let app_handle_for_event = app.clone();
+    let app_data_for_event = core.app_data_dir.clone();
+    let window = builder
+        .build()
+        .map_err(|e| format!("Không mở được cửa sổ đăng nhập WebView2: {}", e))?;
+
+    window.on_window_event(move |event| {
+        if let tauri::WindowEvent::Destroyed = event {
+            let _ = app_handle_for_event.emit(
+                "platform-login-closed",
+                serde_json::json!({ "platform": platform }),
+            );
+            let data_dir_clone = app_data_for_event.clone();
+            tauri::async_runtime::spawn(async move {
+                crate::auth_sessions::cleanup_webview_heavy_caches_after_close(
+                    data_dir_clone,
+                    platform,
+                )
+                .await;
+            });
+        }
+    });
+
+    let _ = window.set_focus();
+
+    Ok(OpenLoginWindowResult {
+        platform,
+        login_url: login_url_str.to_string(),
+        proxy_applied,
+        caveat,
+    })
+}
+
+#[tauri::command]
+pub async fn complete_platform_login(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+    platform: Platform,
+    trigger_channel_id: Option<String>,
+) -> Result<PlatformAuthSession, String> {
+    let label = crate::auth_sessions::login_window_label(platform);
+    let win = app.get_webview_window(&label).ok_or_else(|| {
+        "Cửa sổ đăng nhập hiện chưa mở. Vui lòng mở lại cửa sổ đăng nhập rồi thử lại.".to_string()
+    })?;
+
+    // Extract cookies off the synchronous main thread to avoid Windows WebView2 deadlock (wry#583).
+    let win_for_cookies = win.clone();
+    let raw_cookies = tokio::task::spawn_blocking(move || win_for_cookies.cookies())
+        .await
+        .map_err(|e| format!("Lỗi tác vụ đọc cookie: {}", e))?
+        .map_err(|e| format!("Không đọc được cookie từ cửa sổ đăng nhập: {}", e))?;
+
+    let exportable = crate::auth_sessions::from_tauri_cookies(&raw_cookies);
+    let (_cookie_path, cookie_count) = crate::auth_sessions::write_netscape_cookie_file(
+        &core.app_data_dir,
+        platform,
+        &exportable,
+    )?;
+
+    let _ = win.destroy();
+    let app_data_cleanup = core.app_data_dir.clone();
+    tauri::async_runtime::spawn(async move {
+        crate::auth_sessions::cleanup_webview_heavy_caches_after_close(app_data_cleanup, platform)
+            .await;
+    });
+
+    let session = PlatformAuthSession {
+        status: AuthSessionStatus::Active,
+        cookie_count,
+        updated_at: Utc::now().to_rfc3339(),
+        consecutive_auth_failures: 0,
+        last_error: None,
+    };
+
+    let updated_settings = {
+        let mut lock = core.settings.write_unpoisoned();
+        lock.platform_auth_sessions.insert(platform, session.clone());
+        lock.clone()
+    };
+    core.db.save_settings(&updated_settings)?;
+
+    crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+        crate::activity_log::LogLevel::Info,
+        crate::activity_log::LogCategory::System,
+        "auth_login_saved",
+        format!(
+            "Đã lưu phiên đăng nhập {} ({} cookie)",
+            crate::auth_sessions::platform_display_label(platform),
+            cookie_count
+        ),
+    ));
+
+    // Automatically re-poll channels of this platform waiting for login (plus optional trigger channel)
+    let trigger_id_clean = trigger_channel_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let affected_ids: Vec<String> = {
+        let map = core.channels.read_unpoisoned();
+        map.values()
+            .filter(|ch| {
+                ch.enabled
+                    && ch.platform == platform
+                    && (ch.status == ChannelStatus::LoginRequired
+                        || trigger_id_clean == Some(ch.id.as_str()))
+            })
+            .map(|ch| ch.id.clone())
+            .collect()
+    };
+
+    if !affected_ids.is_empty() {
+        {
+            let mut cache = core.channels_needing_cookies.lock().await;
+            for cid in &affected_ids {
+                cache.insert(cid.clone());
+            }
+        }
+        for cid in &affected_ids {
+            core.update_channel_state(cid, |ch| {
+                if !matches!(
+                    ch.status,
+                    ChannelStatus::Recording | ChannelStatus::Finalizing | ChannelStatus::GraceWait
+                ) {
+                    ch.status = ChannelStatus::Monitoring;
+                    ch.status_detail =
+                        Some("Đã lưu phiên đăng nhập, đang kiểm tra lại...".to_string());
+                }
+            });
+        }
+        core.emit_state(&app);
+        core.schedule_immediate_polls(&affected_ids).await;
+    } else {
+        core.emit_state(&app);
+    }
+
+    Ok(session)
+}
+
+#[tauri::command]
+pub async fn cancel_platform_login(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+    platform: Platform,
+) -> Result<(), String> {
+    let label = crate::auth_sessions::login_window_label(platform);
+    if let Some(win) = app.get_webview_window(&label) {
+        let _ = win.destroy();
+        let app_data_cleanup = core.app_data_dir.clone();
+        tauri::async_runtime::spawn(async move {
+            crate::auth_sessions::cleanup_webview_heavy_caches_after_close(
+                app_data_cleanup,
+                platform,
+            )
+            .await;
+        });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn logout_platform_auth(
+    app: AppHandle,
+    core: State<'_, Arc<AppCore>>,
+    platform: Platform,
+) -> Result<AppSettings, String> {
+    let label = crate::auth_sessions::login_window_label(platform);
+    if let Some(win) = app.get_webview_window(&label) {
+        let _ = win.destroy();
+    }
+
+    let updated_settings = {
+        let mut lock = core.settings.write_unpoisoned();
+        lock.platform_auth_sessions.remove(&platform);
+        lock.clone()
+    };
+    core.db.save_settings(&updated_settings)?;
+
+    let platform_ch_ids: Vec<String> = {
+        let map = core.channels.read_unpoisoned();
+        map.values()
+            .filter(|ch| ch.platform == platform)
+            .map(|ch| ch.id.clone())
+            .collect()
+    };
+    if !platform_ch_ids.is_empty() {
+        let mut cache = core.channels_needing_cookies.lock().await;
+        for cid in platform_ch_ids {
+            cache.remove(&cid);
+        }
+    }
+
+    crate::auth_sessions::purge_platform_auth_storage(core.app_data_dir.clone(), platform).await;
+
+    crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+        crate::activity_log::LogLevel::Info,
+        crate::activity_log::LogCategory::System,
+        "auth_logout",
+        format!(
+            "Đã đăng xuất và xóa cookie phiên {}",
+            crate::auth_sessions::platform_display_label(platform)
+        ),
+    ));
+
+    core.emit_state(&app);
+    Ok(updated_settings)
+}
+
+#[tauri::command]
+pub async fn run_system_health_check_cmd(
+    check_network: Option<bool>,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<crate::models::SystemHealthReport, String> {
+    let core = state.inner().clone();
+    Ok(core
+        .run_system_health_check(check_network.unwrap_or(true))
+        .await)
+}
+
+#[tauri::command]
+pub async fn recover_orphaned_sessions_cmd(
+    app: AppHandle,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<usize, String> {
+    let core = state.inner().clone();
+    let count = core.recover_orphaned_sessions(Some(&app)).await;
+    core.emit_state(&app);
+    core.emit_recordings(&app);
+    Ok(count)
+}
+
+#[tauri::command]
+pub async fn set_auto_self_heal_cmd(
+    enabled: bool,
+    app: AppHandle,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<AppSettings, String> {
+    let core = state.inner().clone();
+    let updated = {
+        let mut lock = core.settings.write_unpoisoned();
+        lock.auto_self_heal_enabled = enabled;
+        lock.clone()
+    };
+    core.db.save_settings(&updated)?;
+    crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+        crate::activity_log::LogLevel::Info,
+        crate::activity_log::LogCategory::System,
+        "self_heal",
+        if enabled {
+            "Đã bật chế độ Tự sửa ngầm an toàn (Self-Healing)"
+        } else {
+            "Đã tắt chế độ Tự sửa ngầm an toàn (Self-Healing)"
+        },
+    ));
+    core.emit_state(&app);
+    Ok(updated)
+}
+
+// ---------- Phase 1: Cloud Sync (Google Drive / Rclone / Local Drive Folder) ----------
+
+#[tauri::command]
+pub async fn get_rclone_status_cmd(
+    remote_name: Option<String>,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<crate::models::RcloneAuthStatus, String> {
+    let core = state.inner().clone();
+    let name = remote_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| core.settings.read_unpoisoned().cloud_sync.remote_name.clone());
+    Ok(crate::cloud_sync::check_rclone_auth_status(&core.app_data_dir, &name).await)
+}
+
+#[tauri::command]
+pub async fn download_rclone_cmd(
+    state: State<'_, Arc<AppCore>>,
+) -> Result<String, String> {
+    let core = state.inner().clone();
+    let proxy = {
+        let s = core.settings.read_unpoisoned();
+        resolve_effective_proxy(&s, Platform::Generic)
+    };
+    crate::cloud_sync::download_or_update_rclone(&core.app_data_dir, proxy.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn connect_gdrive_rclone_cmd(
+    remote_name: Option<String>,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<crate::models::RcloneAuthStatus, String> {
+    let core = state.inner().clone();
+    let name = remote_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| core.settings.read_unpoisoned().cloud_sync.remote_name.clone());
+    crate::cloud_sync::connect_google_drive_rclone(&core.app_data_dir, &name).await
+}
+
+#[tauri::command]
+pub async fn disconnect_gdrive_rclone_cmd(
+    remote_name: Option<String>,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<crate::models::RcloneAuthStatus, String> {
+    let core = state.inner().clone();
+    let name = remote_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| core.settings.read_unpoisoned().cloud_sync.remote_name.clone());
+    crate::cloud_sync::disconnect_google_drive_rclone(&core.app_data_dir, &name).await
+}
+
+#[tauri::command]
+pub async fn enqueue_cloud_upload_cmd(
+    recording_id: String,
+    app: AppHandle,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<crate::models::CloudUploadJob, String> {
+    let core = state.inner().clone();
+    let rec = core
+        .db
+        .get_recording(&recording_id)?
+        .ok_or_else(|| "Không tìm thấy video trong thư viện.".to_string())?;
+    core.cloud_upload_queue
+        .enqueue(Arc::clone(&core), app, rec, true)
+        .await
+}
+
+#[tauri::command]
+pub async fn enqueue_cloud_upload_bulk_cmd(
+    recording_ids: Vec<String>,
+    app: AppHandle,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<Vec<crate::models::CloudUploadJob>, String> {
+    let core = state.inner().clone();
+    let mut created = Vec::new();
+    for rid in recording_ids {
+        if let Ok(Some(rec)) = core.db.get_recording(&rid) {
+            if let Ok(job) = core
+                .cloud_upload_queue
+                .enqueue(Arc::clone(&core), app.clone(), rec, true)
+                .await
+            {
+                created.push(job);
+            }
+        }
+    }
+    if created.is_empty() {
+        return Err("Không có video nào được đưa vào hàng đợi Drive.".to_string());
+    }
+    Ok(created)
+}
+
+#[tauri::command]
+pub async fn list_cloud_upload_queue_cmd(
+    state: State<'_, Arc<AppCore>>,
+) -> Result<Vec<crate::models::CloudUploadJob>, String> {
+    Ok(state.cloud_upload_queue.list().await)
+}
+
+#[tauri::command]
+pub async fn cancel_cloud_upload_job_cmd(
+    job_id: String,
+    app: AppHandle,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<Vec<crate::models::CloudUploadJob>, String> {
+    Ok(state
+        .cloud_upload_queue
+        .cancel(&job_id, Some(&app), Some(&state.db))
+        .await)
+}
+
+#[tauri::command]
+pub async fn retry_cloud_upload_job_cmd(
+    job_id: String,
+    app: AppHandle,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<crate::models::CloudUploadJob, String> {
+    let core = state.inner().clone();
+    let rec_id = core
+        .cloud_upload_queue
+        .list()
+        .await
+        .into_iter()
+        .find(|j| j.job_id == job_id)
+        .map(|j| j.recording_id)
+        .ok_or_else(|| "Không tìm thấy tác vụ upload.".to_string())?;
+    let rec = core
+        .db
+        .get_recording(&rec_id)?
+        .ok_or_else(|| "Video không còn tồn tại trong thư viện.".to_string())?;
+    core.cloud_upload_queue
+        .remove_job(&job_id, Some(&core.db))
+        .await;
+    core.cloud_upload_queue
+        .enqueue(Arc::clone(&core), app, rec, true)
+        .await
+}
+
+#[tauri::command]
+pub async fn clear_finished_cloud_upload_jobs_cmd(
+    app: AppHandle,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<Vec<crate::models::CloudUploadJob>, String> {
+    Ok(state
+        .cloud_upload_queue
+        .clear_finished(Some(&app), Some(&state.db))
+        .await)
+}
+
+// ---------- Phase 2: Quick Merge & One-off VOD Downloader ----------
+
+#[tauri::command]
+pub async fn merge_recordings_lossless_cmd(
+    request: crate::models::MergeRecordingsRequest,
+    app: AppHandle,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<crate::models::MergeRecordingsResult, String> {
+    let core = state.inner().clone();
+    crate::vod_tools::merge_recordings_lossless(&core, &app, request).await
+}
+
+#[tauri::command]
+pub async fn enqueue_vod_downloads_cmd(
+    urls: Vec<String>,
+    resolution_cap: ResolutionCap,
+    app: AppHandle,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<Vec<crate::models::VodDownloadJob>, String> {
+    let core = state.inner().clone();
+    core.vod_download_queue
+        .enqueue_batch(Arc::clone(&core), app, urls, resolution_cap)
+        .await
+}
+
+#[tauri::command]
+pub async fn list_vod_download_queue_cmd(
+    state: State<'_, Arc<AppCore>>,
+) -> Result<Vec<crate::models::VodDownloadJob>, String> {
+    Ok(state.vod_download_queue.list().await)
+}
+
+#[tauri::command]
+pub async fn cancel_vod_download_job_cmd(
+    job_id: String,
+    app: AppHandle,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<Vec<crate::models::VodDownloadJob>, String> {
+    Ok(state.vod_download_queue.cancel(&job_id, Some(&app)).await)
+}
+
+#[tauri::command]
+pub async fn clear_finished_vod_download_jobs_cmd(
+    app: AppHandle,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<Vec<crate::models::VodDownloadJob>, String> {
+    Ok(state.vod_download_queue.clear_finished(Some(&app)).await)
+}
+
+// ---------- Phase 3: Live Bookmarks & Instant Replay ----------
+
+#[tauri::command]
+pub async fn add_live_bookmark_cmd(
+    channel_id: String,
+    label: Option<String>,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<crate::models::SessionBookmark, String> {
+    let core = state.inner().clone();
+    crate::live_clips::add_live_bookmark(&core, &channel_id, label).await
+}
+
+#[tauri::command]
+pub async fn list_session_bookmarks_cmd(
+    session_id: Option<String>,
+    recording_id: Option<String>,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<Vec<crate::models::SessionBookmark>, String> {
+    if let Some(rid) = recording_id.filter(|s| !s.trim().is_empty()) {
+        return state.db.list_bookmarks_for_recording(&rid);
+    }
+    if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+        return state.db.list_bookmarks_for_session(&sid);
+    }
+    Ok(Vec::new())
+}
+
+#[tauri::command]
+pub async fn delete_session_bookmark_cmd(
+    bookmark_id: String,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<(), String> {
+    state.db.delete_session_bookmark(&bookmark_id)
+}
+
+#[tauri::command]
+pub async fn create_instant_replay_clip_cmd(
+    channel_id: String,
+    window_secs: u64,
+    app: AppHandle,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<RecordingEntry, String> {
+    let core = state.inner().clone();
+    crate::live_clips::create_instant_replay_clip(&core, &app, &channel_id, window_secs).await
+}
+
+// ---------- Phase 4: Global Boss Key & App PIN Lock ----------
+
+#[tauri::command]
+pub async fn update_boss_key_cmd(
+    enabled: bool,
+    shortcut: String,
+    app: AppHandle,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<AppSettings, String> {
+    let core = state.inner().clone();
+    let trimmed = shortcut.trim().to_string();
+    if enabled && trimmed.is_empty() {
+        return Err("Tổ hợp phím Boss Key không được để trống.".to_string());
+    }
+    let updated = {
+        let mut lock = core.settings.write_unpoisoned();
+        lock.boss_key_enabled = enabled;
+        lock.boss_key_shortcut = if trimmed.is_empty() {
+            "Ctrl+Shift+H".to_string()
+        } else {
+            trimmed
+        };
+        lock.clone()
+    };
+    core.db.save_settings(&updated)?;
+    let reg_res = crate::register_boss_key_shortcut(&app, &core);
+    core.emit_state(&app);
+    if let Err(err) = reg_res {
+        return Err(format!("Đã lưu cài đặt nhưng không thể đăng ký phím tắt Boss Key: {}", err));
+    }
+    Ok(updated.redacted_for_frontend())
+}
+
+#[tauri::command]
+pub async fn set_app_pin_cmd(
+    current_pin: Option<String>,
+    new_pin: String,
+    idle_lock_minutes: u32,
+    lock_on_boss_key: bool,
+    app: AppHandle,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<AppSettings, String> {
+    crate::security::validate_pin_format(&new_pin)?;
+    let core = state.inner().clone();
+    {
+        let s = core.settings.read_unpoisoned();
+        if s.app_pin_enabled {
+            let cur = current_pin.as_deref().unwrap_or("");
+            let salt = s.app_pin_salt.as_deref().unwrap_or("");
+            let hash = s.app_pin_hash.as_deref().unwrap_or("");
+            if !crate::security::verify_app_pin(cur, salt, hash) {
+                return Err("Mã PIN hiện tại không chính xác.".to_string());
+            }
+        }
+    }
+    let salt = uuid::Uuid::new_v4().to_string();
+    let hash = crate::security::hash_app_pin(&new_pin, &salt);
+    let updated = {
+        let mut lock = core.settings.write_unpoisoned();
+        lock.app_pin_enabled = true;
+        lock.app_pin_salt = Some(salt);
+        lock.app_pin_hash = Some(hash);
+        lock.pin_idle_lock_minutes = idle_lock_minutes.min(120);
+        lock.pin_lock_on_boss_key = lock_on_boss_key;
+        lock.clone()
+    };
+    core.db.save_settings(&updated)?;
+    crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+        crate::activity_log::LogLevel::Info,
+        crate::activity_log::LogCategory::System,
+        "app_pin",
+        "Đã thiết lập/cập nhật khóa PIN ứng dụng.",
+    ));
+    core.emit_state(&app);
+    Ok(updated.redacted_for_frontend())
+}
+
+#[tauri::command]
+pub async fn disable_app_pin_cmd(
+    current_pin: String,
+    app: AppHandle,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<AppSettings, String> {
+    let core = state.inner().clone();
+    {
+        let s = core.settings.read_unpoisoned();
+        if s.app_pin_enabled {
+            let salt = s.app_pin_salt.as_deref().unwrap_or("");
+            let hash = s.app_pin_hash.as_deref().unwrap_or("");
+            if !crate::security::verify_app_pin(&current_pin, salt, hash) {
+                return Err("Mã PIN hiện tại không chính xác.".to_string());
+            }
+        }
+    }
+    let updated = {
+        let mut lock = core.settings.write_unpoisoned();
+        lock.app_pin_enabled = false;
+        lock.app_pin_salt = None;
+        lock.app_pin_hash = None;
+        lock.clone()
+    };
+    core.db.save_settings(&updated)?;
+    core.emit_state(&app);
+    Ok(updated.redacted_for_frontend())
+}
+
+#[derive(Default)]
+struct PinRateLimitState {
+    failures: u32,
+    locked_until: Option<std::time::Instant>,
+}
+
+static PIN_RATE_LIMIT: std::sync::OnceLock<tokio::sync::Mutex<PinRateLimitState>> =
+    std::sync::OnceLock::new();
+
+#[tauri::command]
+pub async fn verify_app_pin_cmd(
+    pin: String,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<bool, String> {
+    let limiter = PIN_RATE_LIMIT.get_or_init(|| tokio::sync::Mutex::new(PinRateLimitState::default()));
+    {
+        let mut rl = limiter.lock().await;
+        if let Some(until) = rl.locked_until {
+            let now = std::time::Instant::now();
+            if now < until {
+                let rem = (until - now).as_secs().max(1);
+                return Err(format!(
+                    "Nhập sai PIN quá nhiều lần. Vui lòng thử lại sau {} giây.",
+                    rem
+                ));
+            }
+            rl.locked_until = None;
+            rl.failures = 0;
+        }
+    }
+
+    let (enabled, salt, hash) = {
+        let s = state.settings.read_unpoisoned();
+        (
+            s.app_pin_enabled,
+            s.app_pin_salt.clone().unwrap_or_default(),
+            s.app_pin_hash.clone().unwrap_or_default(),
+        )
+    };
+    if !enabled {
+        return Ok(true);
+    }
+
+    let ok = crate::security::verify_app_pin(&pin, &salt, &hash);
+    if ok {
+        {
+            let mut rl = limiter.lock().await;
+            rl.failures = 0;
+            rl.locked_until = None;
+        }
+        // Auto-upgrade legacy SHA-256 PIN hashes to PBKDF2-HMAC-SHA256 on successful verify.
+        if crate::security::is_legacy_pin_hash(&hash) {
+            let new_hash = crate::security::hash_app_pin(&pin, &salt);
+            let updated = {
+                let mut lock = state.settings.write_unpoisoned();
+                if lock.app_pin_enabled && lock.app_pin_hash.as_deref() == Some(hash.as_str()) {
+                    lock.app_pin_hash = Some(new_hash);
+                    Some(lock.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(u) = updated {
+                let _ = state.db.save_settings(&u);
+            }
+        }
+        Ok(true)
+    } else {
+        let mut rl = limiter.lock().await;
+        rl.failures = rl.failures.saturating_add(1);
+        if rl.failures >= 5 {
+            rl.locked_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+            rl.failures = 0;
+            return Err("Nhập sai PIN 5 lần liên tiếp. Đã tạm khóa 30 giây.".to_string());
+        }
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub async fn trigger_boss_key_cmd(
+    app: AppHandle,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<(), String> {
+    crate::toggle_boss_key_windows(&app, state.inner());
+    Ok(())
 }

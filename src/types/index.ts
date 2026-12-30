@@ -4,24 +4,16 @@ export type Platform =
   | "bongaCams"
   | "cam4"
   | "camSoda"
+  | "myFreeCams"
+  | "sinParty"
   | "youtube"
   | "twitch"
   | "kick"
-  | "rumble"
-  | "trovo"
-  | "vkPlay"
   | "tiktok"
   | "facebook"
-  | "instagram"
-  | "twitter"
   | "bigo"
   | "bilibili"
-  | "douyin"
-  | "huya"
-  | "douyu"
-  | "soop"
   | "twitCasting"
-  | "nicoNico"
   | "directStream"
   | "generic";
 
@@ -31,6 +23,11 @@ export type RecordMode = "auto" | "askApproval";
 
 export type ResolutionCap = "best" | "1080p" | "720p" | "480p" | "360p";
 
+export type FolderLayoutPreset =
+  | "platformChannel"
+  | "channelOnly"
+  | "platformChannelYearMonth";
+
 export type ChannelStatus =
   | "idle"
   | "monitoring"
@@ -38,6 +35,7 @@ export type ChannelStatus =
   | "checking"
   | "pendingApproval"
   | "declinedLive"
+  | "filteredOut"
   | "recording"
   | "graceWait"
   | "pausedByUser"
@@ -58,6 +56,25 @@ export interface PlatformSpec {
   minPollSecs: number;
   supportsStreamlink: boolean;
   urlExample: string;
+  supportsInAppLogin?: boolean;
+  webviewLoginCaveat?: string | null;
+}
+
+export type AuthSessionStatus = "active" | "expired";
+
+export interface PlatformAuthSession {
+  status: AuthSessionStatus;
+  cookieCount: number;
+  updatedAt: string;
+  consecutiveAuthFailures: number;
+  lastError: string | null;
+}
+
+export interface OpenLoginWindowResult {
+  platform: Platform;
+  loginUrl: string;
+  proxyApplied: boolean;
+  caveat: string | null;
 }
 
 export interface Channel {
@@ -88,6 +105,14 @@ export interface Channel {
   lastScreenshotAt: string | null;
   isStarred: boolean;
   lastLiveAt: string | null;
+  finalizeProgress?: number | null;
+  liveTitle?: string | null;
+  liveViewerCount?: number | null;
+  liveCategory?: string | null;
+  titleIncludeKeywords?: string[];
+  titleExcludeKeywords?: string[];
+  autoSplitMaxMinutesOverride?: number | null;
+  autoSplitMaxMbOverride?: number | null;
 }
 
 export interface RecordingEntry {
@@ -106,6 +131,107 @@ export interface RecordingEntry {
   endedAt: string;
   isEdited: boolean;
   isExternal: boolean;
+  isPinned?: boolean;
+  streamTitle?: string | null;
+  peakViewers?: number | null;
+  cloudSyncedAt?: string | null;
+  cloudRemotePath?: string | null;
+}
+
+export type CloudSyncMode = "disabled" | "rcloneDrive" | "localDriveFolder";
+export type CloudSyncTrigger = "editedOnly" | "both" | "rawOnly" | "manualOnly";
+export type CloudFolderLayout = "platformChannel" | "channelOnly" | "flat";
+
+export interface CloudSyncSettings {
+  mode: CloudSyncMode;
+  trigger: CloudSyncTrigger;
+  remoteName: string;
+  remoteBaseFolder: string;
+  localDriveDir: string | null;
+  folderLayout: CloudFolderLayout;
+  maxConcurrentUploads: number;
+  bandwidthLimitMbps: number;
+  deleteLocalAfterUpload: boolean;
+  postProcessCommand: string | null;
+}
+
+export type CloudUploadJobStatus =
+  | "queued"
+  | "uploading"
+  | "verifying"
+  | "done"
+  | "failed"
+  | "cancelled";
+
+export interface CloudUploadJob {
+  jobId: string;
+  recordingId: string;
+  filePath: string;
+  fileName: string;
+  channelName: string;
+  platform: Platform;
+  destinationLabel: string;
+  fileSizeBytes: number;
+  uploadedBytes: number;
+  percent: number;
+  speedBps: number;
+  status: CloudUploadJobStatus;
+  error: string | null;
+  createdAt: string;
+  finishedAt: string | null;
+  deletedLocal: boolean;
+}
+
+export interface RcloneAuthStatus {
+  rcloneAvailable: boolean;
+  rclonePath: string | null;
+  rcloneVersion: string | null;
+  gdriveConnected: boolean;
+  remoteName: string;
+  configPath: string;
+}
+
+export interface SessionBookmark {
+  id: string;
+  sessionId: string;
+  recordingId: string | null;
+  channelId: string;
+  offsetSecs: number;
+  label: string;
+  createdAt: string;
+}
+
+export type VodDownloadStatus =
+  | "queued"
+  | "downloading"
+  | "processing"
+  | "done"
+  | "failed"
+  | "cancelled";
+
+export interface VodDownloadJob {
+  jobId: string;
+  url: string;
+  title: string;
+  resolutionCap: ResolutionCap;
+  status: VodDownloadStatus;
+  percent: number;
+  speedText: string | null;
+  outputPath: string | null;
+  recordingId: string | null;
+  error: string | null;
+  createdAt: string;
+}
+
+export interface MergeRecordingsRequest {
+  recordingIds: string[];
+  outputTitle?: string | null;
+  deleteSourcesAfterMerge: boolean;
+}
+
+export interface MergeRecordingsResult {
+  recording: RecordingEntry;
+  deletedSourceCount: number;
 }
 
 export interface EditorMediaInfo {
@@ -115,6 +241,8 @@ export interface EditorMediaInfo {
   durationSecs: number;
   width: number;
   height: number;
+  displayWidth?: number;
+  displayHeight?: number;
   fps: number;
   hasAudio: boolean;
   vcodec: string | null;
@@ -337,6 +465,70 @@ export interface PlatformConfig {
   impersonateBrowser: boolean;
 }
 
+export interface TelegramConfig {
+  enabled: boolean;
+  botToken: string;
+  chatId: string;
+  interactiveBotEnabled: boolean;
+}
+
+export interface DiscordWebhookConfig {
+  enabled: boolean;
+  webhookUrl: string;
+}
+
+export interface CustomWebhookConfig {
+  enabled: boolean;
+  url: string;
+  secretHeaderName: string | null;
+  secretHeaderValue: string | null;
+}
+
+export interface NotificationEventsConfig {
+  liveDetected: boolean;
+  recordingStarted: boolean;
+  recordingFinished: boolean;
+  autoSplitPart: boolean;
+  autoPruned: boolean;
+  authExpired: boolean;
+  storageOrDiskFull: boolean;
+  errors: boolean;
+}
+
+export interface NotificationPrivacyConfig {
+  maskDetails: boolean | null;
+  attachSnapshotNormal: boolean;
+  attachSnapshotAdult: boolean;
+}
+
+export interface NotificationSettings {
+  enabled: boolean;
+  telegram: TelegramConfig;
+  discord: DiscordWebhookConfig;
+  customWebhook: CustomWebhookConfig;
+  events: NotificationEventsConfig;
+  privacy: NotificationPrivacyConfig;
+}
+
+export interface AutoPrunePreviewReport {
+  eligibleCount: number;
+  eligibleBytes: number;
+  protectedCount: number;
+  protectedBytes: number;
+  starredEligibleCount: number;
+  currentUsedBytes: number;
+  maxBytes: number;
+  targetBytes: number;
+}
+
+export interface AutoPruneResult {
+  deletedCount: number;
+  freedBytes: number;
+  deletedFiles: string[];
+  eligibleRemainingCount: number;
+  protectedBytes: number;
+}
+
 export interface AppSettings {
   saveDir: string;
   defaultResolution: ResolutionCap;
@@ -345,6 +537,14 @@ export interface AppSettings {
   maxConcurrentRecordings: number;
   minFreeDiskGb: number;
   maxFolderSizeGb: number;
+  folderLayoutPreset?: FolderLayoutPreset;
+  filenameTemplate?: string;
+  autoSplitMaxMinutes?: number;
+  autoSplitMaxMb?: number;
+  autoPruneEnabled?: boolean;
+  autoPruneTargetPercent?: number;
+  autoPruneMaxAgeDays?: number;
+  notifications?: NotificationSettings;
   minimizeToTray: boolean;
   discreetMode: boolean;
   ghostMode: boolean;
@@ -358,6 +558,15 @@ export interface AppSettings {
   autoCleanupJunk: boolean;
   autoCheckUpdates: boolean;
   skippedUpdateVersion: string | null;
+  autoUpdateTools: boolean;
+  autoSelfHealEnabled?: boolean;
+  lastToolsUpdateCheckAt: string | null;
+  cloudSync?: CloudSyncSettings;
+  bossKeyEnabled?: boolean;
+  bossKeyShortcut?: string;
+  appPinEnabled?: boolean;
+  pinIdleLockMinutes?: number;
+  pinLockOnBossKey?: boolean;
   ffmpegPathOverride: string | null;
   ytdlpPathOverride: string | null;
   streamlinkPathOverride: string | null;
@@ -365,23 +574,48 @@ export interface AppSettings {
   adultProxyUrl: string | null;
   forceIpv4: boolean;
   useSystemProxy: boolean;
+  autoCookieOnDemand: boolean;
+  globalCookiesPath: string | null;
+  globalCookiesFromBrowser: string | null;
+  platformAuthSessions: Partial<Record<Platform, PlatformAuthSession>>;
   platforms: Record<Platform, PlatformConfig>;
+}
+
+export type ToolAutoUpdatePhase =
+  | "idle"
+  | "checking"
+  | "updatingYtdlp"
+  | "updatingFfmpeg"
+  | "deferredBusy"
+  | "error";
+
+export interface ToolAutoUpdateStatus {
+  phase: ToolAutoUpdatePhase;
+  message: string | null;
+  lastCheckedAt: string | null;
+  lastUpdatedAt: string | null;
+  ytdlpLatestVersion: string | null;
+  ffmpegLatestVersion: string | null;
 }
 
 export interface EngineStatus {
   ffmpegAvailable: boolean;
   ffmpegPath: string | null;
   ffmpegVersion: string | null;
+  ffmpegShortVersion?: string | null;
+  ffmpegManaged?: boolean;
   ffprobeAvailable?: boolean;
   ytdlpAvailable: boolean;
   ytdlpPath: string | null;
   ytdlpVersion: string | null;
+  ytdlpManaged?: boolean;
   streamlinkAvailable: boolean;
   streamlinkPath: string | null;
   streamlinkVersion: string | null;
   diskFreeBytes: number;
   diskTotalBytes: number;
   saveDirUsedBytes: number;
+  toolAutoUpdate?: ToolAutoUpdateStatus;
 }
 
 export type SiteDiagnosticStatus =
@@ -436,7 +670,8 @@ export type JunkCategoryId =
   | "proxies"
   | "editorJobs"
   | "brokenSessions"
-  | "orphanedAssets";
+  | "orphanedAssets"
+  | "analysisCache";
 
 export interface JunkCategoryReport {
   id: JunkCategoryId;
@@ -460,6 +695,7 @@ export interface CleanJunkRequest {
   editorJobs: boolean;
   brokenSessions: boolean;
   orphanedAssets: boolean;
+  analysisCache?: boolean;
 }
 
 export interface CleanJunkResult {
@@ -495,6 +731,11 @@ export interface ImportPreviewItem {
   recordModeOverride: RecordMode | null;
   screenshotEnabledOverride: boolean | null;
   screenshotIntervalOverride: number | null;
+  isStarred?: boolean | null;
+  titleIncludeKeywords?: string[];
+  titleExcludeKeywords?: string[];
+  autoSplitMaxMinutesOverride?: number | null;
+  autoSplitMaxMbOverride?: number | null;
   avatarsCount: number;
   avatars: SharedChannelAvatar[];
   groupName: string | null;
@@ -589,13 +830,40 @@ export interface IssueCluster {
   category: LogCategory;
   stage: string;
   errorCode: string;
+  latestLevel?: LogLevel;
   count: number;
   latestTs: string;
   latestEntryId: number;
   sampleSummary: string;
   affectedChannels: string[];
+  sampleChannelId?: string | null;
+  samplePlatform?: string | null;
+  sampleDetails?: string | null;
   sampleSessionId: string | null;
   sampleJobId: string | null;
+}
+
+export type HealthCheckStatus = "ok" | "warn" | "error";
+
+export interface HealthCheckItem {
+  id: string;
+  title: string;
+  status: HealthCheckStatus;
+  summary: string;
+  detail: string | null;
+  fixActionId: string | null;
+  fixLabel: string | null;
+  settingsCategory: string | null;
+  affectedPlatform: string | null;
+  affectedChannelId: string | null;
+}
+
+export interface SystemHealthReport {
+  checkedAt: string;
+  overallStatus: HealthCheckStatus;
+  items: HealthCheckItem[];
+  orphanedSessionCount: number;
+  issueChannelCount: number;
 }
 
 export interface ActivityLogSummary {

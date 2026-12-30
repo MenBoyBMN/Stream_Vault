@@ -35,17 +35,17 @@ export class ErrorBoundary extends React.Component<
     }
 
     return (
-      <div className="h-full w-full flex items-center justify-center bg-[#090B10] text-zinc-100 p-6">
-        <div className="max-w-md w-full rounded-2xl bg-[#111520] border border-rose-500/30 p-6 shadow-2xl space-y-4">
+      <div className="h-full w-full flex items-center justify-center bg-[var(--sv-bg-well)] text-[var(--sv-ink)] p-6">
+        <div className="max-w-md w-full rounded-[16px] sv-glass-float border border-rose-500/30 p-6 shadow-2xl space-y-4">
           <div className="flex items-start gap-3">
-            <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-400 shrink-0">
+            <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-[var(--sv-rec)] shrink-0">
               <AlertTriangle className="w-5 h-5" />
             </div>
             <div className="space-y-1 min-w-0">
-              <h2 className="text-sm font-semibold text-zinc-100">
+              <h2 className="text-sm font-semibold text-[var(--sv-ink)]">
                 Giao diện gặp sự cố bất ngờ
               </h2>
-              <p className="text-xs text-zinc-400 leading-relaxed break-words">
+              <p className="text-xs text-[var(--sv-ink-3)] leading-relaxed break-words">
                 {this.state.message || "Không thể hiển thị thành phần hiện tại."}
               </p>
             </div>
@@ -55,7 +55,7 @@ export class ErrorBoundary extends React.Component<
             <button
               type="button"
               onClick={() => window.location.reload()}
-              className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-500 text-xs font-semibold text-white transition-colors cursor-pointer"
+              className="flex items-center gap-1.5 px-4 py-2 rounded-lg sv-btn-primary text-xs font-semibold text-white transition-colors cursor-pointer"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               <span>Tải lại giao diện</span>

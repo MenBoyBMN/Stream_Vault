@@ -206,9 +206,9 @@ export function ChannelGroupBar({
       onDragOver={handleSectionDragOver}
       onDragLeave={handleSectionDragLeave}
       onDrop={handleSectionDrop}
-      className={`rounded-xl transition-colors ${
+      className={`rounded-[14px] transition-colors ${
         isChannelDragOver
-          ? "bg-teal-500/[0.06] ring-1 ring-teal-400/55 p-1.5 -m-1.5"
+          ? "bg-[var(--sv-accent-soft)] ring-1 ring-[var(--sv-accent-line)] p-1.5 -m-1.5"
           : ""
       }`}
     >
@@ -220,12 +220,12 @@ export function ChannelGroupBar({
         onDragOver={handleBarDragOver}
         onDragLeave={handleBarDragLeave}
         onDrop={handleBarDrop}
-        className={`w-full min-h-7 px-1.5 rounded-md flex items-center gap-2 select-none group/groupbar transition-colors ${
+        className={`w-full min-h-7 px-1.5 rounded-[8px] flex items-center gap-2 select-none group/groupbar transition-colors ${
           isGroupDragOver
-            ? "bg-teal-500/15 ring-1 ring-teal-400/60"
+            ? "bg-[var(--sv-accent-soft)] ring-1 ring-[var(--sv-accent-line)]"
             : isChannelDragOver
-            ? "bg-teal-500/12"
-            : "hover:bg-white/[0.035]"
+            ? "bg-[var(--sv-accent-soft)]"
+            : "hover:bg-[var(--sv-bg-well)]"
         }`}
       >
         {renaming ? (
@@ -246,14 +246,14 @@ export function ChannelGroupBar({
                 }
               }}
               onBlur={commitRename}
-              className="flex-1 min-w-0 h-6 px-2 rounded sv-input text-xs text-zinc-100"
+              className="flex-1 min-w-0 h-6 px-2 rounded sv-input text-xs"
             />
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
               onClick={commitRename}
               aria-label="Lưu tên nhóm"
-              className="p-1 rounded bg-teal-500/20 text-teal-300 hover:bg-teal-500/30 cursor-pointer"
+              className="p-1 rounded bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] cursor-pointer"
             >
               <Check className="w-3 h-3" />
             </button>
@@ -262,7 +262,7 @@ export function ChannelGroupBar({
               onMouseDown={(e) => e.preventDefault()}
               onClick={cancelRename}
               aria-label="Hủy đổi tên"
-              className="p-1 rounded bg-white/[0.06] text-zinc-400 hover:text-zinc-200 cursor-pointer"
+              className="p-1 rounded bg-[var(--sv-bg-well)] text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] cursor-pointer"
             >
               <X className="w-3 h-3" />
             </button>
@@ -278,24 +278,24 @@ export function ChannelGroupBar({
               <ChevronRight
                 className={`w-3.5 h-3.5 shrink-0 transition-transform duration-150 ${
                   expanded
-                    ? "rotate-90 text-teal-400"
-                    : "text-zinc-500 group-hover/groupbar:text-zinc-300"
+                    ? "rotate-90 text-[var(--sv-accent)]"
+                    : "text-[var(--sv-ink-3)]"
                 }`}
               />
               <span
-                className={`text-xs font-medium tracking-tight truncate max-w-[260px] transition-colors ${
+                className={`text-xs font-semibold tracking-tight truncate max-w-[260px] transition-colors ${
                   expanded
-                    ? "text-zinc-100"
-                    : "text-zinc-400 group-hover/groupbar:text-zinc-200"
+                    ? "text-[var(--sv-ink)]"
+                    : "text-[var(--sv-ink-3)] group-hover/groupbar:text-[var(--sv-ink)]"
                 }`}
               >
                 {group.name}
               </span>
               <span
-                className={`text-[10px] font-mono tabular-nums px-1.5 py-px rounded border shrink-0 transition-colors ${
+                className={`text-[10px] font-num tabular-nums px-1.5 py-px rounded-full border shrink-0 transition-colors ${
                   expanded
-                    ? "bg-teal-500/12 text-teal-300 border-teal-500/25"
-                    : "bg-white/[0.04] text-zinc-500 border-white/[0.07] group-hover/groupbar:text-zinc-300 group-hover/groupbar:border-white/[0.12]"
+                    ? "bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] border-[var(--sv-accent-line)]"
+                    : "sv-plat-tag"
                 }`}
               >
                 {channels.length}
@@ -303,15 +303,15 @@ export function ChannelGroupBar({
             </button>
 
             {recordingCount > 0 && (
-              <span className="inline-flex items-center gap-1 text-[10px] font-mono tabular-nums px-1.5 py-px rounded bg-rose-500/15 text-rose-300 border border-rose-500/30 shrink-0">
-                <span className="w-1.5 h-1.5 rounded-full bg-rose-400 animate-pulse" />
+              <span className="inline-flex items-center gap-1 text-[10px] font-num tabular-nums px-1.5 py-px rounded-full bg-[var(--sv-rec-soft)] text-[var(--sv-rec)] border border-[var(--sv-rec-line)] shrink-0">
+                <span className="w-1.5 h-1.5 rounded-full bg-[var(--sv-rec)] animate-pulse" />
                 {recordingCount} quay
               </span>
             )}
 
             {pendingCount > 0 && (
-              <span className="inline-flex items-center gap-1 text-[10px] font-mono tabular-nums px-1.5 py-px rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 shrink-0">
-                <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+              <span className="inline-flex items-center gap-1 text-[10px] font-num tabular-nums px-1.5 py-px rounded-full bg-[var(--sv-pend-soft)] text-[var(--sv-pend)] border border-[var(--sv-pend-line)] shrink-0">
+                <span className="w-1.5 h-1.5 rounded-full bg-[var(--sv-pend)] animate-pulse" />
                 {pendingCount} duyệt
               </span>
             )}
@@ -326,10 +326,8 @@ export function ChannelGroupBar({
               <span
                 className={`h-px w-full transition-colors ${
                   isChannelDragOver
-                    ? "bg-teal-400/60"
-                    : expanded
-                    ? "bg-teal-500/20 group-hover/groupbar:bg-teal-500/35"
-                    : "bg-white/[0.07] group-hover/groupbar:bg-white/[0.14]"
+                    ? "bg-[var(--sv-accent-line)]"
+                    : "bg-[var(--sv-border)]"
                 }`}
               />
             </button>
@@ -397,20 +395,20 @@ export function ChannelGroupBar({
         <div className="mt-2">
           {channels.length === 0 ? (
             <div
-              className={`rounded-xl border border-dashed px-3.5 py-2.5 flex items-center justify-between gap-3 transition-colors ${
+              className={`rounded-[12px] border border-dashed px-3.5 py-2.5 flex items-center justify-between gap-3 transition-colors ${
                 isChannelDragOver
-                  ? "border-teal-400/60 bg-teal-500/[0.09] text-teal-200"
-                  : "border-white/[0.1] bg-[#0D1017]/60 text-zinc-400"
+                  ? "border-[var(--sv-accent-line)] bg-[var(--sv-accent-soft)] text-[var(--sv-accent)]"
+                  : "border-[var(--sv-border-strong)] sv-well text-[var(--sv-ink-3)]"
               }`}
             >
               <span className="text-xs">
                 Nhóm chưa có kênh — kéo thẻ kênh vào đây hoặc bấm{" "}
-                <span className="font-mono text-zinc-300">+</span> để thêm kênh
+                <span className="font-mono text-[var(--sv-ink)]">+</span> để thêm kênh
               </span>
               <button
                 type="button"
                 onClick={() => onOpenPicker(group)}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/[0.05] hover:bg-teal-500/15 border border-white/[0.08] hover:border-teal-500/30 text-[11px] font-medium text-zinc-200 hover:text-teal-200 transition-colors shrink-0 cursor-pointer"
+                className="sv-btn h-[26px] px-2.5 text-[11px] shrink-0"
               >
                 <Plus className="w-3 h-3" />
                 <span>Chọn kênh</span>

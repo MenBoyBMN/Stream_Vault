@@ -76,7 +76,7 @@ export function useAppUpdater({
   ready,
   onSkipVersion,
 }: UseAppUpdaterOptions): AppUpdaterState {
-  const [currentVersion, setCurrentVersion] = useState<string>("0.1.9");
+  const [currentVersion, setCurrentVersion] = useState<string>("0.1.16");
   const [status, setStatus] = useState<UpdateStatus>("idle");
   const [availableUpdate, setAvailableUpdate] =
     useState<AvailableUpdateInfo | null>(null);

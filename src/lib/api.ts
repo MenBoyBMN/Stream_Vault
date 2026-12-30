@@ -22,6 +22,7 @@ import {
   mockCleanJunk,
   mockClearActivityLogs,
   mockClearFinishedEditorExportJobs,
+  mockCompletePlatformLogin,
   mockDeleteChannelsBulk,
   mockDeleteNote,
   mockDeleteRecordingsBulk,
@@ -30,6 +31,8 @@ import {
   mockExportActivityLogsToFile,
   mockExportChannelsBundle,
   mockImportChannelsBundle,
+  mockLogoutPlatformAuth,
+  mockOpenPlatformLoginWindow,
   mockPreviewChannelsImport,
   mockQueryActivityLogs,
   mockRetryEditorExportJob,
@@ -45,6 +48,8 @@ import type {
   ActivityLogSummary,
   AppSettings,
   AppStateSnapshot,
+  AutoPrunePreviewReport,
+  AutoPruneResult,
   AvailableVideoEncoder,
   BulkAddResult,
   BulkDeleteChannelsResult,
@@ -55,7 +60,13 @@ import type {
   ChannelImportResult,
   CleanJunkRequest,
   CleanJunkResult,
+  CloudUploadJob,
   EditorAnalysisProgress,
+  MergeRecordingsRequest,
+  MergeRecordingsResult,
+  RcloneAuthStatus,
+  SessionBookmark,
+  VodDownloadJob,
   EditorExportProgress,
   EditorExportQueueJob,
   EditorExportRequest,
@@ -63,6 +74,8 @@ import type {
   EditorImageInfo,
   EditorMediaInfo,
   EditorProxyInfo,
+  FolderLayoutPreset,
+  NotificationSettings,
   VideoAnalysisResult,
   EnginePreference,
   EngineStatus,
@@ -72,6 +85,9 @@ import type {
   JunkScanReport,
   LogCategory,
   NetworkDiagnosticReport,
+  OpenLoginWindowResult,
+  Platform,
+  PlatformAuthSession,
   PlatformSpec,
   QuickNote,
   RecordMode,
@@ -80,9 +96,16 @@ import type {
   ResolutionCap,
   SaveQuickNoteRequest,
   SharedChannelGroup,
+  SystemHealthReport,
   UninstallLaunchResult,
   UninstallPreviewReport,
 } from "../types";
+
+// In-memory browser preview queues so Cloud Upload & VOD Download work smoothly outside Tauri.
+let mockCloudQueue: CloudUploadJob[] = [];
+const mockCloudListeners = new Set<(jobs: CloudUploadJob[]) => void>();
+let mockVodQueue: VodDownloadJob[] = [];
+const mockVodListeners = new Set<(jobs: VodDownloadJob[]) => void>();
 
 export const api = {
   getAppState: async () =>
@@ -233,7 +256,10 @@ export const api = {
   toggleGlobalMonitoring: (paused: boolean) =>
     invoke<void>("toggle_global_monitoring", { paused }),
 
-  refreshEngineStatus: () => invoke<EngineStatus>("refresh_engine_status"),
+  refreshEngineStatus: (checkRemoteUpdates = false) =>
+    isBrowserDevPreview()
+      ? Promise.resolve(getMockState().engineStatus)
+      : invoke<EngineStatus>("refresh_engine_status", { checkRemoteUpdates }),
 
   downloadOrUpdateYtdlp: () =>
     invoke<string>("download_or_update_ytdlp_cmd"),
@@ -572,4 +598,549 @@ export const api = {
       : invoke<UninstallLaunchResult>("execute_full_uninstall", {
           confirmation,
         }),
+
+  openPlatformLoginWindow: async (
+    platform: Platform
+  ): Promise<OpenLoginWindowResult> =>
+    isBrowserDevPreview()
+      ? mockOpenPlatformLoginWindow(platform)
+      : invoke<OpenLoginWindowResult>("open_platform_login_window", {
+          platform,
+        }),
+
+  completePlatformLogin: async (
+    platform: Platform,
+    triggerChannelId?: string | null
+  ): Promise<PlatformAuthSession> =>
+    isBrowserDevPreview()
+      ? mockCompletePlatformLogin(platform)
+      : invoke<PlatformAuthSession>("complete_platform_login", {
+          platform,
+          triggerChannelId: triggerChannelId || null,
+        }),
+
+  cancelPlatformLogin: async (platform: Platform): Promise<void> =>
+    isBrowserDevPreview()
+      ? Promise.resolve()
+      : invoke<void>("cancel_platform_login", { platform }),
+
+  logoutPlatformAuth: async (platform: Platform): Promise<AppSettings> =>
+    isBrowserDevPreview()
+      ? mockLogoutPlatformAuth(platform)
+      : invoke<AppSettings>("logout_platform_auth", { platform }),
+
+  onPlatformLoginClosed: (
+    cb: (payload: { platform: Platform }) => void
+  ): Promise<UnlistenFn> =>
+    isBrowserDevPreview()
+      ? Promise.resolve(() => {})
+      : listen<{ platform: Platform }>("platform-login-closed", (e) =>
+          cb(e.payload)
+        ),
+
+  updateChannelAutomation: (
+    id: string,
+    titleIncludeKeywords: string[],
+    titleExcludeKeywords: string[],
+    autoSplitMaxMinutesOverride: number | null,
+    autoSplitMaxMbOverride: number | null
+  ) =>
+    isBrowserDevPreview()
+      ? Promise.resolve({
+          ...getMockState().channels.find((c) => c.id === id)!,
+          titleIncludeKeywords,
+          titleExcludeKeywords,
+          autoSplitMaxMinutesOverride,
+          autoSplitMaxMbOverride,
+        })
+      : invoke<Channel>("update_channel_automation", {
+          id,
+          titleIncludeKeywords,
+          titleExcludeKeywords,
+          autoSplitMaxMinutesOverride,
+          autoSplitMaxMbOverride,
+        }),
+
+  previewFilenameTemplate: (
+    saveDir: string | null,
+    preset: FolderLayoutPreset,
+    template: string
+  ) =>
+    isBrowserDevPreview()
+      ? Promise.resolve(
+          `${saveDir || "D:\\Videos\\StreamVault"}\\twitch\\TenKenhMau\\2026-12-28_17-00-00_p1.mp4`
+        )
+      : invoke<string>("preview_filename_template", {
+          saveDir,
+          preset,
+          template,
+        }),
+
+  setRecordingPinned: (id: string, pinned: boolean) =>
+    isBrowserDevPreview()
+      ? Promise.resolve()
+      : invoke<void>("set_recording_pinned", { id, pinned }),
+
+  previewAutoPrune: (): Promise<AutoPrunePreviewReport> =>
+    isBrowserDevPreview()
+      ? Promise.resolve({
+          eligibleCount: 2,
+          eligibleBytes: 4 * 1024 * 1024 * 1024,
+          protectedCount: 1,
+          protectedBytes: 2 * 1024 * 1024 * 1024,
+          starredEligibleCount: 0,
+          currentUsedBytes: 6 * 1024 * 1024 * 1024,
+          maxBytes: 100 * 1024 * 1024 * 1024,
+          targetBytes: 90 * 1024 * 1024 * 1024,
+        })
+      : invoke<AutoPrunePreviewReport>("preview_auto_prune"),
+
+  runAutoPruneNow: (): Promise<AutoPruneResult> =>
+    isBrowserDevPreview()
+      ? Promise.resolve({
+          deletedCount: 0,
+          freedBytes: 0,
+          deletedFiles: [],
+          eligibleRemainingCount: 2,
+          protectedBytes: 2 * 1024 * 1024 * 1024,
+        })
+      : invoke<AutoPruneResult>("run_auto_prune_now"),
+
+  testNotificationChannel: (
+    target: "telegram" | "discord" | "customWebhook",
+    overrideConfig?: NotificationSettings
+  ): Promise<string> =>
+    isBrowserDevPreview()
+      ? Promise.resolve(`Đã mô phỏng gửi thử nghiệm tới ${target}.`)
+      : invoke<string>("test_notification_channel", {
+          target,
+          overrideConfig: overrideConfig ?? null,
+        }),
+
+  runSystemHealthCheck: (checkNetwork = true): Promise<SystemHealthReport> =>
+    isBrowserDevPreview()
+      ? Promise.resolve({
+          checkedAt: new Date().toISOString(),
+          overallStatus: "ok",
+          orphanedSessionCount: 0,
+          issueChannelCount: 0,
+          items: [
+            {
+              id: "tools",
+              title: "Công cụ ghi hình (FFmpeg / yt-dlp)",
+              status: "ok",
+              summary: "FFmpeg 7.1 • yt-dlp 2026.12.01 • Streamlink: sẵn sàng",
+              detail: null,
+              fixActionId: null,
+              fixLabel: null,
+              settingsCategory: "engines",
+              affectedPlatform: null,
+              affectedChannelId: null,
+            },
+            {
+              id: "storage",
+              title: "Dung lượng ổ đĩa lưu trữ",
+              status: "ok",
+              summary: "Còn trống 250 GB • Thư mục đang dùng 12 GB.",
+              detail: null,
+              fixActionId: null,
+              fixLabel: null,
+              settingsCategory: "recording",
+              affectedPlatform: null,
+              affectedChannelId: null,
+            },
+          ],
+        })
+      : invoke<SystemHealthReport>("run_system_health_check_cmd", {
+          checkNetwork,
+        }),
+
+  recoverOrphanedSessions: (): Promise<number> =>
+    isBrowserDevPreview()
+      ? Promise.resolve(0)
+      : invoke<number>("recover_orphaned_sessions_cmd"),
+
+  setAutoSelfHeal: (enabled: boolean): Promise<AppSettings> =>
+    isBrowserDevPreview()
+      ? Promise.resolve({ ...getMockState().settings, autoSelfHealEnabled: enabled })
+      : invoke<AppSettings>("set_auto_self_heal_cmd", { enabled }),
+
+  // Phase 1: Cloud Sync (Google Drive / Rclone / Local Drive Folder)
+  getRcloneStatus: (remoteName?: string): Promise<RcloneAuthStatus> =>
+    isBrowserDevPreview()
+      ? Promise.resolve({
+          rcloneAvailable: false,
+          rclonePath: null,
+          rcloneVersion: null,
+          gdriveConnected: false,
+          remoteName: remoteName ?? "gdrive",
+          configPath: "AppData/rclone.conf",
+        })
+      : invoke<RcloneAuthStatus>("get_rclone_status_cmd", {
+          remoteName: remoteName ?? null,
+        }),
+
+  downloadRclone: (): Promise<string> =>
+    isBrowserDevPreview()
+      ? Promise.resolve("rclone v1.68.0 (mock)")
+      : invoke<string>("download_rclone_cmd"),
+
+  connectGdriveRclone: (remoteName?: string): Promise<RcloneAuthStatus> =>
+    isBrowserDevPreview()
+      ? Promise.resolve({
+          rcloneAvailable: true,
+          rclonePath: "rclone.exe",
+          rcloneVersion: "rclone v1.68.0",
+          gdriveConnected: true,
+          remoteName: remoteName ?? "gdrive",
+          configPath: "AppData/rclone.conf",
+        })
+      : invoke<RcloneAuthStatus>("connect_gdrive_rclone_cmd", {
+          remoteName: remoteName ?? null,
+        }),
+
+  disconnectGdriveRclone: (remoteName?: string): Promise<RcloneAuthStatus> =>
+    isBrowserDevPreview()
+      ? Promise.resolve({
+          rcloneAvailable: true,
+          rclonePath: "rclone.exe",
+          rcloneVersion: "rclone v1.68.0",
+          gdriveConnected: false,
+          remoteName: remoteName ?? "gdrive",
+          configPath: "AppData/rclone.conf",
+        })
+      : invoke<RcloneAuthStatus>("disconnect_gdrive_rclone_cmd", {
+          remoteName: remoteName ?? null,
+        }),
+
+  enqueueCloudUpload: (recordingId: string): Promise<CloudUploadJob> => {
+    if (isBrowserDevPreview()) {
+      const rec = getMockRecordings().find((r) => r.id === recordingId);
+      const size = rec?.fileSizeBytes ?? 120 * 1024 * 1024;
+      const job: CloudUploadJob = {
+        jobId: `mock-up-${Date.now()}`,
+        recordingId,
+        filePath: rec?.filePath ?? `D:\\Videos\\${recordingId}.mp4`,
+        fileName: rec?.fileName ?? `${recordingId}.mp4`,
+        channelName: rec?.channelName ?? "Demo Channel",
+        platform: rec?.platform ?? "twitch",
+        destinationLabel: `gdrive:StreamVault/${rec?.fileName ?? `${recordingId}.mp4`}`,
+        fileSizeBytes: size,
+        uploadedBytes: size,
+        percent: 100,
+        speedBps: 24.5 * 1024 * 1024,
+        status: "done",
+        error: null,
+        createdAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+        deletedLocal: false,
+      };
+      mockCloudQueue = [job, ...mockCloudQueue.filter((j) => j.jobId !== job.jobId)];
+      mockCloudListeners.forEach((fn) => fn([...mockCloudQueue]));
+      return Promise.resolve(job);
+    }
+    return invoke<CloudUploadJob>("enqueue_cloud_upload_cmd", { recordingId });
+  },
+
+  enqueueCloudUploadBulk: (recordingIds: string[]): Promise<CloudUploadJob[]> => {
+    if (isBrowserDevPreview()) {
+      const created: CloudUploadJob[] = recordingIds.map((id, idx) => {
+        const rec = getMockRecordings().find((r) => r.id === id);
+        const size = rec?.fileSizeBytes ?? 120 * 1024 * 1024;
+        return {
+          jobId: `mock-up-${Date.now()}-${idx}`,
+          recordingId: id,
+          filePath: rec?.filePath ?? `D:\\Videos\\${id}.mp4`,
+          fileName: rec?.fileName ?? `${id}.mp4`,
+          channelName: rec?.channelName ?? "Demo Channel",
+          platform: rec?.platform ?? "twitch",
+          destinationLabel: `gdrive:StreamVault/${rec?.fileName ?? `${id}.mp4`}`,
+          fileSizeBytes: size,
+          uploadedBytes: size,
+          percent: 100,
+          speedBps: 24.5 * 1024 * 1024,
+          status: "done",
+          error: null,
+          createdAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          deletedLocal: false,
+        };
+      });
+      mockCloudQueue = [...created, ...mockCloudQueue];
+      mockCloudListeners.forEach((fn) => fn([...mockCloudQueue]));
+      return Promise.resolve(created);
+    }
+    return invoke<CloudUploadJob[]>("enqueue_cloud_upload_bulk_cmd", { recordingIds });
+  },
+
+  listCloudUploadQueue: (): Promise<CloudUploadJob[]> =>
+    isBrowserDevPreview()
+      ? Promise.resolve([...mockCloudQueue])
+      : invoke<CloudUploadJob[]>("list_cloud_upload_queue_cmd"),
+
+  cancelCloudUploadJob: (jobId: string): Promise<CloudUploadJob[]> => {
+    if (isBrowserDevPreview()) {
+      mockCloudQueue = mockCloudQueue.map((j) =>
+        j.jobId === jobId ? { ...j, status: "cancelled" } : j
+      );
+      mockCloudListeners.forEach((fn) => fn([...mockCloudQueue]));
+      return Promise.resolve([...mockCloudQueue]);
+    }
+    return invoke<CloudUploadJob[]>("cancel_cloud_upload_job_cmd", { jobId });
+  },
+
+  retryCloudUploadJob: (jobId: string): Promise<CloudUploadJob> => {
+    if (isBrowserDevPreview()) {
+      const existing = mockCloudQueue.find((j) => j.jobId === jobId);
+      const updated: CloudUploadJob = {
+        ...(existing ?? {
+          jobId,
+          recordingId: jobId,
+          filePath: "",
+          fileName: "video.mp4",
+          channelName: "Demo Channel",
+          platform: "twitch",
+          destinationLabel: "gdrive:StreamVault/video.mp4",
+          fileSizeBytes: 0,
+          uploadedBytes: 0,
+          speedBps: 0,
+          createdAt: new Date().toISOString(),
+          deletedLocal: false,
+        }),
+        status: "done",
+        percent: 100,
+        error: null,
+        finishedAt: new Date().toISOString(),
+      };
+      mockCloudQueue = [updated, ...mockCloudQueue.filter((j) => j.jobId !== jobId)];
+      mockCloudListeners.forEach((fn) => fn([...mockCloudQueue]));
+      return Promise.resolve(updated);
+    }
+    return invoke<CloudUploadJob>("retry_cloud_upload_job_cmd", { jobId });
+  },
+
+  clearFinishedCloudUploadJobs: (): Promise<CloudUploadJob[]> => {
+    if (isBrowserDevPreview()) {
+      mockCloudQueue = mockCloudQueue.filter(
+        (j) => j.status === "queued" || j.status === "uploading" || j.status === "verifying"
+      );
+      mockCloudListeners.forEach((fn) => fn([...mockCloudQueue]));
+      return Promise.resolve([...mockCloudQueue]);
+    }
+    return invoke<CloudUploadJob[]>("clear_finished_cloud_upload_jobs_cmd");
+  },
+
+  onCloudUploadQueueUpdated: (
+    cb: (jobs: CloudUploadJob[]) => void
+  ): Promise<UnlistenFn> => {
+    if (isBrowserDevPreview()) {
+      mockCloudListeners.add(cb);
+      return Promise.resolve(() => {
+        mockCloudListeners.delete(cb);
+      });
+    }
+    return listen<CloudUploadJob[]>("cloud-upload-queue-updated", (e) => cb(e.payload));
+  },
+
+  // Phase 2: Quick Merge & One-off VOD Downloader
+  mergeRecordingsLossless: (
+    request: MergeRecordingsRequest
+  ): Promise<MergeRecordingsResult> =>
+    isBrowserDevPreview()
+      ? Promise.resolve({
+          recording: {
+            ...(getMockRecordings()[0]),
+            id: `mock-merged-${Date.now()}`,
+            fileName: `${request.outputTitle || "merged_video"}.mp4`,
+            isEdited: true,
+          },
+          mergedCount: request.recordingIds.length,
+          deletedSourceCount: request.deleteSourcesAfterMerge
+            ? request.recordingIds.length
+            : 0,
+        })
+      : invoke<MergeRecordingsResult>("merge_recordings_lossless_cmd", { request }),
+
+  enqueueVodDownloads: (
+    urls: string[],
+    resolutionCap: ResolutionCap
+  ): Promise<VodDownloadJob[]> => {
+    if (isBrowserDevPreview()) {
+      const created: VodDownloadJob[] = urls.map((url, idx) => ({
+        jobId: `mock-vod-${Date.now()}-${idx}`,
+        url,
+        title: url.slice(0, 60),
+        resolutionCap,
+        status: "done",
+        percent: 100,
+        speedText: "18.2 MiB/s",
+        etaText: "0s",
+        outputPath: `D:\\Videos\\VOD\\vod_${idx + 1}.mp4`,
+        recordingId: null,
+        error: null,
+        createdAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+      }));
+      mockVodQueue = [...created, ...mockVodQueue];
+      mockVodListeners.forEach((fn) => fn([...mockVodQueue]));
+      return Promise.resolve([...mockVodQueue]);
+    }
+    return invoke<VodDownloadJob[]>("enqueue_vod_downloads_cmd", {
+      urls,
+      resolutionCap,
+    });
+  },
+
+  listVodDownloadQueue: (): Promise<VodDownloadJob[]> =>
+    isBrowserDevPreview()
+      ? Promise.resolve([...mockVodQueue])
+      : invoke<VodDownloadJob[]>("list_vod_download_queue_cmd"),
+
+  cancelVodDownloadJob: (jobId: string): Promise<VodDownloadJob[]> => {
+    if (isBrowserDevPreview()) {
+      mockVodQueue = mockVodQueue.map((j) =>
+        j.jobId === jobId ? { ...j, status: "cancelled" } : j
+      );
+      mockVodListeners.forEach((fn) => fn([...mockVodQueue]));
+      return Promise.resolve([...mockVodQueue]);
+    }
+    return invoke<VodDownloadJob[]>("cancel_vod_download_job_cmd", { jobId });
+  },
+
+  clearFinishedVodDownloadJobs: (): Promise<VodDownloadJob[]> => {
+    if (isBrowserDevPreview()) {
+      mockVodQueue = mockVodQueue.filter(
+        (j) =>
+          j.status === "queued" ||
+          j.status === "downloading" ||
+          j.status === "processing"
+      );
+      mockVodListeners.forEach((fn) => fn([...mockVodQueue]));
+      return Promise.resolve([...mockVodQueue]);
+    }
+    return invoke<VodDownloadJob[]>("clear_finished_vod_download_jobs_cmd");
+  },
+
+  onVodDownloadQueueUpdated: (
+    cb: (jobs: VodDownloadJob[]) => void
+  ): Promise<UnlistenFn> => {
+    if (isBrowserDevPreview()) {
+      mockVodListeners.add(cb);
+      return Promise.resolve(() => {
+        mockVodListeners.delete(cb);
+      });
+    }
+    return listen<VodDownloadJob[]>("vod-download-queue-updated", (e) => cb(e.payload));
+  },
+
+  // Phase 3: Live Bookmarks & Instant Replay
+  addLiveBookmark: (
+    channelId: string,
+    label?: string | null
+  ): Promise<SessionBookmark> =>
+    isBrowserDevPreview()
+      ? Promise.resolve({
+          id: `mock-bm-${Date.now()}`,
+          sessionId: `mock-sess-${channelId}`,
+          recordingId: null,
+          channelId,
+          offsetSecs: 42,
+          label: label ?? "Highlight (demo)",
+          createdAt: new Date().toISOString(),
+        })
+      : invoke<SessionBookmark>("add_live_bookmark_cmd", {
+          channelId,
+          label: label ?? null,
+        }),
+
+  listSessionBookmarks: (
+    sessionId: string | null,
+    recordingId: string | null
+  ): Promise<SessionBookmark[]> =>
+    isBrowserDevPreview()
+      ? Promise.resolve([])
+      : invoke<SessionBookmark[]>("list_session_bookmarks_cmd", {
+          sessionId,
+          recordingId,
+        }),
+
+  deleteSessionBookmark: (bookmarkId: string): Promise<void> =>
+    isBrowserDevPreview()
+      ? Promise.resolve()
+      : invoke<void>("delete_session_bookmark_cmd", { bookmarkId }),
+
+  createInstantReplayClip: (
+    channelId: string,
+    windowSecs: number
+  ): Promise<RecordingEntry> =>
+    isBrowserDevPreview()
+      ? Promise.resolve({
+          ...getMockRecordings()[0],
+          id: `mock-replay-${Date.now()}`,
+          channelId,
+          fileName: `replay_${windowSecs}s_demo.mp4`,
+          durationSecs: windowSecs,
+          isEdited: true,
+        })
+      : invoke<RecordingEntry>("create_instant_replay_clip_cmd", {
+          channelId,
+          windowSecs,
+        }),
+
+  // Phase 4: Global Boss Key & App PIN Lock
+  updateBossKey: (enabled: boolean, shortcut: string): Promise<AppSettings> =>
+    isBrowserDevPreview()
+      ? Promise.resolve({
+          ...getMockState().settings,
+          bossKeyEnabled: enabled,
+          bossKeyShortcut: shortcut,
+        })
+      : invoke<AppSettings>("update_boss_key_cmd", { enabled, shortcut }),
+
+  setAppPin: (
+    currentPin: string | null,
+    newPin: string,
+    idleLockMinutes: number,
+    lockOnBossKey: boolean
+  ): Promise<AppSettings> =>
+    isBrowserDevPreview()
+      ? Promise.resolve({
+          ...getMockState().settings,
+          appPinEnabled: true,
+          pinIdleLockMinutes: idleLockMinutes,
+          pinLockOnBossKey: lockOnBossKey,
+        })
+      : invoke<AppSettings>("set_app_pin_cmd", {
+          currentPin,
+          newPin,
+          idleLockMinutes,
+          lockOnBossKey,
+        }),
+
+  disableAppPin: (currentPin: string): Promise<AppSettings> =>
+    isBrowserDevPreview()
+      ? Promise.resolve({
+          ...getMockState().settings,
+          appPinEnabled: false,
+        })
+      : invoke<AppSettings>("disable_app_pin_cmd", { currentPin }),
+
+  verifyAppPin: (pin: string): Promise<boolean> =>
+    isBrowserDevPreview()
+      ? Promise.resolve(true)
+      : invoke<boolean>("verify_app_pin_cmd", { pin }),
+
+  triggerBossKey: (): Promise<void> =>
+    isBrowserDevPreview()
+      ? Promise.resolve()
+      : invoke<void>("trigger_boss_key_cmd"),
+
+  onBossKeyTriggered: (
+    cb: (payload: { hidden: boolean; lockPin: boolean }) => void
+  ): Promise<UnlistenFn> =>
+    isBrowserDevPreview()
+      ? Promise.resolve(() => {})
+      : listen<{ hidden: boolean; lockPin: boolean }>("boss-key-triggered", (e) =>
+          cb(e.payload)
+        ),
 };

@@ -1,13 +1,24 @@
 import { useEffect, useRef, useState } from "react";
 import Hls from "hls.js";
 import {
+  Bookmark,
   Play,
   Radio,
+  Scissors,
   Square,
   Volume2,
   VolumeX,
   X,
 } from "lucide-react";
+import { api } from "../lib/api";
+import { formatError } from "../lib/format";
+import {
+  DEFAULT_MEDIA_ASPECT,
+  aspectRatioNumber,
+  formatMediaAspect,
+  parseResolutionAspect,
+} from "../lib/mediaAspect";
+import { ModalPortal } from "./ui/ModalPortal";
 import { useEscapeKey } from "../hooks/useEscapeKey";
 import { formatBytes, formatDuration, statusMeta } from "../lib/format";
 import type { Channel } from "../types";
@@ -37,6 +48,72 @@ export function PreviewModal({
   const [loadingMsg, setLoadingMsg] = useState<string | null>(
     "Đang khởi tạo bộ đệm phát (4–8 giây đầu)..."
   );
+  const [clipToast, setClipToast] = useState<string | null>(null);
+  const [replayBusy, setReplayBusy] = useState(false);
+  const [mediaAspect, setMediaAspect] = useState<string>(
+    () => parseResolutionAspect(channel?.resolvedResolution) ?? DEFAULT_MEDIA_ASPECT
+  );
+  const toastTimerRef = useRef<number | null>(null);
+
+  const syncVideoAspect = (video: HTMLVideoElement | null) => {
+    if (!video) return;
+    if (video.videoWidth > 0 && video.videoHeight > 0) {
+      setMediaAspect(formatMediaAspect(video.videoWidth, video.videoHeight));
+    }
+  };
+
+  const showClipToast = (msg: string) => {
+    setClipToast(msg);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setClipToast((curr) => (curr === msg ? null : curr));
+    }, 2400);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const channelId = channel?.id ?? null;
+  useEffect(() => {
+    if (!channelId) return;
+    let active = true;
+    const unlistenPromise = api.onBossKeyTriggered(() => {
+      if (!active) return;
+      setMuted(true);
+      if (videoRef.current) videoRef.current.muted = true;
+    });
+    return () => {
+      active = false;
+      unlistenPromise.then((u) => u()).catch(() => {});
+    };
+  }, [channelId]);
+
+  useEffect(() => {
+    if (!channel || channel.status !== "recording") return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+      if (
+        (e.key === "b" || e.key === "B") &&
+        !(e.target instanceof HTMLInputElement) &&
+        !(e.target instanceof HTMLTextAreaElement)
+      ) {
+        void api
+          .addLiveBookmark(channel.id)
+          .then((bm) => showClipToast(`Đã đánh dấu: ${bm.label}`))
+          .catch((err) => showClipToast(formatError(err)));
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [channel]);
 
   useEffect(() => {
     mutedRef.current = muted;
@@ -50,6 +127,14 @@ export function PreviewModal({
   }, [discreetMode, channel?.id]);
 
   useEffect(() => {
+    setMediaAspect(
+      parseResolutionAspect(channel?.resolvedResolution) ?? DEFAULT_MEDIA_ASPECT
+    );
+    // Reset only when switching channels or live sessions
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [channel?.id, channel?.activeSessionId]);
+
+  useEffect(() => {
     if (!channel?.activeSessionId || !previewPort) return;
     const video = videoRef.current;
     if (!video) return;
@@ -61,6 +146,9 @@ export function PreviewModal({
     let retryTimer: number | null = null;
     let networkRetries = 0;
     let mediaRecoveries = 0;
+    let lastFragOkAt = 0;
+    let lastRecoveryAt = 0;
+    let swappedCodecOnce = false;
     const MAX_NETWORK_RETRIES = 15;
     const MAX_MEDIA_RECOVERIES = 5;
 
@@ -97,6 +185,13 @@ export function PreviewModal({
 
         hls.on(Hls.Events.FRAG_BUFFERED, () => {
           networkRetries = 0;
+          const now = Date.now();
+          if (lastFragOkAt === 0) {
+            lastFragOkAt = now;
+          } else if (now - lastFragOkAt > 10_000) {
+            mediaRecoveries = 0;
+            swappedCodecOnce = false;
+          }
           setLoadingMsg(null);
         });
 
@@ -125,6 +220,10 @@ export function PreviewModal({
                 }
               }, 1500);
             } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+              const now = Date.now();
+              if (now - lastRecoveryAt < 1500) return;
+              lastRecoveryAt = now;
+              lastFragOkAt = 0;
               if (mediaRecoveries >= MAX_MEDIA_RECOVERIES) {
                 setLoadingMsg("Luồng video gặp lỗi giải mã không thể phục hồi.");
                 hls.destroy();
@@ -132,6 +231,10 @@ export function PreviewModal({
                 return;
               }
               mediaRecoveries += 1;
+              if (mediaRecoveries >= 2 && !swappedCodecOnce) {
+                swappedCodecOnce = true;
+                hls.swapAudioCodec();
+              }
               hls.recoverMediaError();
             } else {
               setLoadingMsg("Không thể phát luồng xem trước.");
@@ -232,18 +335,19 @@ export function PreviewModal({
   };
 
   return (
-    <div
-      onClick={onClose}
-      className="fixed inset-0 z-50 bg-black/82 backdrop-blur-md flex items-center justify-center p-4"
-    >
+    <ModalPortal>
       <div
-        onClick={(e) => e.stopPropagation()}
+        onClick={onClose}
         role="dialog"
         aria-modal="true"
-        className="w-full max-w-4xl rounded-2xl bg-[#111520] border border-white/[0.1] shadow-2xl overflow-hidden flex flex-col"
+        aria-label={`Xem trực tiếp ${channel.displayName}`}
+        className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex flex-col sv-backdrop-in"
       >
         {/* Header */}
-        <div className="flex items-center justify-between px-5 py-3.5 border-b border-white/[0.07] bg-[#0D1017]">
+        <header
+          onClick={(e) => e.stopPropagation()}
+          className="flex items-center justify-between gap-3 px-4 h-12 border-b border-white/10 bg-black/55 shrink-0"
+        >
           <div className="flex items-center gap-3 min-w-0">
             <span
               className={`inline-flex items-center gap-1.5 text-[11px] font-medium px-2.5 py-0.5 rounded-full border shrink-0 ${sMeta.pillClass}`}
@@ -253,7 +357,7 @@ export function PreviewModal({
             </span>
             <h2 className="text-sm font-semibold text-zinc-100 truncate">
               {channel.displayName}
-              <span className="text-zinc-500 font-mono text-xs ml-2">
+              <span className="text-zinc-400 font-num text-xs ml-2">
                 Part #{channel.currentPart}
               </span>
             </h2>
@@ -263,46 +367,68 @@ export function PreviewModal({
             type="button"
             onClick={onClose}
             aria-label="Đóng cửa sổ xem trực tiếp"
-            className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.07] transition-colors cursor-pointer"
+            className="p-1.5 rounded-lg text-zinc-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
-        </div>
+        </header>
 
-        {/* Video Monitor */}
-        <div className="relative bg-black aspect-video w-full flex items-center justify-center">
+        {/* Cinema Video Monitor */}
+        <div
+          onClick={onClose}
+          className="sv-cinema-stage relative flex-1 min-h-0 w-full p-3 sm:p-4 flex items-center justify-center overflow-hidden"
+        >
           {channel.activeSessionId ? (
-            <video
-              ref={videoRef}
-              controls
-              playsInline
-              muted={muted}
-              onTimeUpdate={handleTimeUpdate}
-              onVolumeChange={(e) => setMuted(e.currentTarget.muted)}
-              className="w-full h-full object-contain"
-            />
-          ) : (
-            <div className="text-sm text-zinc-400">
-              Phiên ghi hình đã kết thúc hoặc chưa bắt đầu.
-            </div>
-          )}
+            <div
+              onClick={(e) => e.stopPropagation()}
+              style={
+                {
+                  aspectRatio: mediaAspect,
+                  "--sv-media-ratio": String(aspectRatioNumber(mediaAspect)),
+                } as React.CSSProperties
+              }
+              className="sv-cinema-media relative max-w-full max-h-full rounded-lg overflow-hidden bg-black"
+            >
+              <video
+                ref={videoRef}
+                controls
+                playsInline
+                muted={muted}
+                onLoadedMetadata={(e) => syncVideoAspect(e.currentTarget)}
+                onResize={(e) => syncVideoAspect(e.currentTarget)}
+                onTimeUpdate={handleTimeUpdate}
+                onVolumeChange={(e) => setMuted(e.currentTarget.muted)}
+                className="absolute inset-0 w-full h-full object-contain"
+              />
 
-          {loadingMsg && channel.activeSessionId && (
-            <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/55">
-              <div className="flex items-center gap-2.5 px-4 py-2.5 rounded-xl bg-[#111520]/95 border border-white/[0.1] text-xs text-zinc-200 shadow-lg">
-                <span className="w-3.5 h-3.5 rounded-full border-2 border-teal-500/30 border-t-teal-400 animate-spin" />
-                <span>{loadingMsg}</span>
-              </div>
+              {loadingMsg && (
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/55">
+                  <div className="flex items-center gap-2.5 px-4 py-2.5 rounded-xl sv-glass-float border border-white/15 text-xs text-zinc-100 shadow-lg">
+                    <span className="w-3.5 h-3.5 rounded-full border-2 border-[var(--sv-accent-line)] border-t-teal-400 animate-spin" />
+                    <span>{loadingMsg}</span>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="px-5 py-4 rounded-xl sv-glass-float border border-white/15 text-sm text-zinc-300"
+            >
+              Phiên ghi hình đã kết thúc hoặc chưa bắt đầu.
             </div>
           )}
         </div>
 
         {/* Broadcast Control Footer */}
-        <div className="px-5 py-3.5 bg-[#0D1017] border-t border-white/[0.07] flex items-center justify-between flex-wrap gap-3">
-          <div className="flex items-center gap-4 text-xs font-mono tabular-nums text-zinc-300">
+        <footer
+          onClick={(e) => e.stopPropagation()}
+          className="px-4 py-2.5 bg-black/55 border-t border-white/10 flex items-center justify-between flex-wrap gap-3 shrink-0"
+        >
+          <div className="flex items-center gap-4 text-xs font-num tabular-nums text-zinc-300">
             <span>
               Đã quay:{" "}
-              <strong className="text-teal-300">
+              <strong className="text-[var(--sv-accent)]">
                 {formatDuration(channel.recordedDurationSecs)}
               </strong>
             </span>
@@ -318,7 +444,48 @@ export function PreviewModal({
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            {clipToast && (
+              <span className="px-2.5 py-1 rounded-full bg-amber-500/20 border border-amber-400/35 text-[11px] text-amber-200">
+                {clipToast}
+              </span>
+            )}
+            {isRecordingOrGrace && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void api
+                      .addLiveBookmark(channel.id)
+                      .then((bm) => showClipToast(`Đã đánh dấu: ${bm.label}`))
+                      .catch((err) => showClipToast(formatError(err)));
+                  }}
+                  title="Đánh dấu mốc highlight để hiện trên timeline Editor (Phím B)"
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-xs text-amber-200 transition-colors cursor-pointer"
+                >
+                  <Bookmark className="w-3.5 h-3.5" />
+                  <span>Đánh dấu (B)</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={replayBusy}
+                  onClick={() => {
+                    setReplayBusy(true);
+                    showClipToast("Đang cắt nóng 60s...");
+                    void api
+                      .createInstantReplayClip(channel.id, 60)
+                      .then((rec) => showClipToast(`Đã lưu clip: ${rec.fileName}`))
+                      .catch((err) => showClipToast(formatError(err)))
+                      .finally(() => setReplayBusy(false));
+                  }}
+                  title="Cắt nóng 60 giây vừa qua thành clip riêng trong Thư viện"
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-teal-500/15 hover:bg-teal-500/25 border border-teal-400/35 text-xs text-[var(--sv-accent)] transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <Scissors className="w-3.5 h-3.5" />
+                  <span>Cắt 60s</span>
+                </button>
+              </>
+            )}
             <button
               type="button"
               onClick={toggleMute}
@@ -327,16 +494,16 @@ export function PreviewModal({
                   ? "Bật âm thanh nghe trong cửa sổ xem"
                   : "Tắt âm thanh cửa sổ xem (video vẫn ghi đủ tiếng)"
               }
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-xs text-zinc-200 transition-colors cursor-pointer"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 border border-white/10 text-xs text-zinc-100 transition-colors cursor-pointer"
             >
               {muted ? (
                 <>
-                  <VolumeX className="w-3.5 h-3.5 text-amber-400" />
+                  <VolumeX className="w-3.5 h-3.5 text-[var(--sv-pend)]" />
                   <span>Bật tiếng</span>
                 </>
               ) : (
                 <>
-                  <Volume2 className="w-3.5 h-3.5 text-teal-400" />
+                  <Volume2 className="w-3.5 h-3.5 text-[var(--sv-accent)]" />
                   <span>Tắt tiếng</span>
                 </>
               )}
@@ -349,12 +516,12 @@ export function PreviewModal({
                 title="Nhảy trình phát về thời điểm đang quay mới nhất"
                 className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition-colors ${
                   behindLiveSecs > 8
-                    ? "bg-teal-500/20 border border-teal-400/40 text-teal-200 hover:bg-teal-500/30"
-                    : "bg-white/[0.05] hover:bg-white/[0.1] text-teal-300 border border-white/[0.08]"
+                    ? "bg-teal-500/20 border border-teal-400/40 text-[var(--sv-accent)] hover:bg-teal-500/30"
+                    : "bg-white/10 hover:bg-white/15 text-[var(--sv-accent)] border border-white/10"
                 }`}
               >
                 <Radio className="w-3.5 h-3.5" />
-                <span className="tabular-nums">
+                <span className="font-num tabular-nums">
                   {behindLiveSecs > 8
                     ? `Về Live (-${formatDuration(behindLiveSecs)})`
                     : "Đang ở Live"}
@@ -384,8 +551,8 @@ export function PreviewModal({
               </button>
             )}
           </div>
-        </div>
+        </footer>
       </div>
-    </div>
+    </ModalPortal>
   );
 }

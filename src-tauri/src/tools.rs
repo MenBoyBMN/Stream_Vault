@@ -1,10 +1,12 @@
 use crate::models::{
     AppSettings, EngineStatus, NetworkDiagnosticReport, Platform, SiteDiagnosticResult,
-    SiteDiagnosticStatus,
+    SiteDiagnosticStatus, ToolAutoUpdateStatus,
 };
 use chrono::Utc;
 use futures_util::StreamExt;
+use regex::Regex;
 use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
@@ -62,6 +64,140 @@ pub async fn kill_process_tree(child: &mut tokio::process::Child) {
     }
     let _ = child.kill().await;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await;
+}
+
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::OnceLock;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0000_0800;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct JobObjectBasicLimitInformation {
+        pub per_process_user_time_limit: i64,
+        pub per_job_user_time_limit: i64,
+        pub limit_flags: u32,
+        pub minimum_working_set_size: usize,
+        pub maximum_working_set_size: usize,
+        pub active_process_limit: u32,
+        pub affinity: usize,
+        pub priority_class: u32,
+        pub scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct IoCounters {
+        pub read_operation_count: u64,
+        pub write_operation_count: u64,
+        pub other_operation_count: u64,
+        pub read_transfer_count: u64,
+        pub write_transfer_count: u64,
+        pub other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct JobObjectExtendedLimitInformation {
+        pub basic_limit_information: JobObjectBasicLimitInformation,
+        pub io_info: IoCounters,
+        pub process_memory_limit: usize,
+        pub job_memory_limit: usize,
+        pub peak_process_memory_used: usize,
+        pub peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_info_class: i32,
+            lp_job_object_info: *const c_void,
+            cb_job_object_info_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    struct JobHandle(usize);
+
+    pub(crate) fn get_app_job_handle() -> Option<*mut c_void> {
+        static APP_JOB: OnceLock<Option<JobHandle>> = OnceLock::new();
+        let entry = APP_JOB.get_or_init(|| unsafe {
+            let handle = CreateJobObjectW(ptr::null_mut(), ptr::null());
+            if handle.is_null() {
+                return None;
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags =
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+            let ok = SetInformationJobObject(
+                handle,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&info as *const JobObjectExtendedLimitInformation).cast(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(handle);
+                return None;
+            }
+            Some(JobHandle(handle as usize))
+        });
+        entry.as_ref().map(|h| h.0 as *mut c_void)
+    }
+
+    pub fn assign_pid(pid: u32) -> bool {
+        let Some(job) = get_app_job_handle() else {
+            return false;
+        };
+        unsafe {
+            let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if proc_handle.is_null() {
+                return false;
+            }
+            let ok = AssignProcessToJobObject(job, proc_handle) != 0;
+            CloseHandle(proc_handle);
+            ok
+        }
+    }
+
+    #[cfg(test)]
+    pub fn extended_limit_size() -> usize {
+        std::mem::size_of::<JobObjectExtendedLimitInformation>()
+    }
+}
+
+/// Assigns a spawned child PID to StreamVault's Windows Job Object so that even an abrupt
+/// app crash or Task Manager termination reaps all child & grandchild worker processes.
+pub fn assign_pid_to_app_job(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        return win_job::assign_pid(pid);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+pub fn assign_child_to_app_job(child: &tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        let _ = assign_pid_to_app_job(pid);
+    }
 }
 
 #[cfg(windows)]
@@ -706,7 +842,7 @@ pub fn resolve_ffprobe_path_from_ffmpeg(ffmpeg_path: &Path) -> Option<PathBuf> {
     if let Some(parent) = ffmpeg_path.parent() {
         for name in ["ffprobe.exe", "ffprobe"] {
             let candidate = parent.join(name);
-            if candidate.is_file() {
+            if is_usable_binary_file(&candidate) {
                 return Some(candidate);
             }
         }
@@ -880,18 +1016,25 @@ async fn resolve_and_verify_tool(
     (first_found, None)
 }
 
+fn normalize_path_for_mount_match(raw: &str) -> String {
+    let mut s = raw.trim().replace('/', "\\");
+    if let Some(stripped) = s.strip_prefix("\\\\?\\") {
+        s = stripped.to_string();
+    }
+    s.to_ascii_lowercase()
+}
+
 pub fn query_disk_space(save_dir: &str) -> (u64, u64) {
     let disks = Disks::new_with_refreshed_list();
-    let target = PathBuf::from(save_dir);
-    let target_norm = target.to_string_lossy().to_lowercase();
+    let target_norm = normalize_path_for_mount_match(save_dir);
 
     let mut best_match_len = 0usize;
     let mut best_free = 0u64;
     let mut best_total = 0u64;
 
     for disk in disks.list() {
-        let mount = disk.mount_point().to_string_lossy().to_lowercase();
-        if target_norm.starts_with(&mount) && mount.len() >= best_match_len {
+        let mount = normalize_path_for_mount_match(&disk.mount_point().to_string_lossy());
+        if !mount.is_empty() && target_norm.starts_with(&mount) && mount.len() >= best_match_len {
             best_match_len = mount.len();
             best_free = disk.available_space();
             best_total = disk.total_space();
@@ -1095,21 +1238,332 @@ pub async fn check_engine_status(settings: &AppSettings, app_data_dir: &Path) ->
         .and_then(|p| resolve_ffprobe_path_from_ffmpeg(p))
         .is_some();
 
+    let ffmpeg_short_version = ffmpeg_version
+        .as_deref()
+        .and_then(parse_ffmpeg_short_version);
+    let ffmpeg_managed = is_app_managed_tool(
+        ffmpeg_path.as_deref(),
+        settings.ffmpeg_path_override.as_deref(),
+        app_data_dir,
+        "ffmpeg.exe",
+    );
+    let ytdlp_managed = is_app_managed_tool(
+        ytdlp_path.as_deref(),
+        settings.ytdlp_path_override.as_deref(),
+        app_data_dir,
+        "yt-dlp.exe",
+    );
+
     EngineStatus {
         ffmpeg_available: ffmpeg_path.is_some() && ffmpeg_version.is_some(),
         ffmpeg_path: ffmpeg_path.map(|p| p.to_string_lossy().to_string()),
         ffmpeg_version,
+        ffmpeg_short_version,
+        ffmpeg_managed,
         ffprobe_available,
         ytdlp_available: ytdlp_path.is_some() && ytdlp_version.is_some(),
         ytdlp_path: ytdlp_path.map(|p| p.to_string_lossy().to_string()),
         ytdlp_version,
+        ytdlp_managed,
         streamlink_available: streamlink_path.is_some() && streamlink_version.is_some(),
         streamlink_path: streamlink_path.map(|p| p.to_string_lossy().to_string()),
         streamlink_version,
         disk_free_bytes,
         disk_total_bytes,
         save_dir_used_bytes,
+        tool_auto_update: ToolAutoUpdateStatus::default(),
     }
+}
+
+fn normalize_tool_path_for_compare(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim().trim_matches('"');
+    let without_unc = if let Some(rest) = trimmed.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", rest)
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    #[cfg(windows)]
+    {
+        without_unc
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        without_unc.trim_end_matches('/').to_string()
+    }
+}
+
+pub fn is_app_managed_tool(
+    resolved_path: Option<&Path>,
+    override_path: Option<&str>,
+    app_data_dir: &Path,
+    expected_filename: &str,
+) -> bool {
+    if override_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some()
+    {
+        return false;
+    }
+    let Some(resolved) = resolved_path else {
+        return false;
+    };
+    let expected = app_data_dir.join("tools").join(expected_filename);
+    normalize_tool_path_for_compare(resolved) == normalize_tool_path_for_compare(&expected)
+}
+
+pub fn parse_ffmpeg_short_version(raw: &str) -> Option<String> {
+    static RE_SEMVER: OnceLock<Regex> = OnceLock::new();
+    static RE_DATE: OnceLock<Regex> = OnceLock::new();
+
+    let first_line = raw.lines().next()?.trim();
+    let lower = first_line.to_ascii_lowercase();
+    let idx = lower.find("ffmpeg version")?;
+    let rest = first_line[idx + "ffmpeg version".len()..].trim_start();
+    let token = rest.split_whitespace().next()?.trim();
+    if token.is_empty() {
+        return None;
+    }
+
+    let cleaned = if token.starts_with(['n', 'N'])
+        && token.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit())
+    {
+        &token[1..]
+    } else {
+        token
+    };
+
+    let semver_re =
+        RE_SEMVER.get_or_init(|| Regex::new(r"^(\d+\.\d+(?:\.\d+)?)").expect("valid semver regex"));
+    if let Some(caps) = semver_re.captures(cleaned) {
+        return caps.get(1).map(|m| m.as_str().to_string());
+    }
+
+    let date_re =
+        RE_DATE.get_or_init(|| Regex::new(r"^(\d{4}-\d{2}-\d{2})").expect("valid date regex"));
+    if let Some(caps) = date_re.captures(cleaned) {
+        return caps.get(1).map(|m| m.as_str().to_string());
+    }
+
+    None
+}
+
+fn parse_numeric_release_version(raw: &str) -> Option<Vec<u64>> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with(['v', 'V', 'n', 'N'])
+        && s.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit())
+    {
+        s = &s[1..];
+    }
+    if s.contains('-') || s.contains('_') {
+        return None;
+    }
+    let parts: Vec<&str> = s.split('.').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let mut nums = Vec::with_capacity(parts.len());
+    for part in parts {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        nums.push(part.parse::<u64>().ok()?);
+    }
+    Some(nums)
+}
+
+pub fn compare_tool_versions(local: &str, remote: &str) -> Option<Ordering> {
+    let a = parse_numeric_release_version(local)?;
+    let b = parse_numeric_release_version(remote)?;
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let av = *a.get(i).unwrap_or(&0);
+        let bv = *b.get(i).unwrap_or(&0);
+        match av.cmp(&bv) {
+            Ordering::Equal => continue,
+            ord => return Some(ord),
+        }
+    }
+    Some(Ordering::Equal)
+}
+
+fn extract_release_tag_from_location(location: &str) -> Option<String> {
+    let marker = "/releases/tag/";
+    let idx = location.find(marker)?;
+    let after = &location[idx + marker.len()..];
+    let tag = after
+        .split(['/', '?', '#'])
+        .next()?
+        .trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+fn parse_standalone_sha256(text: &str) -> Option<String> {
+    let token = text.split_whitespace().next()?.trim().trim_start_matches('*');
+    if token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(token.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn build_tool_http_client_with_redirect(
+    proxy_url: Option<&str>,
+    read_timeout_secs: u64,
+    redirect_policy: reqwest::redirect::Policy,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent("StreamVault/0.1")
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(read_timeout_secs))
+        .redirect(redirect_policy);
+    if let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let proxy = reqwest::Proxy::all(p)
+            .map_err(|e| format!("Cấu hình Proxy không hợp lệ: {}", e))?;
+        builder = builder.proxy(proxy);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("Lỗi khởi tạo HTTP client: {}", e))
+}
+
+pub async fn fetch_latest_ytdlp_version(proxy_url: Option<&str>) -> Result<String, String> {
+    let latest_url = "https://github.com/yt-dlp/yt-dlp/releases/latest";
+    let mut errs: Vec<String> = Vec::new();
+
+    // 1. Lightweight HEAD without following redirects (avoids GitHub REST API rate limits)
+    if let Ok(client) =
+        build_tool_http_client_with_redirect(proxy_url, 15, reqwest::redirect::Policy::none())
+    {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            client.head(latest_url).send(),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => {
+                if let Some(loc) = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    if let Some(tag) = extract_release_tag_from_location(loc) {
+                        return Ok(tag);
+                    }
+                }
+                errs.push(format!("HEAD: không tìm thấy tag (HTTP {})", resp.status()));
+            }
+            Ok(Err(e)) => {
+                errs.push(format!("HEAD: {}", e));
+            }
+            Err(_) => {
+                errs.push("HEAD: quá thời gian".to_string());
+            }
+        }
+    }
+
+    // 2. Fallback: GET following redirects and inspect final URL path
+    if let Ok(client) = build_tool_http_client(proxy_url, 15) {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            client.get(latest_url).send(),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => {
+                if let Some(tag) = extract_release_tag_from_location(resp.url().path()) {
+                    return Ok(tag);
+                }
+                errs.push(format!(
+                    "GET: URL cuối không chứa tag (HTTP {})",
+                    resp.status()
+                ));
+            }
+            Ok(Err(e)) => {
+                errs.push(format!("GET: {}", e));
+            }
+            Err(_) => {
+                errs.push("GET: quá thời gian".to_string());
+            }
+        }
+
+        // 3. Fallback: GitHub REST API JSON tag_name
+        let api_url = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            client.get(api_url).send(),
+        )
+        .await
+        {
+            Ok(Ok(resp)) if resp.status().is_success() => {
+                if let Ok(text) = resp.text().await {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                        if let Some(tag) = val
+                            .get("tag_name")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return Ok(tag.to_string());
+                        }
+                    }
+                }
+                errs.push("GitHub API: không có tag_name hợp lệ".to_string());
+            }
+            Ok(Ok(resp)) => {
+                errs.push(format!("GitHub API: HTTP {}", resp.status()));
+            }
+            Ok(Err(e)) => {
+                errs.push(format!("GitHub API: {}", e));
+            }
+            Err(_) => {
+                errs.push("GitHub API: quá thời gian".to_string());
+            }
+        }
+    }
+
+    Err(if errs.is_empty() {
+        "Không kiểm tra được phiên bản mới của yt-dlp".to_string()
+    } else {
+        errs.join("; ")
+    })
+}
+
+pub async fn fetch_latest_ffmpeg_version(proxy_url: Option<&str>) -> Result<String, String> {
+    let url = "https://www.gyan.dev/ffmpeg/builds/release-version";
+    let client = build_tool_http_client(proxy_url, 15)?;
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(15), client.get(url).send())
+        .await
+        .map_err(|_| "Quá thời gian kiểm tra phiên bản FFmpeg".to_string())?
+        .map_err(|e| format!("Không kiểm tra được phiên bản FFmpeg: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Máy chủ phiên bản FFmpeg trả về mã {}",
+            resp.status()
+        ));
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("Không đọc được phiên bản FFmpeg: {}", e))?;
+    let ver = text.trim().to_string();
+    if parse_numeric_release_version(&ver).is_none() {
+        return Err(format!("Phiên bản FFmpeg từ xa không hợp lệ: '{}'", ver));
+    }
+    Ok(ver)
 }
 
 fn parse_sha256_for_filename(sums_text: &str, filename: &str) -> Option<String> {
@@ -1136,10 +1590,14 @@ fn parse_sha256_for_filename(sums_text: &str, filename: &str) -> Option<String> 
     None
 }
 
-fn build_tool_http_client(proxy_url: Option<&str>, timeout_secs: u64) -> Result<reqwest::Client, String> {
+fn build_tool_http_client(
+    proxy_url: Option<&str>,
+    read_timeout_secs: u64,
+) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .user_agent("StreamVault/0.1")
-        .timeout(std::time::Duration::from_secs(timeout_secs));
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(read_timeout_secs));
     if let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         let proxy = reqwest::Proxy::all(p)
             .map_err(|e| format!("Cấu hình Proxy không hợp lệ: {}", e))?;
@@ -1148,6 +1606,45 @@ fn build_tool_http_client(proxy_url: Option<&str>, timeout_secs: u64) -> Result<
     builder
         .build()
         .map_err(|e| format!("Lỗi khởi tạo HTTP client: {}", e))
+}
+
+async fn rename_tool_with_retry(from: &Path, to: &Path) -> Result<(), String> {
+    let mut last_err = None;
+    for attempt in 0..5u32 {
+        match tokio::fs::rename(from, to).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 4 {
+                    tokio::time::sleep(std::time::Duration::from_millis(120 * (attempt + 1) as u64))
+                        .await;
+                }
+            }
+        }
+    }
+    Err(last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "rename failed".to_string()))
+}
+
+fn is_ipv6_proxy_url(proxy_url: Option<&str>) -> bool {
+    proxy_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|p| reqwest::Url::parse(p).ok())
+        .and_then(|u| u.host_str().map(|h| h.starts_with('[') || h.contains(':')))
+        .unwrap_or(false)
+}
+
+fn invalidate_verified_tool_cache(clear_ffmpeg: bool, clear_ytdlp: bool) {
+    if let Ok(mut guard) = verified_tool_cache().write() {
+        if clear_ffmpeg {
+            guard.ffmpeg = None;
+        }
+        if clear_ytdlp {
+            guard.ytdlp = None;
+        }
+    }
 }
 
 pub async fn download_or_update_ytdlp(
@@ -1166,7 +1663,7 @@ pub async fn download_or_update_ytdlp(
 
     let url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
     let sums_url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
-    let client = build_tool_http_client(proxy_url, 180)?;
+    let client = build_tool_http_client(proxy_url, 30)?;
 
     // 1. Fetch official SHA2-256SUMS manifest before downloading binary
     let sums_resp = client
@@ -1238,19 +1735,19 @@ pub async fn download_or_update_ytdlp(
         return Err("Kiểm tra chữ ký SHA-256 của yt-dlp.exe thất bại — đã hủy cài đặt.".to_string());
     }
 
-    // 4. Safe backup-and-swap replacement
+    // 4. Safe backup-and-swap replacement with Windows lock retries
     let had_existing = target_exe.exists();
     if had_existing {
         let _ = tokio::fs::remove_file(&bak_exe).await;
-        if let Err(e) = tokio::fs::rename(&target_exe, &bak_exe).await {
+        if let Err(e) = rename_tool_with_retry(&target_exe, &bak_exe).await {
             let _ = tokio::fs::remove_file(&tmp_exe).await;
             return Err(format!("Không sao lưu được yt-dlp.exe cũ: {}", e));
         }
     }
-    if let Err(e) = tokio::fs::rename(&tmp_exe, &target_exe).await {
+    if let Err(e) = rename_tool_with_retry(&tmp_exe, &target_exe).await {
         let _ = tokio::fs::remove_file(&tmp_exe).await;
         if had_existing && bak_exe.exists() {
-            let _ = tokio::fs::rename(&bak_exe, &target_exe).await;
+            let _ = rename_tool_with_retry(&bak_exe, &target_exe).await;
         }
         return Err(format!("Không thay thế được yt-dlp.exe: {}", e));
     }
@@ -1258,7 +1755,9 @@ pub async fn download_or_update_ytdlp(
         let _ = tokio::fs::remove_file(&bak_exe).await;
     }
 
-    let ver = get_binary_first_line(&target_exe, "--version", 15)
+    invalidate_verified_tool_cache(false, true);
+
+    let ver = get_binary_first_line(&target_exe, "--version", 25)
         .await
         .ok_or_else(|| "Đã tải xong nhưng không chạy kiểm tra được yt-dlp.exe".to_string())?;
 
@@ -1293,7 +1792,7 @@ async fn install_extracted_binary(src: &Path, dst: &Path) -> Result<(), String> 
     let had_existing = dst.exists();
     if had_existing {
         let _ = tokio::fs::remove_file(&bak).await;
-        tokio::fs::rename(dst, &bak)
+        rename_tool_with_retry(dst, &bak)
             .await
             .map_err(|e| format!("Không sao lưu được {}: {}", dst.display(), e))?;
     }
@@ -1301,14 +1800,14 @@ async fn install_extracted_binary(src: &Path, dst: &Path) -> Result<(), String> 
     let _ = tokio::fs::remove_file(&stage).await;
     if let Err(e) = tokio::fs::copy(src, &stage).await {
         if had_existing && bak.exists() {
-            let _ = tokio::fs::rename(&bak, dst).await;
+            let _ = rename_tool_with_retry(&bak, dst).await;
         }
         return Err(format!("Không sao chép được {}: {}", dst.display(), e));
     }
-    if let Err(e) = tokio::fs::rename(&stage, dst).await {
+    if let Err(e) = rename_tool_with_retry(&stage, dst).await {
         let _ = tokio::fs::remove_file(&stage).await;
         if had_existing && bak.exists() {
-            let _ = tokio::fs::rename(&bak, dst).await;
+            let _ = rename_tool_with_retry(&bak, dst).await;
         }
         return Err(format!("Không cài đặt được {}: {}", dst.display(), e));
     }
@@ -1327,31 +1826,94 @@ pub async fn download_or_update_ffmpeg(
         .await
         .map_err(|e| format!("Không tạo được thư mục tools: {}", e))?;
 
-    let tmp_zip = tools_dir.join("ffmpeg_download.zip.tmp");
+    // Windows PowerShell 5.1 Expand-Archive strictly requires a `.zip` extension.
+    let tmp_zip = tools_dir.join("ffmpeg_download.tmp.zip");
     let extract_dir = tools_dir.join(format!("_ffmpeg_extract_{}", uuid::Uuid::new_v4()));
     let _ = tokio::fs::remove_file(&tmp_zip).await;
     let _ = tokio::fs::remove_dir_all(&extract_dir).await;
 
-    let client = build_tool_http_client(proxy_url, 300)?;
-    let urls = [
-        "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
-        "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip",
+    let client = build_tool_http_client(proxy_url, 30)?;
+    let sources: [(&str, Option<&str>); 2] = [
+        (
+            "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+            Some("https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256"),
+        ),
+        (
+            "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip",
+            None,
+        ),
     ];
 
     let mut downloaded = false;
     let mut last_err = String::new();
-    for url in urls {
+    for (url, sha_url_opt) in sources {
         crate::logger::info(&format!("Downloading FFmpeg archive from {}", url));
+
+        let expected_sha256 = if let Some(sha_url) = sha_url_opt {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                client.get(sha_url).send(),
+            )
+            .await
+            {
+                Ok(Ok(sha_resp)) if sha_resp.status().is_success() => match sha_resp.text().await {
+                    Ok(txt) => {
+                        let parsed = parse_standalone_sha256(&txt);
+                        if parsed.is_none() {
+                            crate::logger::warn(&format!(
+                                "Could not parse FFmpeg SHA-256 from {}, continuing without strict hash check",
+                                sha_url
+                            ));
+                        }
+                        parsed
+                    }
+                    Err(e) => {
+                        crate::logger::warn(&format!(
+                            "Failed to read FFmpeg SHA-256 from {}: {}",
+                            sha_url, e
+                        ));
+                        None
+                    }
+                },
+                Ok(Ok(sha_resp)) => {
+                    crate::logger::warn(&format!(
+                        "FFmpeg SHA-256 endpoint {} returned HTTP {}, continuing",
+                        sha_url,
+                        sha_resp.status()
+                    ));
+                    None
+                }
+                Ok(Err(e)) => {
+                    crate::logger::warn(&format!(
+                        "Failed to fetch FFmpeg SHA-256 from {}: {}",
+                        sha_url, e
+                    ));
+                    None
+                }
+                Err(_) => {
+                    crate::logger::warn(&format!(
+                        "Timed out fetching FFmpeg SHA-256 from {}",
+                        sha_url
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         match client.get(url).send().await {
             Ok(resp) if resp.status().is_success() => {
                 let mut file = tokio::fs::File::create(&tmp_zip)
                     .await
                     .map_err(|e| format!("Không tạo được file zip tạm: {}", e))?;
+                let mut hasher = Sha256::new();
                 let mut stream = resp.bytes_stream();
                 let mut write_failed: Option<String> = None;
                 while let Some(chunk) = stream.next().await {
                     match chunk {
                         Ok(data) => {
+                            hasher.update(&data);
                             if let Err(e) = file.write_all(&data).await {
                                 write_failed = Some(format!("Lỗi ghi file zip: {}", e));
                                 break;
@@ -1369,6 +1931,22 @@ pub async fn download_or_update_ffmpeg(
                     let _ = tokio::fs::remove_file(&tmp_zip).await;
                     last_err = err;
                     continue;
+                }
+                if let Some(ref expected) = expected_sha256 {
+                    let actual: String = hasher
+                        .finalize()
+                        .iter()
+                        .map(|b| format!("{:02x}", b))
+                        .collect();
+                    if actual != *expected {
+                        let _ = tokio::fs::remove_file(&tmp_zip).await;
+                        last_err = format!(
+                            "Kiểm tra SHA-256 của gói FFmpeg thất bại (kỳ vọng {}, thực tế {}).",
+                            expected, actual
+                        );
+                        crate::logger::warn(&last_err);
+                        continue;
+                    }
                 }
                 downloaded = true;
                 break;
@@ -1401,9 +1979,9 @@ pub async fn download_or_update_ffmpeg(
         "-NonInteractive",
         "-Command",
         &format!(
-            "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-            tmp_zip.to_string_lossy().replace('\'', "''"),
-            extract_dir.to_string_lossy().replace('\'', "''")
+            "Add-Type -AssemblyName System.IO.Compression.FileSystem; $zip = [System.IO.Compression.ZipFile]::OpenRead('{zip}'); try {{ $dest = [System.IO.Path]::GetFullPath('{dest}') + [System.IO.Path]::DirectorySeparatorChar; foreach ($e in $zip.Entries) {{ $target = [System.IO.Path]::GetFullPath((Join-Path $dest $e.FullName)); if (-not $target.StartsWith($dest, [System.StringComparison]::OrdinalIgnoreCase)) {{ throw 'Zip Slip detected: ' + $e.FullName }}; if ([string]::IsNullOrEmpty($e.Name)) {{ New-Item -ItemType Directory -Path $target -Force | Out-Null }} else {{ $parent = Split-Path -Parent $target; if (-not (Test-Path $parent)) {{ New-Item -ItemType Directory -Path $parent -Force | Out-Null }}; [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $target, $true) }} }} }} finally {{ $zip.Dispose() }}",
+            zip = tmp_zip.to_string_lossy().replace('\'', "''"),
+            dest = extract_dir.to_string_lossy().replace('\'', "''")
         ),
     ])
     .kill_on_drop(true);
@@ -1444,12 +2022,18 @@ pub async fn download_or_update_ffmpeg(
 
     if let Some(src_ffprobe) = found_ffprobe {
         let target_ffprobe = tools_dir.join("ffprobe.exe");
-        let _ = install_extracted_binary(&src_ffprobe, &target_ffprobe).await;
+        if let Err(e) = install_extracted_binary(&src_ffprobe, &target_ffprobe).await {
+            crate::logger::warn(&format!("Failed to install ffprobe.exe alongside ffmpeg: {}", e));
+            let _ = tokio::fs::remove_dir_all(&extract_dir).await;
+            return Err(format!("Đã cài ffmpeg.exe nhưng lỗi cài ffprobe.exe: {}", e));
+        }
     }
 
     let _ = tokio::fs::remove_dir_all(&extract_dir).await;
 
-    let ver = get_binary_first_line(&target_ffmpeg, "-version", 10)
+    invalidate_verified_tool_cache(true, false);
+
+    let ver = get_binary_first_line(&target_ffmpeg, "-version", 15)
         .await
         .ok_or_else(|| "Đã tải FFmpeg xong nhưng không chạy kiểm tra được ffmpeg.exe".to_string())?;
 
@@ -1457,170 +2041,246 @@ pub async fn download_or_update_ffmpeg(
     Ok(ver)
 }
 
+fn classify_diagnostic_http_response(code: u16) -> (SiteDiagnosticStatus, String) {
+    if code < 400 {
+        (
+            SiteDiagnosticStatus::Ok,
+            format!("Kết nối thông suốt (HTTP {})", code),
+        )
+    } else if matches!(code, 403 | 406 | 418 | 429 | 503) {
+        (
+            SiteDiagnosticStatus::Ok,
+            format!(
+                "Kết nối máy chủ OK (HTTP {} — lớp chống bot/WAF, yt-dlp impersonate sẽ xử lý)",
+                code
+            ),
+        )
+    } else if code == 451 {
+        (
+            SiteDiagnosticStatus::HttpError,
+            "Máy chủ trả về HTTP 451 (giới hạn khu vực/pháp lý)".to_string(),
+        )
+    } else {
+        (
+            SiteDiagnosticStatus::HttpError,
+            format!("Máy chủ trả về HTTP {}", code),
+        )
+    }
+}
+
+fn classify_diagnostic_network_error(raw: &str, has_proxy: bool) -> (SiteDiagnosticStatus, String) {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("proxy")
+        || (has_proxy
+            && (lower.contains("connection refused")
+                || lower.contains("actively refused")
+                || lower.contains("connect error")
+                || lower.contains("reset")))
+    {
+        (
+            SiteDiagnosticStatus::ProxyError,
+            format!("Lỗi kết nối qua Proxy: {}", raw),
+        )
+    } else if lower.contains("dns")
+        || lower.contains("resolve")
+        || lower.contains("no such host")
+        || lower.contains("failed to lookup")
+    {
+        (
+            SiteDiagnosticStatus::DnsBlocked,
+            "Bị chặn DNS (nhà mạng không phân giải tên miền — hãy bật WARP/VPN hoặc nhập Proxy chuyên dụng)".to_string(),
+        )
+    } else {
+        (
+            SiteDiagnosticStatus::SniOrTimeout,
+            format!("Bị ngắt/chặn kết nối TLS/SNI hoặc quá thời gian ({})", raw),
+        )
+    }
+}
+
+fn build_diagnostic_summary(
+    results: &[SiteDiagnosticResult],
+    effective_proxy: Option<&str>,
+) -> String {
+    let total = results.len();
+    let ok_count = results
+        .iter()
+        .filter(|r| r.status == SiteDiagnosticStatus::Ok)
+        .count();
+    let dns_sni_blocked = results
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.status,
+                SiteDiagnosticStatus::DnsBlocked | SiteDiagnosticStatus::SniOrTimeout
+            )
+        })
+        .count();
+    let proxy_err = results
+        .iter()
+        .filter(|r| r.status == SiteDiagnosticStatus::ProxyError)
+        .count();
+    let http_err = results
+        .iter()
+        .filter(|r| r.status == SiteDiagnosticStatus::HttpError)
+        .count();
+
+    if ok_count == total {
+        format!(
+            "Tất cả {}/{} máy chủ nền tảng mở rộng đều thông suốt{}.",
+            ok_count,
+            total,
+            effective_proxy
+                .map(|p| format!(" (qua Proxy {})", p))
+                .unwrap_or_default()
+        )
+    } else if dns_sni_blocked > 0 && effective_proxy.is_none() {
+        format!(
+            "Phát hiện {}/{} máy chủ nền tảng mở rộng bị nhà mạng chặn DNS/SNI. Hãy bật Cloudflare WARP (1.1.1.1) / VPN hoặc nhập Proxy chuyên dụng.",
+            dns_sni_blocked, total
+        )
+    } else if dns_sni_blocked > 0 || proxy_err > 0 {
+        format!(
+            "{}/{} máy chủ nền tảng mở rộng đang bị lỗi kết nối hoặc Proxy không thông. Hãy kiểm tra lại Proxy/WARP.",
+            dns_sni_blocked + proxy_err,
+            total
+        )
+    } else if http_err > 0 {
+        format!(
+            "Đã kết nối được tới cả {}/{} máy chủ nền tảng mở rộng, nhưng {}/{} trang trả về mã HTTP/giới hạn khu vực.",
+            total, total, http_err, total
+        )
+    } else {
+        format!("{}/{} máy chủ nền tảng mở rộng chưa sẵn sàng.", total - ok_count, total)
+    }
+}
+
 pub async fn diagnose_adult_network(settings: &AppSettings) -> NetworkDiagnosticReport {
     let effective_proxy = resolve_effective_proxy(settings, Platform::Chaturbate);
     let system_proxy = detect_system_proxy();
 
-    let mut builder = reqwest::Client::builder()
-        .use_native_tls()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .connect_timeout(std::time::Duration::from_secs(8))
-        .timeout(std::time::Duration::from_secs(10));
-
-    if settings.force_ipv4 {
-        builder = builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    }
-
-    let mut proxy_build_err: Option<String> = None;
-    if let Some(ref p_str) = effective_proxy {
-        match reqwest::Proxy::all(p_str) {
-            Ok(p) => {
-                builder = builder.proxy(p);
-            }
-            Err(e) => {
-                proxy_build_err = Some(format!("Lỗi Proxy '{}': {}", p_str, e));
-            }
-        }
-    }
-
-    let client = builder.build();
     let targets: &[(Platform, &str, &str)] = &[
         (Platform::Chaturbate, "Chaturbate", "https://chaturbate.com/"),
         (Platform::Stripchat, "Stripchat", "https://stripchat.com/"),
         (Platform::BongaCams, "BongaCams", "https://bongacams.com/"),
         (Platform::Cam4, "CAM4", "https://www.cam4.com/"),
         (Platform::CamSoda, "CamSoda", "https://www.camsoda.com/"),
+        (Platform::MyFreeCams, "MyFreeCams", "https://www.myfreecams.com/"),
+        (Platform::SinParty, "SinParty", "https://sinparty.com/"),
     ];
 
-    let mut results = Vec::with_capacity(targets.len());
-    if let Some(err_msg) = proxy_build_err {
-        for &(platform, label, url) in targets {
-            results.push(SiteDiagnosticResult {
-                platform,
-                label: label.to_string(),
-                url: url.to_string(),
-                status: SiteDiagnosticStatus::ProxyError,
-                http_status: None,
-                latency_ms: 0,
-                detail: err_msg.clone(),
-            });
-        }
-    } else if let Err(e) = client {
-        let msg = format!("Không khởi tạo được HTTP client: {}", e);
-        for &(platform, label, url) in targets {
-            results.push(SiteDiagnosticResult {
-                platform,
-                label: label.to_string(),
-                url: url.to_string(),
-                status: SiteDiagnosticStatus::ProxyError,
-                http_status: None,
-                latency_ms: 0,
-                detail: msg.clone(),
-            });
-        }
-    } else if let Ok(http) = client {
-        let futures = targets.iter().map(|&(platform, label, url)| {
-            let c = http.clone();
-            async move {
-                let started = Instant::now();
-                match c.get(url).send().await {
-                    Ok(resp) => {
-                        let ms = started.elapsed().as_millis() as u64;
-                        let code = resp.status().as_u16();
-                        let (status, detail) = if code < 400 || code == 403 || code == 503 {
-                            let note = if code == 403 || code == 503 {
-                                format!(
-                                    "Kết nối máy chủ OK (HTTP {} — lớp chống bot Cloudflare, yt-dlp impersonate sẽ xử lý)",
-                                    code
-                                )
-                            } else {
-                                format!("Kết nối thông suốt (HTTP {})", code)
-                            };
-                            (SiteDiagnosticStatus::Ok, note)
-                        } else {
-                            (
-                                SiteDiagnosticStatus::HttpError,
-                                format!("Máy chủ trả về HTTP {}", code),
-                            )
-                        };
-                        SiteDiagnosticResult {
-                            platform,
-                            label: label.to_string(),
-                            url: url.to_string(),
-                            status,
-                            http_status: Some(code),
-                            latency_ms: ms,
-                            detail,
-                        }
+    let mut client_cache: std::collections::HashMap<Option<String>, Result<reqwest::Client, String>> =
+        std::collections::HashMap::new();
+    let mut target_clients: Vec<(Platform, &str, &str, Option<String>, Result<reqwest::Client, String>)> =
+        Vec::with_capacity(targets.len());
+
+    for &(platform, label, url) in targets {
+        let target_proxy = resolve_effective_proxy(settings, platform);
+        let client_res = client_cache
+            .entry(target_proxy.clone())
+            .or_insert_with(|| {
+                let mut headers = reqwest::header::HeaderMap::new();
+                headers.insert(
+                    reqwest::header::ACCEPT,
+                    reqwest::header::HeaderValue::from_static(
+                        "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+                    ),
+                );
+                headers.insert(
+                    reqwest::header::ACCEPT_LANGUAGE,
+                    reqwest::header::HeaderValue::from_static("en-US,en;q=0.9"),
+                );
+                headers.insert(
+                    reqwest::header::HeaderName::from_static("sec-fetch-dest"),
+                    reqwest::header::HeaderValue::from_static("document"),
+                );
+                headers.insert(
+                    reqwest::header::HeaderName::from_static("sec-fetch-mode"),
+                    reqwest::header::HeaderValue::from_static("navigate"),
+                );
+                headers.insert(
+                    reqwest::header::HeaderName::from_static("sec-fetch-site"),
+                    reqwest::header::HeaderValue::from_static("none"),
+                );
+
+                let mut builder = reqwest::Client::builder()
+                    .use_native_tls()
+                    .default_headers(headers)
+                    .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+                    .connect_timeout(std::time::Duration::from_secs(8))
+                    .timeout(std::time::Duration::from_secs(10));
+
+                if settings.force_ipv4 && !is_ipv6_proxy_url(target_proxy.as_deref()) {
+                    builder = builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+                }
+
+                if let Some(ref p_str) = target_proxy {
+                    let p = reqwest::Proxy::all(p_str)
+                        .map_err(|e| format!("Lỗi Proxy '{}': {}", p_str, e))?;
+                    builder = builder.proxy(p);
+                }
+
+                builder
+                    .build()
+                    .map_err(|e| format!("Không khởi tạo được HTTP client: {}", e))
+            })
+            .clone();
+
+        target_clients.push((platform, label, url, target_proxy, client_res));
+    }
+
+    let futures = target_clients
+        .into_iter()
+        .map(|(platform, label, url, target_proxy, client_res)| async move {
+            let http = match client_res {
+                Ok(c) => c,
+                Err(msg) => {
+                    return SiteDiagnosticResult {
+                        platform,
+                        label: label.to_string(),
+                        url: url.to_string(),
+                        status: SiteDiagnosticStatus::ProxyError,
+                        http_status: None,
+                        latency_ms: 0,
+                        detail: msg,
+                    };
+                }
+            };
+            let started = Instant::now();
+            match http.get(url).send().await {
+                Ok(resp) => {
+                    let ms = started.elapsed().as_millis() as u64;
+                    let code = resp.status().as_u16();
+                    let (status, detail) = classify_diagnostic_http_response(code);
+                    SiteDiagnosticResult {
+                        platform,
+                        label: label.to_string(),
+                        url: url.to_string(),
+                        status,
+                        http_status: Some(code),
+                        latency_ms: ms,
+                        detail,
                     }
-                    Err(e) => {
-                        let ms = started.elapsed().as_millis() as u64;
-                        let raw = e.to_string();
-                        let lower = raw.to_ascii_lowercase();
-                        let (status, detail) = if lower.contains("proxy") {
-                            (
-                                SiteDiagnosticStatus::ProxyError,
-                                format!("Lỗi kết nối qua Proxy: {}", raw),
-                            )
-                        } else if lower.contains("dns")
-                            || lower.contains("resolve")
-                            || lower.contains("no such host")
-                            || lower.contains("failed to lookup")
-                        {
-                            (
-                                SiteDiagnosticStatus::DnsBlocked,
-                                "Bị chặn DNS (nhà mạng không phân giải tên miền — hãy bật WARP/VPN hoặc nhập Proxy 18+)".to_string(),
-                            )
-                        } else {
-                            (
-                                SiteDiagnosticStatus::SniOrTimeout,
-                                format!("Bị ngắt/chặn kết nối TLS/SNI hoặc quá thời gian ({})", raw),
-                            )
-                        };
-                        SiteDiagnosticResult {
-                            platform,
-                            label: label.to_string(),
-                            url: url.to_string(),
-                            status,
-                            http_status: None,
-                            latency_ms: ms,
-                            detail,
-                        }
+                }
+                Err(e) => {
+                    let ms = started.elapsed().as_millis() as u64;
+                    let raw = e.to_string();
+                    let (status, detail) =
+                        classify_diagnostic_network_error(&raw, target_proxy.is_some());
+                    SiteDiagnosticResult {
+                        platform,
+                        label: label.to_string(),
+                        url: url.to_string(),
+                        status,
+                        http_status: None,
+                        latency_ms: ms,
+                        detail,
                     }
                 }
             }
         });
-        results = futures_util::future::join_all(futures).await;
-    }
-
-    let ok_count = results
-        .iter()
-        .filter(|r| r.status == SiteDiagnosticStatus::Ok)
-        .count();
-    let blocked_count = results.len() - ok_count;
-    let summary = if blocked_count == 0 {
-        format!(
-            "Tất cả {}/{} nền tảng 18+ đều thông suốt{}.",
-            ok_count,
-            results.len(),
-            effective_proxy
-                .as_deref()
-                .map(|p| format!(" (qua Proxy {})", p))
-                .unwrap_or_default()
-        )
-    } else if effective_proxy.is_some() {
-        format!(
-            "{}/{} nền tảng 18+ đang bị lỗi kết nối hoặc Proxy không thông. Hãy kiểm tra lại Proxy/WARP.",
-            blocked_count,
-            results.len()
-        )
-    } else {
-        format!(
-            "Phát hiện {}/{} nền tảng 18+ bị nhà mạng chặn DNS/SNI. Hãy bật Cloudflare WARP (1.1.1.1) / VPN hoặc nhập Proxy 18+.",
-            blocked_count,
-            results.len()
-        )
-    };
+    let results = futures_util::future::join_all(futures).await;
+    let summary = build_diagnostic_summary(&results, effective_proxy.as_deref());
 
     let mut diag_details = String::new();
     for r in &results {
@@ -1634,15 +2294,36 @@ pub async fn diagnose_adult_network(settings: &AppSettings) -> NetworkDiagnostic
             r.detail
         ));
     }
-    crate::activity_log::record(
-        crate::activity_log::ActivityLogInput::new(
-            crate::activity_log::LogLevel::Info,
-            crate::activity_log::LogCategory::System,
-            "network_diagnostic",
-            format!("Chẩn đoán mạng: {}", summary),
+    let has_dns_or_sni_block = results.iter().any(|r| {
+        matches!(
+            r.status,
+            SiteDiagnosticStatus::DnsBlocked | SiteDiagnosticStatus::SniOrTimeout
         )
-        .details(diag_details),
-    );
+    });
+    let has_other_failure = results.iter().any(|r| {
+        matches!(
+            r.status,
+            SiteDiagnosticStatus::ProxyError | SiteDiagnosticStatus::HttpError
+        )
+    });
+    let (diag_level, diag_code) = if has_dns_or_sni_block {
+        (crate::activity_log::LogLevel::Warn, Some("NETWORK_DNS_BLOCKED"))
+    } else if has_other_failure {
+        (crate::activity_log::LogLevel::Warn, Some("NETWORK_DIAGNOSTIC_WARN"))
+    } else {
+        (crate::activity_log::LogLevel::Info, None)
+    };
+    let mut diag_input = crate::activity_log::ActivityLogInput::new(
+        diag_level,
+        crate::activity_log::LogCategory::System,
+        "network_diagnostic",
+        format!("Chẩn đoán mạng: {}", summary),
+    )
+    .details(diag_details);
+    if let Some(code) = diag_code {
+        diag_input = diag_input.error_code(code);
+    }
+    crate::activity_log::record(diag_input);
 
     NetworkDiagnosticReport {
         checked_at: Utc::now().to_rfc3339(),
@@ -1965,5 +2646,169 @@ mod tests {
         assert!(!is_completed_video_file(Path::new("stream_p1.partial")));
         assert!(!is_completed_video_file(Path::new(".hidden.mp4")));
         assert!(!is_completed_video_file(Path::new("notes.txt")));
+    }
+
+    #[test]
+    fn diagnostic_http_406_418_429_are_reachable_and_summary_does_not_blame_dns() {
+        let (st406, d406) = classify_diagnostic_http_response(406);
+        assert_eq!(st406, SiteDiagnosticStatus::Ok);
+        assert!(d406.contains("406"));
+
+        let (st418, _) = classify_diagnostic_http_response(418);
+        assert_eq!(st418, SiteDiagnosticStatus::Ok);
+
+        let (st429, _) = classify_diagnostic_http_response(429);
+        assert_eq!(st429, SiteDiagnosticStatus::Ok);
+
+        let (st451, d451) = classify_diagnostic_http_response(451);
+        assert_eq!(st451, SiteDiagnosticStatus::HttpError);
+        assert!(d451.contains("451"));
+
+        let results = vec![
+            SiteDiagnosticResult {
+                platform: Platform::Chaturbate,
+                label: "Chaturbate".into(),
+                url: "https://chaturbate.com/".into(),
+                status: SiteDiagnosticStatus::Ok,
+                http_status: Some(200),
+                latency_ms: 100,
+                detail: "ok".into(),
+            },
+            SiteDiagnosticResult {
+                platform: Platform::Stripchat,
+                label: "Stripchat".into(),
+                url: "https://stripchat.com/".into(),
+                status: SiteDiagnosticStatus::HttpError,
+                http_status: Some(451),
+                latency_ms: 120,
+                detail: "451".into(),
+            },
+        ];
+        let summary = build_diagnostic_summary(&results, None);
+        assert!(
+            !summary.contains("DNS/SNI"),
+            "HTTP-only error must not claim DNS/SNI block: {}",
+            summary
+        );
+    }
+
+    #[test]
+    fn mount_match_normalization_handles_forward_slashes_and_unc_prefix() {
+        assert_eq!(normalize_path_for_mount_match("D:/Videos/Stream"), "d:\\videos\\stream");
+        assert_eq!(normalize_path_for_mount_match("\\\\?\\D:\\Videos"), "d:\\videos");
+    }
+
+    #[test]
+    fn parse_ffmpeg_short_version_handles_release_n_prefix_and_git_builds() {
+        assert_eq!(
+            parse_ffmpeg_short_version(
+                "ffmpeg version 7.1.1-essentials_build-www.gyan.dev Copyright (c) 2000-2025"
+            ),
+            Some("7.1.1".to_string())
+        );
+        assert_eq!(
+            parse_ffmpeg_short_version("ffmpeg version 8.0-essentials_build-www.gyan.dev"),
+            Some("8.0".to_string())
+        );
+        assert_eq!(
+            parse_ffmpeg_short_version("ffmpeg version n7.1-12-gabcdef1234-20250101"),
+            Some("7.1".to_string())
+        );
+        assert_eq!(
+            parse_ffmpeg_short_version("ffmpeg version 2025-12-01-git-1234abcd-essentials_build"),
+            Some("2025-12-01".to_string())
+        );
+        assert_eq!(parse_ffmpeg_short_version("not ffmpeg output"), None);
+    }
+
+    #[test]
+    fn compare_tool_versions_handles_ytdlp_ffmpeg_and_rejects_git_dates() {
+        assert_eq!(
+            compare_tool_versions("2026.12.12", "2026.12.25"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_tool_versions("2026.01.09", "2026.01.10"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_tool_versions("2026.12.12", "2026.12.12.1"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(compare_tool_versions("7.1", "7.1.0"), Some(Ordering::Equal));
+        assert_eq!(compare_tool_versions("7.1", "7.1.1"), Some(Ordering::Less));
+        assert_eq!(
+            compare_tool_versions("8.0.1", "7.1.1"),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(compare_tool_versions("2025-12-01", "8.0.1"), None);
+        assert_eq!(compare_tool_versions("n7.1-12-gabc", "8.0.1"), None);
+    }
+
+    #[test]
+    fn is_app_managed_tool_checks_path_and_override() {
+        let app_data = PathBuf::from(r"C:\Users\ASUS\AppData\Roaming\com.streamvault.desktop");
+        let managed = app_data.join("tools").join("yt-dlp.exe");
+        assert!(is_app_managed_tool(
+            Some(&managed),
+            None,
+            &app_data,
+            "yt-dlp.exe"
+        ));
+        assert!(!is_app_managed_tool(
+            Some(&managed),
+            Some(r"C:\Users\ASUS\AppData\Roaming\com.streamvault.desktop\tools\yt-dlp.exe"),
+            &app_data,
+            "yt-dlp.exe"
+        ));
+        let external = PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe");
+        assert!(!is_app_managed_tool(
+            Some(&external),
+            None,
+            &app_data,
+            "ffmpeg.exe"
+        ));
+        assert!(!is_app_managed_tool(None, None, &app_data, "yt-dlp.exe"));
+        #[cfg(windows)]
+        {
+            let unc_lower = PathBuf::from(
+                r"\\?\c:/users/asus/appdata/roaming/com.streamvault.desktop/tools/ffmpeg.exe",
+            );
+            assert!(is_app_managed_tool(
+                Some(&unc_lower),
+                None,
+                &app_data,
+                "ffmpeg.exe"
+            ));
+        }
+    }
+
+    #[test]
+    fn parse_standalone_sha256_and_release_tag_work() {
+        let hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        assert_eq!(parse_standalone_sha256(hash), Some(hash.to_string()));
+        assert_eq!(
+            parse_standalone_sha256(&format!("{} *ffmpeg-release-essentials.zip", hash.to_uppercase())),
+            Some(hash.to_string())
+        );
+        assert_eq!(parse_standalone_sha256("invalid"), None);
+        assert_eq!(
+            extract_release_tag_from_location("https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.25"),
+            Some("2026.12.25".to_string())
+        );
+        assert_eq!(
+            extract_release_tag_from_location("/yt-dlp/yt-dlp/releases/tag/2026.12.25?ref=abc"),
+            Some("2026.12.25".to_string())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_object_layout_and_handle_init() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(win_job::extended_limit_size(), 144);
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(win_job::extended_limit_size(), 112);
+        assert!(win_job::get_app_job_handle().is_some());
     }
 }

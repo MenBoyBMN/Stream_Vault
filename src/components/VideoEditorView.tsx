@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   ArrowDown,
@@ -38,6 +39,23 @@ import {
 import { api } from "../lib/api";
 import { formatBytes, formatDuration } from "../lib/format";
 import { ExportQueueDrawer } from "./editor/ExportQueueDrawer";
+import { HotkeyModal } from "./editor/HotkeyModal";
+import {
+  formatHotkeyBadge,
+  isLayoutHotkeyAction,
+  loadEditorHotkeys,
+  normalizeKeyFromEvent,
+  resetEditorHotkeys,
+  saveEditorHotkeys,
+  type EditorHotkeyAction,
+  type EditorHotkeyMap,
+} from "./editor/hotkeys";
+import {
+  SvExpandStageIcon,
+  SvKeyboardIcon,
+  SvPanelLeftIcon,
+  SvPanelRightIcon,
+} from "./icons/StreamVaultIcons";
 import { LibraryPickerModal } from "./editor/LibraryPickerModal";
 import { SmartCutPanel } from "./editor/SmartCutPanel";
 import { StoryboardModal } from "./editor/StoryboardModal";
@@ -75,6 +93,7 @@ import type {
   ExportQuality,
   OverlayPosition,
   RecordingEntry,
+  SessionBookmark,
   SmartCutOptions,
   SmartCutPresetId,
   TrimSegment,
@@ -155,12 +174,26 @@ interface VideoEditorViewProps {
   saveDir: string;
   discreetMode: boolean;
   ffmpegAvailable: boolean;
+  cloudSyncEnabled?: boolean;
+  cloudSyncAutoUpload?: boolean;
   pendingHandoff: { recording: RecordingEntry; seq: number } | null;
   onConsumeHandoff: () => void;
   onGoToLibrary: () => void;
   exportQueue: EditorExportQueueJob[];
   onQueueUpdated: (jobs: EditorExportQueueJob[]) => void;
   onViewJobLogs?: (jobId: string) => void;
+  onUploadExportJobToDrive?: (job: EditorExportQueueJob) => void;
+}
+
+const MP4_SAFE_VCODECS = new Set(["h264", "hevc", "h265", "av1"]);
+const MP4_SAFE_ACODECS = new Set(["aac", "mp3"]);
+
+function isMp4SafeVcodec(codec: string | null | undefined): boolean {
+  return !!codec && MP4_SAFE_VCODECS.has(codec.toLowerCase());
+}
+
+function isMp4SafeAcodec(codec: string | null | undefined): boolean {
+  return !!codec && MP4_SAFE_ACODECS.has(codec.toLowerCase());
 }
 
 export const VideoEditorView = memo(function VideoEditorView({
@@ -170,12 +203,15 @@ export const VideoEditorView = memo(function VideoEditorView({
   saveDir,
   discreetMode,
   ffmpegAvailable,
+  cloudSyncEnabled = false,
+  cloudSyncAutoUpload = false,
   pendingHandoff,
   onConsumeHandoff,
   onGoToLibrary,
   exportQueue,
   onQueueUpdated,
   onViewJobLogs,
+  onUploadExportJobToDrive,
 }: VideoEditorViewProps) {
   const [clips, setClips] = useState<EditorClipState[]>([]);
   const [activeClipUid, setActiveClipUid] = useState<string | null>(null);
@@ -252,11 +288,93 @@ export const VideoEditorView = memo(function VideoEditorView({
 
   // Smart Cut & Storyboard state
   const [smartCutPreset, setSmartCutPreset] = useState<SmartCutPresetId | "custom">("safe");
+  const [clipBookmarks, setClipBookmarks] = useState<SessionBookmark[]>([]);
+  const [segStartDraft, setSegStartDraft] = useState<string>("");
+  const [segEndDraft, setSegEndDraft] = useState<string>("");
+  const [editingSegField, setEditingSegField] = useState<"start" | "end" | null>(null);
   const [smartCutOptions, setSmartCutOptions] = useState<SmartCutOptions>(
     () => ({ ...SMART_CUT_PRESETS.safe.options })
   );
   const [storyboardOpen, setStoryboardOpen] = useState(false);
   const [batchScanning, setBatchScanning] = useState(false);
+
+  // Collapsible side panels & editor-scoped customizable hotkeys
+  const [leftPanelOpen, setLeftPanelOpen] = useState(true);
+  const [rightPanelOpen, setRightPanelOpen] = useState(true);
+  const prevPanelsBeforeFocusRef = useRef<{ left: boolean; right: boolean } | null>(null);
+  const [hotkeys, setHotkeys] = useState<EditorHotkeyMap>(() => loadEditorHotkeys());
+  const [hotkeyModalOpen, setHotkeyModalOpen] = useState(false);
+  const [hotkeyHud, setHotkeyHud] = useState<string | null>(null);
+  const hudTimerRef = useRef<number | null>(null);
+
+  const flashHotkeyHud = useCallback((text: string) => {
+    setHotkeyHud(text);
+    if (hudTimerRef.current !== null) {
+      window.clearTimeout(hudTimerRef.current);
+    }
+    hudTimerRef.current = window.setTimeout(() => {
+      setHotkeyHud(null);
+      hudTimerRef.current = null;
+    }, 900);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (hudTimerRef.current !== null) {
+        window.clearTimeout(hudTimerRef.current);
+      }
+    };
+  }, []);
+
+  const toggleLeftPanel = useCallback(() => {
+    setLeftPanelOpen((curr) => {
+      prevPanelsBeforeFocusRef.current = null;
+      flashHotkeyHud(
+        `${formatHotkeyBadge(hotkeys.toggleLeftPanel)} · ${!curr ? "Hiện Kho Clip" : "Ẩn Kho Clip"}`
+      );
+      return !curr;
+    });
+  }, [flashHotkeyHud, hotkeys.toggleLeftPanel]);
+
+  const toggleRightPanel = useCallback(() => {
+    setRightPanelOpen((curr) => {
+      prevPanelsBeforeFocusRef.current = null;
+      flashHotkeyHud(
+        `${formatHotkeyBadge(hotkeys.toggleRightPanel)} · ${!curr ? "Hiện Công cụ" : "Ẩn Công cụ"}`
+      );
+      return !curr;
+    });
+  }, [flashHotkeyHud, hotkeys.toggleRightPanel]);
+
+  const toggleFocusVideo = useCallback(() => {
+    const bothClosed = !leftPanelOpen && !rightPanelOpen;
+    if (!bothClosed) {
+      prevPanelsBeforeFocusRef.current = { left: leftPanelOpen, right: rightPanelOpen };
+      setLeftPanelOpen(false);
+      setRightPanelOpen(false);
+      flashHotkeyHud(`${formatHotkeyBadge(hotkeys.toggleFocusVideo)} · Mở rộng video chính`);
+    } else {
+      const prev = prevPanelsBeforeFocusRef.current ?? { left: true, right: true };
+      setLeftPanelOpen(prev.left);
+      setRightPanelOpen(prev.right);
+      flashHotkeyHud(`${formatHotkeyBadge(hotkeys.toggleFocusVideo)} · Hiện lại 2 khung bên`);
+    }
+  }, [leftPanelOpen, rightPanelOpen, flashHotkeyHud, hotkeys.toggleFocusVideo]);
+
+  const handleUpdateHotkey = useCallback(
+    (action: EditorHotkeyAction, key: string) => {
+      setHotkeys((prev) => {
+        const next = { ...prev, [action]: key };
+        saveEditorHotkeys(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleResetHotkeys = useCallback(() => {
+    setHotkeys(resetEditorHotkeys());
+  }, []);
 
   // Right-click context menu
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -416,6 +534,43 @@ export const VideoEditorView = memo(function VideoEditorView({
     [clips, activeClipUid]
   );
 
+  useEffect(() => {
+    let active = true;
+    const recId = activeClip?.recordingId ?? null;
+    if (!recId) {
+      setClipBookmarks([]);
+      return;
+    }
+    api
+      .listSessionBookmarks(null, recId)
+      .then((items) => {
+        if (active) setClipBookmarks(items);
+      })
+      .catch(() => {
+        if (active) setClipBookmarks([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeClip?.recordingId]);
+
+  useEffect(() => {
+    let active = true;
+    const unlistenPromise = api.onBossKeyTriggered(({ hidden }) => {
+      if (!active || !hidden) return;
+      setPlaying(false);
+      setPreviewMuted(true);
+      if (videoRef.current) {
+        videoRef.current.pause();
+        videoRef.current.muted = true;
+      }
+    });
+    return () => {
+      active = false;
+      unlistenPromise.then((u) => u()).catch(() => {});
+    };
+  }, []);
+
   const activeSegments = useMemo(
     () => activeClip?.segments ?? [],
     [activeClip]
@@ -439,8 +594,8 @@ export const VideoEditorView = memo(function VideoEditorView({
   skipGapsRef.current = skipDeletedGaps;
 
   const postRotateSize = useMemo(() => {
-    const w = activeClip?.width ?? 1280;
-    const h = activeClip?.height ?? 720;
+    const w = activeClip?.displayWidth || activeClip?.width || 1280;
+    const h = activeClip?.displayHeight || activeClip?.height || 720;
     return rotateDeg % 180 === 90 ? { w: h, h: w } : { w, h };
   }, [activeClip, rotateDeg]);
 
@@ -572,15 +727,30 @@ export const VideoEditorView = memo(function VideoEditorView({
     []
   );
 
+  // Isolate playback error reset to media source changes so volume/speed tweaks don't clear errors.
   useEffect(() => {
     pendingSeekRef.current = null;
     setVideoPlaybackError(false);
+  }, [activeMediaToken]);
+
+  useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
     el.playbackRate = clamp(previewSpeed, 0.25, 16);
     el.volume = clamp(volume, 0, 1);
     el.muted = previewMuted || muted || previewSpeed > 4;
   }, [previewSpeed, volume, muted, previewMuted, activeMediaToken]);
+
+  // Keep Inspector segment time drafts synced when not actively typing.
+  useEffect(() => {
+    if (!activeSegment) return;
+    if (editingSegField !== "start") {
+      setSegStartDraft(activeSegment.startSecs.toFixed(1));
+    }
+    if (editingSegField !== "end") {
+      setSegEndDraft(activeSegment.endSecs.toFixed(1));
+    }
+  }, [activeSegment, editingSegField]);
 
   // Reset playhead visual when switching clips
   const activeClipId = activeClip?.uid ?? null;
@@ -835,7 +1005,9 @@ export const VideoEditorView = memo(function VideoEditorView({
       if (!activeClip) return;
       const seg = activeClip.segments[idx];
       if (!seg) return;
-      const nextStart = clamp(t, 0, seg.endSecs - 0.1);
+      const prevSeg = activeClip.segments[idx - 1];
+      const minBound = prevSeg ? prevSeg.endSecs : 0;
+      const nextStart = clamp(t, minBound, seg.endSecs - 0.1);
       setEditorError(null);
       updateActiveSegments((segs) =>
         segs.map((s, i) => (i === idx ? { ...s, startSecs: nextStart } : s))
@@ -850,7 +1022,9 @@ export const VideoEditorView = memo(function VideoEditorView({
       if (!activeClip) return;
       const seg = activeClip.segments[idx];
       if (!seg) return;
-      const nextEnd = clamp(t, seg.startSecs + 0.1, activeClip.durationSecs);
+      const nextSeg = activeClip.segments[idx + 1];
+      const maxBound = nextSeg ? nextSeg.startSecs : activeClip.durationSecs;
+      const nextEnd = clamp(t, seg.startSecs + 0.1, maxBound);
       setEditorError(null);
       updateActiveSegments((segs) =>
         segs.map((s, i) => (i === idx ? { ...s, endSecs: nextEnd } : s))
@@ -941,10 +1115,11 @@ export const VideoEditorView = memo(function VideoEditorView({
     [activeClip, seekTo]
   );
 
-  // Keyboard shortcuts (Space, S/C split, Delete, J/K/L shuttle, Q/W trim, I/O mark, [/] jump, Ctrl+Z/Y)
+  // Customizable editor-scoped keyboard shortcuts (ONLY active when isActive === true)
   useEffect(() => {
     const PREVIEW_SHUTTLE = [1, 2, 4, 8, 16];
     const onKeyDown = (e: KeyboardEvent) => {
+      if (!isActive || hotkeyModalOpen) return;
       if (libraryPickerOpen || storyboardOpen) {
         if (e.key === "Escape") {
           setLibraryPickerOpen(false);
@@ -952,117 +1127,157 @@ export const VideoEditorView = memo(function VideoEditorView({
         }
         return;
       }
-      if (!activeClip) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      if (
-        !timelineTrackRef.current ||
-        timelineTrackRef.current.offsetParent === null
-      ) {
-        return;
-      }
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+        if (!activeClip) return;
         e.preventDefault();
         if (e.shiftKey) handleRedo();
         else handleUndo();
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+        if (!activeClip) return;
         e.preventDefault();
         handleRedo();
         return;
       }
 
-      const key = e.key.toLowerCase();
-      if (e.code === "Space") {
-        e.preventDefault();
-        togglePlay();
-      } else if (key === "l" && !e.ctrlKey && !e.metaKey) {
-        e.preventDefault();
-        const el = videoRef.current;
-        if (!el) return;
-        if (el.paused) {
-          setPreviewSpeed(1);
-          el.play().catch(() => {});
-        } else {
-          setPreviewSpeed((curr) => {
-            const idx = PREVIEW_SHUTTLE.findIndex((s) => s >= curr);
-            const next = idx < 0 ? 1 : PREVIEW_SHUTTLE[Math.min(PREVIEW_SHUTTLE.length - 1, idx + 1)];
-            return next;
-          });
-        }
-      } else if (key === "k" && !e.ctrlKey && !e.metaKey) {
-        e.preventDefault();
-        const el = videoRef.current;
-        if (el && !el.paused) {
-          el.pause();
-        } else {
-          setPreviewSpeed(1);
-        }
-      } else if (key === "j" && !e.ctrlKey && !e.metaKey) {
-        e.preventDefault();
-        const el = videoRef.current;
-        if (el && !el.paused && previewSpeed > 1) {
-          setPreviewSpeed((curr) => {
-            const idx = PREVIEW_SHUTTLE.findIndex((s) => s >= curr);
-            return idx > 0 ? PREVIEW_SHUTTLE[idx - 1] : 1;
-          });
-        } else {
-          seekTo(currentTimeRef.current - 3);
-        }
-      } else if (key === "q" && !e.ctrlKey && !e.metaKey) {
-        e.preventDefault();
-        trimSegmentStartAtTime(safeSegIdx, currentTimeRef.current);
-      } else if (key === "w" && !e.ctrlKey && !e.metaKey) {
-        e.preventDefault();
-        trimSegmentEndAtTime(safeSegIdx, currentTimeRef.current);
-      } else if (key === "i" && !e.ctrlKey && !e.metaKey) {
-        e.preventDefault();
-        setMarkInSecs(currentTimeRef.current);
-      } else if (key === "o" && !e.ctrlKey && !e.metaKey) {
-        e.preventDefault();
-        setMarkOutSecs(currentTimeRef.current);
-      } else if (e.key === "[" && !e.ctrlKey && !e.metaKey) {
-        e.preventDefault();
-        handleJumpBoundary(-1);
-      } else if (e.key === "]" && !e.ctrlKey && !e.metaKey) {
-        e.preventDefault();
-        handleJumpBoundary(1);
-      } else if (e.key === "Escape") {
+      if (e.key === "Escape") {
         if (markInSecs !== null || markOutSecs !== null) {
           setMarkInSecs(null);
           setMarkOutSecs(null);
         }
-      } else if ((key === "s" || key === "c") && !e.ctrlKey && !e.metaKey) {
-        e.preventDefault();
-        splitAtTime(currentTimeRef.current);
-      } else if (e.key === "Delete" || e.key === "Backspace") {
-        e.preventDefault();
-        deleteSegmentAtIndex(safeSegIdx);
-      } else if (e.key === "ArrowLeft") {
-        e.preventDefault();
-        seekTo(currentTimeRef.current - (e.shiftKey ? 5 : 1));
-      } else if (e.key === "ArrowRight") {
-        e.preventDefault();
-        seekTo(currentTimeRef.current + (e.shiftKey ? 5 : 1));
-      } else if (e.key === "," && !e.ctrlKey && !e.metaKey) {
-        e.preventDefault();
-        if (videoRef.current && !videoRef.current.paused) {
-          videoRef.current.pause();
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      const pressed = normalizeKeyFromEvent(e);
+      const matched = (Object.entries(hotkeys) as [EditorHotkeyAction, string][]).find(
+        ([, binding]) => binding === pressed
+      );
+      if (!matched) {
+        if (e.key === "Backspace" && activeClip) {
+          e.preventDefault();
+          deleteSegmentAtIndex(safeSegIdx);
         }
-        seekTo(currentTimeRef.current - 1 / 30);
-      } else if (e.key === "." && !e.ctrlKey && !e.metaKey) {
-        e.preventDefault();
-        if (videoRef.current && !videoRef.current.paused) {
-          videoRef.current.pause();
+        return;
+      }
+
+      const action = matched[0];
+      if (!activeClip && !isLayoutHotkeyAction(action)) return;
+
+      e.preventDefault();
+      const badge = formatHotkeyBadge(pressed);
+
+      switch (action) {
+        case "toggleLeftPanel":
+          toggleLeftPanel();
+          break;
+        case "toggleRightPanel":
+          toggleRightPanel();
+          break;
+        case "toggleFocusVideo":
+          toggleFocusVideo();
+          break;
+        case "playPause":
+          togglePlay();
+          break;
+        case "shuttleForward": {
+          const el = videoRef.current;
+          if (!el) return;
+          if (el.paused) {
+            setPreviewSpeed(1);
+            togglePlay();
+          } else {
+            setPreviewSpeed((curr) => {
+              const idx = PREVIEW_SHUTTLE.findIndex((s) => s >= curr);
+              return idx < 0
+                ? 1
+                : PREVIEW_SHUTTLE[Math.min(PREVIEW_SHUTTLE.length - 1, idx + 1)];
+            });
+          }
+          break;
         }
-        seekTo(currentTimeRef.current + 1 / 30);
+        case "shuttlePause": {
+          const el = videoRef.current;
+          if (el && !el.paused) {
+            el.pause();
+          } else {
+            setPreviewSpeed(1);
+          }
+          break;
+        }
+        case "shuttleBack": {
+          const el = videoRef.current;
+          if (el && !el.paused && previewSpeed > 1) {
+            setPreviewSpeed((curr) => {
+              const idx = PREVIEW_SHUTTLE.findIndex((s) => s >= curr);
+              return idx > 0 ? PREVIEW_SHUTTLE[idx - 1] : 1;
+            });
+          } else {
+            seekTo(currentTimeRef.current - 3);
+          }
+          break;
+        }
+        case "trimStart":
+          trimSegmentStartAtTime(safeSegIdx, currentTimeRef.current);
+          flashHotkeyHud(`${badge} · Cắt đầu đoạn`);
+          break;
+        case "trimEnd":
+          trimSegmentEndAtTime(safeSegIdx, currentTimeRef.current);
+          flashHotkeyHud(`${badge} · Cắt cuối đoạn`);
+          break;
+        case "markIn":
+          setMarkInSecs(currentTimeRef.current);
+          flashHotkeyHud(`${badge} · Điểm vào`);
+          break;
+        case "markOut":
+          setMarkOutSecs(currentTimeRef.current);
+          flashHotkeyHud(`${badge} · Điểm ra`);
+          break;
+        case "prevBoundary":
+          handleJumpBoundary(-1);
+          break;
+        case "nextBoundary":
+          handleJumpBoundary(1);
+          break;
+        case "split":
+          splitAtTime(currentTimeRef.current);
+          flashHotkeyHud(`${badge} · Tách đoạn`);
+          break;
+        case "deleteSegment":
+          deleteSegmentAtIndex(safeSegIdx);
+          flashHotkeyHud(`${badge} · Xóa đoạn`);
+          break;
+        case "stepBack":
+          seekTo(currentTimeRef.current - (e.shiftKey ? 5 : 1));
+          break;
+        case "stepForward":
+          seekTo(currentTimeRef.current + (e.shiftKey ? 5 : 1));
+          break;
+        case "frameBack":
+          if (videoRef.current && !videoRef.current.paused) {
+            videoRef.current.pause();
+          }
+          seekTo(currentTimeRef.current - 1 / (activeClip?.fps || 30));
+          break;
+        case "frameForward":
+          if (videoRef.current && !videoRef.current.paused) {
+            videoRef.current.pause();
+          }
+          seekTo(currentTimeRef.current + 1 / (activeClip?.fps || 30));
+          break;
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    isActive,
+    hotkeyModalOpen,
+    hotkeys,
     activeClip,
     libraryPickerOpen,
     storyboardOpen,
@@ -1071,6 +1286,10 @@ export const VideoEditorView = memo(function VideoEditorView({
     markInSecs,
     markOutSecs,
     togglePlay,
+    toggleLeftPanel,
+    toggleRightPanel,
+    toggleFocusVideo,
+    flashHotkeyHud,
     splitAtTime,
     trimSegmentStartAtTime,
     trimSegmentEndAtTime,
@@ -1105,6 +1324,8 @@ export const VideoEditorView = memo(function VideoEditorView({
         durationSecs: info.durationSecs,
         width: info.width,
         height: info.height,
+        displayWidth: info.displayWidth || info.width,
+        displayHeight: info.displayHeight || info.height,
         fps: info.fps,
         hasAudio: info.hasAudio,
         vcodec: info.vcodec,
@@ -1405,22 +1626,19 @@ export const VideoEditorView = memo(function VideoEditorView({
       el.pause();
     }
 
-    if (kind === "start" || kind === "end") {
-      const initialSnapshot = activeClip.segments.map((s) => ({ ...s }));
-      const targetUid = activeClip.uid;
-      setClips((prev) =>
-        prev.map((c) =>
-          c.uid === targetUid
-            ? {
-                ...c,
-                historyPast: [...c.historyPast.slice(-24), initialSnapshot],
-                historyFuture: [],
-              }
-            : c
-        )
-      );
-    }
-
+    // Only push drag undo history when the segment actually moved on mouseup.
+    const initialSnapshot =
+      kind === "start" || kind === "end"
+        ? activeClip.segments.map((s) => ({ ...s }))
+        : null;
+    const initSeg =
+      kind === "start" || kind === "end" ? activeClip.segments[segIdx] : null;
+    const prevBound = segIdx > 0 ? activeClip.segments[segIdx - 1].endSecs : 0;
+    const nextBound =
+      segIdx < activeClip.segments.length - 1
+        ? activeClip.segments[segIdx + 1].startSecs
+        : dur;
+    let movedDuringDrag = false;
     let latestT: number | null = null;
     let raf = 0;
 
@@ -1439,6 +1657,10 @@ export const VideoEditorView = memo(function VideoEditorView({
         paintPlayheadDom(t, dur);
         requestSmoothSeek(t);
       } else if (kind === "start") {
+        const clampedStart = clamp(t, prevBound, (initSeg?.endSecs ?? dur) - 0.1);
+        if (initSeg && Math.abs(clampedStart - initSeg.startSecs) > 0.01) {
+          movedDuringDrag = true;
+        }
         setClips((prev) =>
           prev.map((c) => {
             if (c.uid !== activeClip.uid) return c;
@@ -1446,15 +1668,19 @@ export const VideoEditorView = memo(function VideoEditorView({
               ...c,
               segments: c.segments.map((s, i) =>
                 i === segIdx
-                  ? { ...s, startSecs: clamp(t, 0, s.endSecs - 0.1) }
+                  ? { ...s, startSecs: clamp(t, prevBound, s.endSecs - 0.1) }
                   : s
               ),
             };
           })
         );
-        paintPlayheadDom(t, dur);
-        requestSmoothSeek(t);
+        paintPlayheadDom(clampedStart, dur);
+        requestSmoothSeek(clampedStart);
       } else if (kind === "end") {
+        const clampedEnd = clamp(t, (initSeg?.startSecs ?? 0) + 0.1, nextBound);
+        if (initSeg && Math.abs(clampedEnd - initSeg.endSecs) > 0.01) {
+          movedDuringDrag = true;
+        }
         setClips((prev) =>
           prev.map((c) => {
             if (c.uid !== activeClip.uid) return c;
@@ -1462,14 +1688,14 @@ export const VideoEditorView = memo(function VideoEditorView({
               ...c,
               segments: c.segments.map((s, i) =>
                 i === segIdx
-                  ? { ...s, endSecs: clamp(t, s.startSecs + 0.1, dur) }
+                  ? { ...s, endSecs: clamp(t, s.startSecs + 0.1, nextBound) }
                   : s
               ),
             };
           })
         );
-        paintPlayheadDom(t, dur);
-        requestSmoothSeek(t);
+        paintPlayheadDom(clampedEnd, dur);
+        requestSmoothSeek(clampedEnd);
       }
     };
 
@@ -1505,6 +1731,20 @@ export const VideoEditorView = memo(function VideoEditorView({
       } else {
         if (latestT !== null) {
           apply();
+        }
+        if (movedDuringDrag && initialSnapshot) {
+          const targetUid = activeClip.uid;
+          setClips((prev) =>
+            prev.map((c) =>
+              c.uid === targetUid
+                ? {
+                    ...c,
+                    historyPast: [...c.historyPast.slice(-24), initialSnapshot],
+                    historyFuture: [],
+                  }
+                : c
+            )
+          );
         }
         setInspectorTime(currentTimeRef.current);
       }
@@ -1866,8 +2106,15 @@ export const VideoEditorView = memo(function VideoEditorView({
   const totalSegmentsCount = clips.reduce((a, c) => a + c.segments.length, 0);
 
   const allSameFormat = useMemo(() => {
-    if (clips.length <= 1) return true;
+    if (clips.length === 0) return false;
     const f = clips[0];
+    const allSafeCodecs = clips.every(
+      (c) =>
+        isMp4SafeVcodec(c.vcodec) &&
+        (!c.hasAudio || isMp4SafeAcodec(c.acodec))
+    );
+    if (!allSafeCodecs) return false;
+    if (clips.length === 1) return true;
     return clips.every(
       (c) =>
         c.width === f.width &&
@@ -2091,63 +2338,84 @@ export const VideoEditorView = memo(function VideoEditorView({
   return (
     <div className="flex-1 min-h-0 flex flex-col gap-2.5 select-none">
       {/* 1. TOP NLE WORKSTATION HEADER BAR */}
-      <div className="shrink-0 rounded-xl sv-card px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="w-8 h-8 rounded-lg bg-teal-500/15 border border-teal-500/30 flex items-center justify-center shrink-0">
-            <Scissors className="w-4 h-4 text-teal-400" />
-          </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              <h1 className="text-sm font-semibold text-zinc-100 tracking-tight">
-                Video Studio
-              </h1>
-              {clips.length > 0 && (
-                <span className="text-[11px] font-mono tabular-nums px-2 py-0.5 rounded-md bg-white/[0.05] border border-white/[0.08] text-zinc-300">
-                  {clips.length} clip • ~{formatDuration(estimatedOutSecs)}
-                </span>
-              )}
-              <span
-                className={`text-[10px] px-2 py-0.5 rounded-full border font-medium ${
-                  willUseFastCopy
-                    ? "bg-emerald-500/12 border-emerald-500/25 text-emerald-300"
-                    : "bg-sky-500/12 border-sky-500/25 text-sky-300"
-                }`}
-              >
-                {clips.length === 0
-                  ? "Sẵn sàng"
-                  : willUseFastCopy
-                  ? "Stream Copy (Siêu nhanh)"
-                  : "Re-encode H.264"}
-              </span>
-            </div>
-          </div>
+      <div className="shrink-0 rounded-[13px] sv-card px-3 py-1.5 flex items-center justify-between gap-2 overflow-x-auto">
+        <div className="flex items-center gap-2 min-w-0 shrink-0">
+          <h1 className="text-[13.5px] font-semibold text-[var(--sv-ink)] tracking-tight whitespace-nowrap">
+            Chỉnh sửa
+          </h1>
+          {clips.length > 0 && (
+            <span className="text-[11px] font-num tabular-nums px-2 py-0.5 rounded-full sv-plat-tag whitespace-nowrap">
+              {clips.length} clip · ~{formatDuration(estimatedOutSecs)}
+            </span>
+          )}
+          <span
+            className={`hidden xl:inline-flex text-[10px] px-2 py-0.5 rounded-full border font-medium whitespace-nowrap ${
+              willUseFastCopy
+                ? "bg-[var(--sv-ok-soft)] border-[var(--sv-ok-line)] text-[var(--sv-ok)]"
+                : "bg-[var(--sv-accent-soft)] border-[var(--sv-accent-line)] text-[var(--sv-accent)]"
+            }`}
+          >
+            {clips.length === 0
+              ? "Sẵn sàng"
+              : willUseFastCopy
+              ? "Stream Copy"
+              : "Re-encode H.264"}
+          </span>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0 flex-wrap">
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setHotkeyModalOpen(true)}
+            title="Tùy chỉnh phím tắt (chỉ hoạt động ở trang Chỉnh sửa)"
+            aria-label="Phím tắt"
+            className="sv-btn h-[30px] w-[30px] p-0"
+          >
+            <SvKeyboardIcon className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleFocusVideo}
+            title="Tắt / hiện lại cả 2 khung bên để mở rộng video chính"
+            aria-pressed={!leftPanelOpen && !rightPanelOpen}
+            className={`sv-btn h-[30px] px-2.5 text-xs ${
+              !leftPanelOpen && !rightPanelOpen ? "sv-btn-active" : ""
+            }`}
+          >
+            <SvExpandStageIcon className="w-3.5 h-3.5" />
+            <span className="hidden lg:inline">
+              {!leftPanelOpen && !rightPanelOpen ? "Hiện 2 bên" : "Mở rộng"}
+            </span>
+            <span className="sv-kbd">
+              {formatHotkeyBadge(hotkeys.toggleFocusVideo)}
+            </span>
+          </button>
+
+          <span className="w-px h-5 bg-[var(--sv-border)] mx-0.5" />
+
           {clips.length > 0 && (
             <button
               type="button"
               onClick={handleResetWorkspace}
-              title="Dọn timeline hiện tại để chỉnh video mới (không ảnh hưởng hàng đợi xuất nền)"
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.1] border border-white/[0.08] text-xs font-medium text-zinc-300 transition-colors cursor-pointer"
+              title="Dọn timeline hiện tại"
+              className="sv-btn h-[30px] px-2.5 text-xs"
             >
-              <RotateCcw className="w-3.5 h-3.5 text-zinc-400" />
-              <span>Dự án mới</span>
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Mới</span>
             </button>
           )}
           <button
             type="button"
             onClick={() => setQueueDrawerOpen(true)}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
-              activeJobsCount > 0
-                ? "bg-teal-500/15 hover:bg-teal-500/25 border-teal-500/35 text-teal-200"
-                : "bg-white/[0.05] hover:bg-white/[0.1] border-white/[0.08] text-zinc-200"
+            className={`sv-btn h-[30px] px-2.5 text-xs ${
+              activeJobsCount > 0 ? "sv-btn-active" : ""
             }`}
           >
-            <Layers className="w-3.5 h-3.5 text-teal-400" />
+            <Layers className="w-3.5 h-3.5" />
             <span>
               {runningJob
-                ? `Hàng đợi (${activeJobsCount}) • ${Math.round(runningJob.percent)}%`
+                ? `Hàng đợi ${Math.round(runningJob.percent)}%`
                 : activeJobsCount > 0
                 ? `Hàng đợi (${activeJobsCount})`
                 : exportQueue.length > 0
@@ -2155,29 +2423,35 @@ export const VideoEditorView = memo(function VideoEditorView({
                 : "Hàng đợi"}
             </span>
           </button>
+
+          <span className="w-px h-5 bg-[var(--sv-border)] mx-0.5" />
+
           <button
             type="button"
             disabled={loadingMedia}
             onClick={() => setLibraryPickerOpen(true)}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] disabled:opacity-50 text-xs font-medium text-zinc-200 transition-colors cursor-pointer"
+            className="sv-btn h-[30px] px-2.5 text-xs"
           >
-            <Film className="w-3.5 h-3.5 text-teal-400" />
+            <Film className="w-3.5 h-3.5" />
             <span>Thư viện</span>
           </button>
           <button
             type="button"
             disabled={loadingMedia}
             onClick={handlePickLocalFiles}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] disabled:opacity-50 text-xs font-medium text-zinc-200 transition-colors cursor-pointer"
+            className="sv-btn h-[30px] px-2.5 text-xs"
           >
-            <Upload className="w-3.5 h-3.5 text-zinc-300" />
-            <span>{loadingMedia ? "Đang nạp..." : "Mở file"}</span>
+            <Upload className="w-3.5 h-3.5" />
+            <span>{loadingMedia ? "Nạp..." : "Mở file"}</span>
           </button>
           <button
             type="button"
             disabled={clips.length === 0 || !ffmpegAvailable}
-            onClick={() => setToolTab("export")}
-            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:bg-white/[0.06] disabled:text-zinc-500 text-xs font-semibold text-white shadow-[0_1px_12px_rgba(20,184,166,0.28)] transition-colors cursor-pointer disabled:cursor-not-allowed"
+            onClick={() => {
+              if (!rightPanelOpen) setRightPanelOpen(true);
+              setToolTab("export");
+            }}
+            className="sv-btn sv-btn-primary h-[30px] px-3 text-xs"
           >
             <Download className="w-3.5 h-3.5" />
             <span>Xuất MP4</span>
@@ -2187,18 +2461,32 @@ export const VideoEditorView = memo(function VideoEditorView({
 
       {/* Inline Notifications */}
       {!ffmpegAvailable && (
-        <div className="shrink-0 rounded-xl bg-amber-500/10 border border-amber-500/30 px-4 py-2 text-xs text-amber-200">
+        <div
+          className="shrink-0 rounded-xl px-4 py-2 text-xs font-medium border"
+          style={{
+            background: "var(--sv-pend-soft)",
+            borderColor: "var(--sv-pend-line)",
+            color: "var(--sv-pend)",
+          }}
+        >
           Chưa tìm thấy FFmpeg trên hệ thống. Vui lòng cài FFmpeg (hoặc cấu hình trong Cài đặt) để dùng chức năng cắt ghép & xuất video.
         </div>
       )}
 
       {editorError && (
-        <div className="shrink-0 rounded-xl bg-rose-500/15 border border-rose-500/30 px-4 py-2 flex items-center justify-between gap-3 text-xs text-rose-200">
+        <div
+          className="shrink-0 rounded-xl px-4 py-2 flex items-center justify-between gap-3 text-xs font-medium border"
+          style={{
+            background: "var(--sv-rec-soft)",
+            borderColor: "var(--sv-rec-line)",
+            color: "var(--sv-rec)",
+          }}
+        >
           <span>{editorError}</span>
           <button
             type="button"
             onClick={() => setEditorError(null)}
-            className="p-1 rounded hover:bg-rose-500/20 cursor-pointer"
+            className="p-1 rounded hover:bg-[var(--sv-rec-soft)] cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -2206,7 +2494,7 @@ export const VideoEditorView = memo(function VideoEditorView({
       )}
 
       {queueToast && (
-        <div className="shrink-0 rounded-xl bg-teal-500/12 border border-teal-500/30 px-4 py-2 flex items-center justify-between gap-3 text-xs text-teal-200">
+        <div className="shrink-0 rounded-xl bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-line)] px-4 py-2 flex items-center justify-between gap-3 text-xs text-[var(--sv-accent)]">
           <span>{queueToast}</span>
           <div className="flex items-center gap-2">
             <button
@@ -2275,7 +2563,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                       );
                     })
                 }
-                className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-xs text-zinc-100 cursor-pointer"
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-xs text-[var(--sv-ink)] cursor-pointer"
               >
                 <FolderOpen className="w-3.5 h-3.5" />
                 <span>Mở thư mục</span>
@@ -2293,7 +2581,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                 type="button"
                 onClick={() => setDismissedBannerJobId(latestCompletedJob.id)}
                 aria-label="Ẩn thông báo"
-                className="p-1 rounded hover:bg-white/[0.08] text-zinc-400 cursor-pointer"
+                className="p-1 rounded hover:bg-[var(--sv-glass-card-hover)] text-[var(--sv-ink-3)] cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
@@ -2301,32 +2589,53 @@ export const VideoEditorView = memo(function VideoEditorView({
           </div>
         )}
 
-      {/* 2. MIDDLE NLE 3-PANE WORKSPACE */}
-      <div className="flex-1 min-h-[320px] md:min-h-0 grid grid-cols-1 md:grid-cols-12 gap-2.5">
+      {/* 2. MIDDLE NLE 3-PANE WORKSPACE (Independently collapsible Left/Right panes) */}
+      <div className="flex-1 min-h-[320px] md:min-h-0 flex flex-col md:flex-row gap-0 overflow-hidden">
         {/* LEFT PANE: Media Pool */}
-        <section className="md:col-span-3 rounded-xl sv-card flex flex-col min-h-0 overflow-hidden">
-          <div className="px-3.5 py-2.5 border-b border-white/[0.06] flex items-center justify-between gap-2 shrink-0 bg-black/20">
-            <div className="flex items-center gap-1.5">
-              <Layers className="w-3.5 h-3.5 text-teal-400" />
-              <h2 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-zinc-300">
+        {!leftPanelOpen ? (
+          <button
+            type="button"
+            onClick={toggleLeftPanel}
+            title={`Hiện Kho Clip (${formatHotkeyBadge(hotkeys.toggleLeftPanel)})`}
+            aria-label="Hiện Kho Clip"
+            aria-expanded={false}
+            className="group shrink-0 mb-2 md:mb-0 md:mr-2.5 h-[34px] w-full md:h-auto md:w-[34px] rounded-[12px] sv-card hover:bg-[var(--sv-glass-card-hover)] hover:border-[var(--sv-accent-line)] flex flex-row md:flex-col items-center justify-between px-3 md:px-0 md:py-3 gap-2 transition-colors cursor-pointer"
+          >
+            <SvPanelLeftIcon className="w-3.5 h-3.5 text-[var(--sv-accent)] shrink-0" />
+            <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--sv-ink-2)] group-hover:text-[var(--sv-ink)] whitespace-nowrap md:[writing-mode:vertical-rl] md:rotate-180">
+              Kho Clip{clips.length > 0 ? ` (${clips.length})` : ""}
+            </span>
+            <span className="sv-kbd !text-[9.5px] !px-1 !py-0.5 shrink-0">
+              {formatHotkeyBadge(hotkeys.toggleLeftPanel)}
+            </span>
+          </button>
+        ) : (
+        <section
+          aria-label="Kho Clip"
+          className="rounded-[14px] sv-card flex flex-col min-h-0 overflow-hidden shrink-0 w-full md:w-[210px] xl:w-[252px] mb-2 md:mb-0 md:mr-2.5"
+        >
+          <div className="px-2.5 py-2 border-b border-[var(--sv-border)] flex items-center justify-between gap-1.5 shrink-0 bg-[var(--sv-bg-well)]">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Layers className="w-3.5 h-3.5 text-[var(--sv-accent)] shrink-0" />
+              <h2 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--sv-ink-2)] whitespace-nowrap truncate">
                 Kho Clip ({clips.length})
               </h2>
             </div>
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1 shrink-0">
               {clips.some((c) => !c.analysis) && ffmpegAvailable && (
                 <button
                   type="button"
                   disabled={batchScanning}
                   onClick={handleScanAllClips}
                   title="Quét thông minh hàng loạt các clip chưa phân tích"
-                  className="flex items-center gap-1 px-1.5 py-1 rounded-md bg-teal-500/12 hover:bg-teal-500/22 border border-teal-500/25 disabled:opacity-50 text-[10.5px] text-teal-200 transition-colors cursor-pointer"
+                  className="flex items-center gap-1 px-1.5 py-1 rounded-md bg-[var(--sv-accent-soft)] hover:bg-teal-500/22 border border-teal-500/25 disabled:opacity-50 text-[10.5px] text-[var(--sv-accent)] transition-colors cursor-pointer"
                 >
                   {batchScanning ? (
                     <Loader2 className="w-3 h-3 animate-spin" />
                   ) : (
                     <Sparkles className="w-3 h-3" />
                   )}
-                  <span>Quét hết</span>
+                  <span className="hidden xl:inline">Quét hết</span>
                 </button>
               )}
               <button
@@ -2334,19 +2643,32 @@ export const VideoEditorView = memo(function VideoEditorView({
                 disabled={loadingMedia}
                 onClick={() => setLibraryPickerOpen(true)}
                 title="Thêm clip từ Thư viện"
-                className="flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.11] text-[11px] text-zinc-200 transition-colors cursor-pointer"
+                className="flex items-center gap-1 px-1.5 py-1 rounded-md bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] text-[11px] text-[var(--sv-ink-2)] transition-colors cursor-pointer"
               >
-                <Plus className="w-3 h-3 text-teal-400" />
+                <Plus className="w-3 h-3 text-[var(--sv-accent)]" />
                 <span>Thêm</span>
+              </button>
+              <button
+                type="button"
+                onClick={toggleLeftPanel}
+                title={`Ẩn Kho Clip (${formatHotkeyBadge(hotkeys.toggleLeftPanel)})`}
+                aria-label="Ẩn Kho Clip"
+                aria-expanded={true}
+                className="flex items-center gap-1 h-[24px] px-1.5 rounded-md bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] hover:border-[var(--sv-accent-line)] text-[var(--sv-ink-2)] hover:text-[var(--sv-ink)] transition-colors cursor-pointer shrink-0"
+              >
+                <span className="sv-kbd hidden xl:inline-flex !text-[9.5px] !px-1 !py-0">
+                  {formatHotkeyBadge(hotkeys.toggleLeftPanel)}
+                </span>
+                <SvPanelLeftIcon className="w-3.5 h-3.5 text-[var(--sv-accent)]" />
               </button>
             </div>
           </div>
 
           <div className="flex-1 overflow-y-auto p-2.5 space-y-2">
             {clips.length === 0 ? (
-              <div className="h-full min-h-[160px] rounded-xl border border-dashed border-white/[0.08] bg-[#0A0D13]/70 p-5 flex flex-col items-center justify-center text-center gap-2">
+              <div className="h-full min-h-[160px] rounded-xl border border-dashed border-[var(--sv-border)] bg-[var(--sv-bg-well)]/70 p-5 flex flex-col items-center justify-center text-center gap-2">
                 <Film className="w-6 h-6 text-zinc-600" />
-                <div className="text-xs text-zinc-400 leading-relaxed">
+                <div className="text-xs text-[var(--sv-ink-3)] leading-relaxed">
                   Chưa có clip nào. Chọn từ Thư viện hoặc mở file từ máy để đưa vào timeline.
                 </div>
               </div>
@@ -2368,26 +2690,26 @@ export const VideoEditorView = memo(function VideoEditorView({
                       setInspectorTime(startT);
                       setPlaying(false);
                     }}
-                    className={`rounded-xl border p-2.5 cursor-pointer transition-all space-y-2 ${
+                    className={`rounded-xl border p-2.5 cursor-pointer transition-[background-color,border-color] duration-150 space-y-2 ${
                       isActive
-                        ? "bg-teal-500/12 border-teal-400/50 shadow-[inset_0_1px_0_rgba(45,212,191,0.12)]"
-                        : "bg-[#0B0E15] border-white/[0.07] hover:border-white/[0.14]"
+                        ? "bg-[var(--sv-accent-soft)] border-[var(--sv-accent-line)] shadow-[inset_0_1px_0_rgba(45,212,191,0.12)]"
+                        : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] hover:border-[var(--sv-border-strong)]"
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5 min-w-0 flex-1">
                         <span
-                          className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded shrink-0 ${
+                          className={`text-[10px] font-num font-bold px-1.5 py-0.5 rounded shrink-0 ${
                             isActive
-                              ? "bg-teal-500 text-zinc-950"
-                              : "bg-white/[0.08] text-zinc-300"
+                              ? "bg-[var(--sv-accent)] text-[var(--sv-ink-inv)]"
+                              : "bg-white/[0.08] text-[var(--sv-ink-2)]"
                           }`}
                         >
                           #{idx + 1}
                         </span>
                         <span
                           title={clip.fileName}
-                          className="text-xs font-medium text-zinc-100 truncate"
+                          className="text-xs font-medium text-[var(--sv-ink)] truncate"
                         >
                           {clip.fileName}
                         </span>
@@ -2403,7 +2725,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                           onClick={() => moveClip(idx, -1)}
                           title="Đưa lên trước"
                           aria-label="Đưa clip lên trước"
-                          className="p-1 rounded hover:bg-white/[0.1] disabled:opacity-25 text-zinc-400 hover:text-zinc-100 cursor-pointer"
+                          className="p-1 rounded hover:bg-[var(--sv-glass-card-hover)] disabled:opacity-25 text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] cursor-pointer"
                         >
                           <ArrowUp className="w-3 h-3" />
                         </button>
@@ -2413,7 +2735,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                           onClick={() => moveClip(idx, 1)}
                           title="Đưa xuống sau"
                           aria-label="Đưa clip xuống sau"
-                          className="p-1 rounded hover:bg-white/[0.1] disabled:opacity-25 text-zinc-400 hover:text-zinc-100 cursor-pointer"
+                          className="p-1 rounded hover:bg-[var(--sv-glass-card-hover)] disabled:opacity-25 text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] cursor-pointer"
                         >
                           <ArrowDown className="w-3 h-3" />
                         </button>
@@ -2422,15 +2744,15 @@ export const VideoEditorView = memo(function VideoEditorView({
                           onClick={() => removeClip(clip.uid)}
                           title="Bỏ clip khỏi danh sách"
                           aria-label="Bỏ clip khỏi danh sách"
-                          className="p-1 rounded hover:bg-rose-500/20 text-zinc-400 hover:text-rose-300 cursor-pointer"
+                          className="p-1 rounded hover:bg-rose-500/20 text-[var(--sv-ink-3)] hover:text-rose-300 cursor-pointer"
                         >
                           <Trash2 className="w-3 h-3" />
                         </button>
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between gap-1.5 text-[10px] font-mono tabular-nums text-zinc-400">
-                      <span className="text-teal-300/90 whitespace-nowrap flex items-center gap-1">
+                    <div className="flex items-center justify-between gap-1.5 text-[10px] font-num tabular-nums text-[var(--sv-ink-3)]">
+                      <span className="text-[var(--sv-accent)]/90 whitespace-nowrap flex items-center gap-1">
                         {clip.analysisStatus === "scanning" ? (
                           <span className="text-amber-300 inline-flex items-center gap-0.5">
                             <Loader2 className="w-2.5 h-2.5 animate-spin" />
@@ -2438,12 +2760,12 @@ export const VideoEditorView = memo(function VideoEditorView({
                           </span>
                         ) : clip.analysis ? (
                           <span title="Đã phân tích thông minh & sẵn sàng Lưới cảnh">
-                            <Sparkles className="w-2.5 h-2.5 text-teal-400" />
+                            <Sparkles className="w-2.5 h-2.5 text-[var(--sv-accent)]" />
                           </span>
                         ) : null}
                         {formatDuration(keptSec)}/{formatDuration(clip.durationSecs)}
                       </span>
-                      <span className="text-zinc-500 whitespace-nowrap truncate">
+                      <span className="text-[var(--sv-ink-3)] whitespace-nowrap truncate">
                         {clip.width}×{clip.height} • {clip.segments.length}đ
                       </span>
                     </div>
@@ -2454,35 +2776,50 @@ export const VideoEditorView = memo(function VideoEditorView({
           </div>
 
           {clips.length > 0 && (
-            <div className="px-3.5 py-2 border-t border-white/[0.06] bg-black/20 text-[11px] text-zinc-400 flex items-center justify-between shrink-0">
+            <div className="px-3.5 py-2 border-t border-[var(--sv-border)] bg-[var(--sv-bg-well)] text-[11px] text-[var(--sv-ink-3)] flex items-center justify-between shrink-0">
               <span>Tổng {totalSegmentsCount} đoạn</span>
               {!allSameFormat ? (
                 <span className="text-amber-300">Khác size → tự chuẩn hóa</span>
               ) : (
-                <span className="font-mono text-zinc-500">
+                <span className="font-mono text-[var(--sv-ink-3)]">
                   {activeClip?.vcodec ?? "MP4"}
                 </span>
               )}
             </div>
           )}
         </section>
+        )}
 
         {/* CENTER PANE: Program Monitor & Transport */}
-        <section className="md:col-span-5 xl:col-span-6 rounded-xl sv-card flex flex-col min-h-0 overflow-hidden">
-          <div className="px-3.5 py-2 border-b border-white/[0.06] flex items-center justify-between gap-2 shrink-0 bg-black/20">
+        <section className="relative flex-1 min-w-0 rounded-[14px] sv-card flex flex-col min-h-0 overflow-hidden">
+          <AnimatePresence>
+            {hotkeyHud && (
+              <motion.div
+                key={hotkeyHud}
+                initial={{ opacity: 0, scale: 0.86, y: 8 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.92, y: -4 }}
+                transition={{ type: "spring", stiffness: 460, damping: 28 }}
+                className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-30 px-4 py-2 rounded-full sv-glass-float border border-[var(--sv-border-strong)] text-xs font-semibold text-[var(--sv-ink)] shadow-xl whitespace-nowrap"
+              >
+                {hotkeyHud}
+              </motion.div>
+            )}
+          </AnimatePresence>
+          <div className="px-3.5 py-2 border-b border-[var(--sv-border)] flex items-center justify-between gap-2 shrink-0 bg-[var(--sv-bg-well)]">
             <div className="flex items-center gap-2 min-w-0">
               <span className="w-1.5 h-1.5 rounded-full bg-teal-400 shrink-0" />
-              <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-zinc-300">
+              <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--sv-ink-2)]">
                 Màn hình xem trước
               </span>
               {activeClip && (
-                <span className="text-[11px] text-zinc-400 truncate font-mono">
+                <span className="text-[11px] text-[var(--sv-ink-3)] truncate font-mono">
                   — {activeClip.fileName}
                 </span>
               )}
             </div>
             {activeClip && (
-              <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10.5px] text-zinc-400">
+              <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10.5px] text-[var(--sv-ink-3)]">
                 {ffmpegAvailable && (
                   <button
                     type="button"
@@ -2491,11 +2828,11 @@ export const VideoEditorView = memo(function VideoEditorView({
                     title="Tạo bản xem trước 720p tối ưu keyframe để phát và tua siêu mượt (không ảnh hưởng chất lượng xuất)"
                     className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border font-sans text-[10.5px] font-medium transition-colors cursor-pointer disabled:opacity-60 ${
                       activeClip.proxyToken
-                        ? "bg-teal-500/20 border-teal-400/50 text-teal-200"
-                        : "bg-white/[0.05] hover:bg-white/[0.1] border-white/[0.08] text-zinc-300"
+                        ? "bg-teal-500/20 border-[var(--sv-accent-line)] text-[var(--sv-accent)]"
+                        : "bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border-[var(--sv-border)] text-[var(--sv-ink-2)]"
                     }`}
                   >
-                    <Sparkles className="w-3 h-3 text-teal-400" />
+                    <Sparkles className="w-3 h-3 text-[var(--sv-accent)]" />
                     <span>
                       {generatingProxyUid === activeClip.uid
                         ? "Đang tạo mượt..."
@@ -2505,11 +2842,11 @@ export const VideoEditorView = memo(function VideoEditorView({
                     </span>
                   </button>
                 )}
-                <span className="px-1.5 py-0.5 rounded bg-white/[0.05] border border-white/[0.07]">
+                <span className="px-1.5 py-0.5 rounded bg-[var(--sv-glass-card)] border border-[var(--sv-border)]">
                   {postRotateSize.w}×{postRotateSize.h}
                 </span>
                 {cropActive && (
-                  <span className="px-1.5 py-0.5 rounded bg-teal-500/15 border border-teal-500/30 text-teal-300">
+                  <span className="px-1.5 py-0.5 rounded bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-line)] text-[var(--sv-accent)]">
                     Crop {cropPreset}
                   </span>
                 )}
@@ -2518,32 +2855,32 @@ export const VideoEditorView = memo(function VideoEditorView({
           </div>
 
           {/* Video Canvas */}
-          <div className="flex-1 min-h-0 bg-[#050609] flex items-center justify-center p-2.5 overflow-hidden">
+          <div className="flex-1 min-h-0 bg-[var(--sv-bg-well)] flex flex-col p-2.5 overflow-y-auto">
             {!activeClip ? (
-              <div className="w-full h-full flex flex-col items-center justify-center text-center p-6 space-y-3">
-                <div className="w-12 h-12 rounded-2xl bg-white/[0.04] border border-white/[0.08] flex items-center justify-center">
-                  <Film className="w-6 h-6 text-zinc-500" />
+              <div className="w-full my-auto flex flex-col items-center text-center p-2 gap-1.5">
+                <div className="w-9 h-9 rounded-xl bg-[var(--sv-glass-card)] border border-[var(--sv-border)] flex items-center justify-center shrink-0">
+                  <Film className="w-4 h-4 text-[var(--sv-ink-3)]" />
                 </div>
-                <div className="text-sm font-semibold text-zinc-200">
+                <div className="text-xs xl:text-sm font-semibold text-[var(--sv-ink-2)]">
                   Chọn video để bắt đầu dựng & cắt ghép
                 </div>
-                <div className="text-xs text-zinc-500 max-w-md leading-relaxed">
-                  Phím <kbd className="px-1.5 py-0.5 rounded bg-white/[0.08] text-zinc-300 font-mono">Space</kbd> để Phát/Dừng,{" "}
-                  <kbd className="px-1.5 py-0.5 rounded bg-white/[0.08] text-zinc-300 font-mono">S</kbd> để cắt tại con trỏ,{" "}
-                  <strong className="text-teal-300">chuột phải trên timeline</strong> để cắt và xóa đoạn nhanh.
+                <div className="hidden xl:block text-xs text-[var(--sv-ink-3)] max-w-md leading-relaxed">
+                  Phím <kbd className="sv-kbd">Space</kbd> để Phát/Dừng,{" "}
+                  <kbd className="sv-kbd">S</kbd> để cắt tại con trỏ,{" "}
+                  <strong className="text-[var(--sv-accent)]">chuột phải trên timeline</strong> để cắt và xóa đoạn nhanh.
                 </div>
-                <div className="flex items-center gap-2 pt-1">
+                <div className="flex items-center justify-center flex-wrap gap-2 pt-0.5">
                   <button
                     type="button"
                     onClick={() => setLibraryPickerOpen(true)}
-                    className="px-3.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.08] text-xs text-zinc-200 transition-colors cursor-pointer"
+                    className="px-3 py-1.5 rounded-lg bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] text-xs text-[var(--sv-ink-2)] transition-colors cursor-pointer"
                   >
                     Chọn từ Thư viện
                   </button>
                   <button
                     type="button"
                     onClick={handlePickLocalFiles}
-                    className="px-3.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-xs font-semibold text-white transition-colors cursor-pointer"
+                    className="px-3 py-1.5 rounded-lg sv-btn-primary text-xs font-semibold text-white transition-colors cursor-pointer"
                   >
                     Mở file từ máy
                   </button>
@@ -2552,21 +2889,26 @@ export const VideoEditorView = memo(function VideoEditorView({
             ) : (
               <div
                 ref={stageRef}
-                className="relative aspect-video max-h-full max-w-full w-full flex items-center justify-center overflow-hidden rounded-lg bg-black ring-1 ring-white/[0.06]"
+                style={{ aspectRatio: `${postRotateSize.w} / ${postRotateSize.h}` }}
+                className={`relative max-h-full max-w-full flex items-center justify-center overflow-hidden rounded-lg ${
+                  videoPlaybackError
+                    ? "bg-[var(--sv-bg-well)] border border-[var(--sv-border)] w-full"
+                    : "bg-black ring-1 ring-[var(--sv-border-strong)]"
+                }`}
               >
                 {videoPlaybackError ? (
                   <div className="p-6 text-center space-y-3 max-w-md">
-                    <div className="text-xs font-medium text-zinc-200">
+                    <div className="text-xs font-medium text-[var(--sv-ink-2)]">
                       Trình phát trực tiếp gặp khó khăn với định dạng/codec của file này ({activeClip.vcodec ?? "unknown"}).
                     </div>
-                    <div className="text-[11px] text-zinc-400">
+                    <div className="text-[11px] text-[var(--sv-ink-3)]">
                       Bấm nút bên dưới để tạo bản Proxy 720p xem mượt (file gốc vẫn được giữ nguyên để xuất chất lượng cao).
                     </div>
                     <button
                       type="button"
                       disabled={generatingProxyUid === activeClip.uid || !ffmpegAvailable}
                       onClick={handleToggleProxyPreview}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-xs font-semibold text-white cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg sv-btn-primary disabled:opacity-50 text-xs font-semibold text-white cursor-pointer"
                     >
                       <Sparkles className="w-3.5 h-3.5" />
                       <span>
@@ -2576,6 +2918,10 @@ export const VideoEditorView = memo(function VideoEditorView({
                       </span>
                     </button>
                   </div>
+                ) : previewPort <= 0 ? (
+                  <div className="p-6 text-center text-xs text-[var(--sv-ink-3)] max-w-sm">
+                    Trình phát xem trước chưa sẵn sàng trên trình duyệt này. Mở bằng ứng dụng StreamVault để phát và cắt video mượt.
+                  </div>
                 ) : (
                   <video
                     ref={videoRef}
@@ -2584,12 +2930,16 @@ export const VideoEditorView = memo(function VideoEditorView({
                     preload="metadata"
                     playsInline
                     onLoadedMetadata={(e) => {
+                      const el = e.currentTarget;
+                      el.playbackRate = clamp(previewSpeed, 0.25, 16);
+                      el.volume = clamp(volume, 0, 1);
+                      el.muted = previewMuted || muted || previewSpeed > 4;
                       const target = currentTimeRef.current;
                       if (
                         target > 0.05 &&
-                        Math.abs(e.currentTarget.currentTime - target) > 0.1
+                        Math.abs(el.currentTime - target) > 0.1
                       ) {
-                        e.currentTarget.currentTime = target;
+                        el.currentTime = target;
                       }
                     }}
                     onTimeUpdate={(e) => {
@@ -2701,13 +3051,13 @@ export const VideoEditorView = memo(function VideoEditorView({
           </div>
 
           {/* Transport Bar */}
-          <div className="shrink-0 px-4 py-2 border-t border-white/[0.06] bg-[#0B0E15] flex items-center justify-between gap-3">
-            <div className="text-xs font-mono tabular-nums flex items-center gap-1.5 min-w-[130px]">
-              <span ref={timecodeRef} className="text-teal-300 font-semibold">
+          <div className="shrink-0 px-3 py-1.5 border-t border-[var(--sv-border)] bg-[var(--sv-bg-well)] flex items-center justify-between gap-2 flex-wrap">
+            <div className="text-xs font-num tabular-nums flex items-center gap-1.5 min-w-[116px]">
+              <span ref={timecodeRef} className="text-[var(--sv-accent)] font-semibold">
                 {formatTimeSec(inspectorTime)}
               </span>
               <span className="text-zinc-600">/</span>
-              <span className="text-zinc-400">
+              <span className="text-[var(--sv-ink-3)]">
                 {formatTimeSec(activeClip?.durationSecs ?? 0)}
               </span>
             </div>
@@ -2718,7 +3068,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                 disabled={!activeClip}
                 onClick={() => seekTo(currentTimeRef.current - 5)}
                 title="Lùi 5 giây (Shift + ←)"
-                className="px-2 py-1 rounded-md bg-white/[0.05] hover:bg-white/[0.1] disabled:opacity-35 text-[11px] font-mono text-zinc-200 cursor-pointer disabled:cursor-not-allowed"
+                className="px-2 py-1 rounded-md bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] disabled:opacity-35 text-[11px] font-num text-[var(--sv-ink-2)] cursor-pointer disabled:cursor-not-allowed"
               >
                 -5s
               </button>
@@ -2727,7 +3077,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                 disabled={!activeClip}
                 onClick={() => seekTo(currentTimeRef.current - 1)}
                 title="Lùi 1 giây (←)"
-                className="px-1.5 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.09] disabled:opacity-35 text-[11px] font-mono text-zinc-300 cursor-pointer disabled:cursor-not-allowed"
+                className="px-1.5 py-1 rounded-md bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] disabled:opacity-35 text-[11px] font-num text-[var(--sv-ink-2)] cursor-pointer disabled:cursor-not-allowed"
               >
                 -1s
               </button>
@@ -2737,7 +3087,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                 onClick={togglePlay}
                 title={playing ? "Tạm dừng (Space)" : "Phát (Space)"}
                 aria-label={playing ? "Tạm dừng" : "Phát"}
-                className="w-8 h-8 rounded-full bg-teal-500 hover:bg-teal-400 disabled:bg-white/[0.07] disabled:text-zinc-500 text-zinc-950 flex items-center justify-center shadow-sm transition-colors cursor-pointer disabled:cursor-not-allowed"
+                className="w-8 h-8 rounded-full bg-teal-500 hover:bg-teal-400 disabled:bg-white/[0.07] disabled:text-[var(--sv-ink-3)] text-zinc-950 flex items-center justify-center shadow-sm transition-colors cursor-pointer disabled:cursor-not-allowed"
               >
                 {playing ? (
                   <Pause className="w-4 h-4 fill-current" />
@@ -2750,7 +3100,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                 disabled={!activeClip}
                 onClick={() => seekTo(currentTimeRef.current + 1)}
                 title="Tua tới 1 giây (→)"
-                className="px-1.5 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.09] disabled:opacity-35 text-[11px] font-mono text-zinc-300 cursor-pointer disabled:cursor-not-allowed"
+                className="px-1.5 py-1 rounded-md bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] disabled:opacity-35 text-[11px] font-num text-[var(--sv-ink-2)] cursor-pointer disabled:cursor-not-allowed"
               >
                 +1s
               </button>
@@ -2759,15 +3109,15 @@ export const VideoEditorView = memo(function VideoEditorView({
                 disabled={!activeClip}
                 onClick={() => seekTo(currentTimeRef.current + 5)}
                 title="Tua tới 5 giây (Shift + →)"
-                className="px-2 py-1 rounded-md bg-white/[0.05] hover:bg-white/[0.1] disabled:opacity-35 text-[11px] font-mono text-zinc-200 cursor-pointer disabled:cursor-not-allowed"
+                className="px-2 py-1 rounded-md bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] disabled:opacity-35 text-[11px] font-num text-[var(--sv-ink-2)] cursor-pointer disabled:cursor-not-allowed"
               >
                 +5s
               </button>
             </div>
 
-            <div className="flex items-center justify-end gap-1.5 min-w-[190px]">
+            <div className="flex items-center justify-end gap-1 shrink-0">
               <div
-                className="flex items-center gap-0.5 bg-[#07090E] border border-white/[0.08] rounded-md p-0.5"
+                className="flex items-center gap-0.5 bg-[var(--sv-bg-well)] border border-[var(--sv-border)] rounded-md p-0.5"
                 title="Tốc độ xem trước độc lập (phím J/K/L) — KHÔNG đổi tốc độ xuất MP4"
               >
                 {[1, 2, 4, 8, 16].map((ps) => (
@@ -2776,10 +3126,10 @@ export const VideoEditorView = memo(function VideoEditorView({
                     type="button"
                     disabled={!activeClip}
                     onClick={() => setPreviewSpeed(ps)}
-                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono tabular-nums cursor-pointer disabled:opacity-35 ${
+                    className={`px-1 py-0.5 rounded text-[10px] font-num tabular-nums cursor-pointer disabled:opacity-35 ${
                       previewSpeed === ps
-                        ? "bg-teal-500 text-zinc-950 font-semibold"
-                        : "text-zinc-400 hover:text-zinc-100"
+                        ? "bg-[var(--sv-accent)] text-[var(--sv-ink-inv)] font-semibold"
+                        : "text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)]"
                     }`}
                   >
                     {ps}x
@@ -2800,12 +3150,12 @@ export const VideoEditorView = memo(function VideoEditorView({
                 aria-label={
                   previewMuted ? "Bật tiếng xem trước" : "Tắt tiếng xem trước"
                 }
-                className="p-1.5 rounded-md bg-white/[0.05] hover:bg-white/[0.1] disabled:opacity-35 text-zinc-300 cursor-pointer"
+                className="p-1.5 rounded-md bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] disabled:opacity-35 text-[var(--sv-ink-2)] cursor-pointer"
               >
                 {previewMuted || muted || previewSpeed > 4 ? (
                   <VolumeX className="w-3.5 h-3.5 text-amber-300" />
                 ) : (
-                  <Volume2 className="w-3.5 h-3.5 text-teal-400" />
+                  <Volume2 className="w-3.5 h-3.5 text-[var(--sv-accent)]" />
                 )}
               </button>
             </div>
@@ -2813,9 +3163,51 @@ export const VideoEditorView = memo(function VideoEditorView({
         </section>
 
         {/* RIGHT PANE: Inspector */}
-        <section className="md:col-span-4 xl:col-span-3 rounded-xl sv-card flex flex-col min-h-0 overflow-hidden">
-          <div className="p-2 border-b border-white/[0.06] bg-black/20 shrink-0">
-            <div className="grid grid-cols-6 gap-0.5 bg-[#090B10] p-1 rounded-lg border border-white/[0.06] text-[10px]">
+        {!rightPanelOpen ? (
+          <button
+            type="button"
+            onClick={toggleRightPanel}
+            title={`Hiện Công cụ (${formatHotkeyBadge(hotkeys.toggleRightPanel)})`}
+            aria-label="Hiện Công cụ"
+            aria-expanded={false}
+            className="group shrink-0 mt-2 md:mt-0 md:ml-2.5 h-[34px] w-full md:h-auto md:w-[34px] rounded-[12px] sv-card hover:bg-[var(--sv-glass-card-hover)] hover:border-[var(--sv-accent-line)] flex flex-row md:flex-col items-center justify-between px-3 md:px-0 md:py-3 gap-2 transition-colors cursor-pointer"
+          >
+            <SvPanelRightIcon className="w-3.5 h-3.5 text-[var(--sv-accent)] shrink-0" />
+            <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--sv-ink-2)] group-hover:text-[var(--sv-ink)] whitespace-nowrap md:[writing-mode:vertical-rl]">
+              Công cụ
+            </span>
+            <span className="sv-kbd !text-[9.5px] !px-1 !py-0.5 shrink-0">
+              {formatHotkeyBadge(hotkeys.toggleRightPanel)}
+            </span>
+          </button>
+        ) : (
+        <section
+          aria-label="Công cụ"
+          className="rounded-[14px] sv-card flex flex-col min-h-0 overflow-hidden shrink-0 w-full md:w-[236px] xl:w-[292px] mt-2 md:mt-0 md:ml-2.5"
+        >
+          <div className="px-2.5 py-2 border-b border-[var(--sv-border)] flex items-center justify-between gap-2 shrink-0 bg-[var(--sv-bg-well)]">
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={toggleRightPanel}
+                title={`Ẩn Công cụ (${formatHotkeyBadge(hotkeys.toggleRightPanel)})`}
+                aria-label="Ẩn Công cụ"
+                aria-expanded={true}
+                className="flex items-center gap-1 h-[24px] px-1.5 rounded-md bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] hover:border-[var(--sv-accent-line)] text-[var(--sv-ink-2)] hover:text-[var(--sv-ink)] transition-colors cursor-pointer shrink-0"
+              >
+                <SvPanelRightIcon className="w-3.5 h-3.5 text-[var(--sv-accent)]" />
+                <span className="sv-kbd !text-[9.5px] !px-1 !py-0">
+                  {formatHotkeyBadge(hotkeys.toggleRightPanel)}
+                </span>
+              </button>
+              <h2 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--sv-ink-2)] whitespace-nowrap">
+                Công cụ
+              </h2>
+            </div>
+          </div>
+
+          <div className="p-2 border-b border-[var(--sv-border)] bg-[var(--sv-bg-well)] shrink-0">
+            <div className="relative grid grid-cols-6 gap-0.5 bg-[var(--sv-bg-well)] p-1 rounded-lg border border-[var(--sv-border)] text-[10px]">
               {(
                 [
                   { id: "trim", label: "Cắt", icon: Scissors },
@@ -2833,14 +3225,14 @@ export const VideoEditorView = memo(function VideoEditorView({
                     key={t.id}
                     type="button"
                     onClick={() => setToolTab(t.id)}
-                    className={`flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-md font-medium cursor-pointer transition-colors ${
+                    className={`relative flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-md font-medium cursor-pointer transition-[background-color,color,transform] duration-150 active:scale-[0.96] ${
                       active
-                        ? "bg-teal-600 text-white shadow-sm"
-                        : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]"
+                        ? "bg-[var(--sv-accent)] text-[var(--sv-ink-inv)] shadow-sm"
+                        : "text-[var(--sv-ink-3)] hover:text-[var(--sv-ink-2)] hover:bg-[var(--sv-glass-card)]"
                     }`}
                   >
-                    <Icon className="w-3.5 h-3.5" />
-                    <span>{t.label}</span>
+                    <Icon className="relative z-10 w-3.5 h-3.5" />
+                    <span className="relative z-10">{t.label}</span>
                   </button>
                 );
               })}
@@ -2852,14 +3244,14 @@ export const VideoEditorView = memo(function VideoEditorView({
               <>
                 {activeClip && activeSegment ? (
                   <div className="space-y-3">
-                    <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                    <div className="flex items-center justify-between text-[11px] text-[var(--sv-ink-3)]">
                       <span>
                         Đang chỉnh{" "}
-                        <strong className="text-zinc-100">
+                        <strong className="text-[var(--sv-ink)]">
                           Đoạn #{safeSegIdx + 1}
                         </strong>
                       </span>
-                      <span className="font-mono text-teal-300 tabular-nums">
+                      <span className="font-num text-[var(--sv-accent)] tabular-nums">
                         {formatDuration(
                           Math.max(
                             0,
@@ -2871,7 +3263,7 @@ export const VideoEditorView = memo(function VideoEditorView({
 
                     <div className="grid grid-cols-2 gap-2.5">
                       <div>
-                        <label className="block text-[11px] text-zinc-400 mb-1">
+                        <label className="block text-[11px] text-[var(--sv-ink-3)] mb-1">
                           Bắt đầu (giây)
                         </label>
                         <input
@@ -2879,21 +3271,34 @@ export const VideoEditorView = memo(function VideoEditorView({
                           step="0.1"
                           min={0}
                           max={Math.max(0, activeSegment.endSecs - 0.1)}
-                          value={Number(activeSegment.startSecs.toFixed(1))}
-                          onChange={(e) => {
-                            const v = clamp(
-                              Number(e.target.value) || 0,
-                              0,
-                              activeSegment.endSecs - 0.1
-                            );
-                            trimSegmentStartAtTime(safeSegIdx, v);
+                          value={
+                            editingSegField === "start"
+                              ? segStartDraft
+                              : activeSegment.startSecs.toFixed(1)
+                          }
+                          onFocus={() => {
+                            setEditingSegField("start");
+                            setSegStartDraft(activeSegment.startSecs.toFixed(1));
                           }}
-                          className="w-full px-2.5 py-1.5 rounded-lg sv-input text-xs font-mono tabular-nums"
+                          onChange={(e) => setSegStartDraft(e.target.value)}
+                          onBlur={() => {
+                            setEditingSegField(null);
+                            const parsed = Number(segStartDraft);
+                            if (Number.isFinite(parsed)) {
+                              trimSegmentStartAtTime(safeSegIdx, parsed);
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              (e.currentTarget as HTMLInputElement).blur();
+                            }
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded-lg sv-input text-xs font-num tabular-nums"
                         />
                       </div>
 
                       <div>
-                        <label className="block text-[11px] text-zinc-400 mb-1">
+                        <label className="block text-[11px] text-[var(--sv-ink-3)] mb-1">
                           Kết thúc (giây)
                         </label>
                         <input
@@ -2901,38 +3306,51 @@ export const VideoEditorView = memo(function VideoEditorView({
                           step="0.1"
                           min={activeSegment.startSecs + 0.1}
                           max={activeClip.durationSecs}
-                          value={Number(activeSegment.endSecs.toFixed(1))}
-                          onChange={(e) => {
-                            const v = clamp(
-                              Number(e.target.value) || activeClip.durationSecs,
-                              activeSegment.startSecs + 0.1,
-                              activeClip.durationSecs
-                            );
-                            trimSegmentEndAtTime(safeSegIdx, v);
+                          value={
+                            editingSegField === "end"
+                              ? segEndDraft
+                              : activeSegment.endSecs.toFixed(1)
+                          }
+                          onFocus={() => {
+                            setEditingSegField("end");
+                            setSegEndDraft(activeSegment.endSecs.toFixed(1));
                           }}
-                          className="w-full px-2.5 py-1.5 rounded-lg sv-input text-xs font-mono tabular-nums"
+                          onChange={(e) => setSegEndDraft(e.target.value)}
+                          onBlur={() => {
+                            setEditingSegField(null);
+                            const parsed = Number(segEndDraft);
+                            if (Number.isFinite(parsed)) {
+                              trimSegmentEndAtTime(safeSegIdx, parsed);
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              (e.currentTarget as HTMLInputElement).blur();
+                            }
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded-lg sv-input text-xs font-num tabular-nums"
                         />
                       </div>
                     </div>
 
-                    <div className="rounded-lg sv-well p-2.5 text-[11px] text-zinc-400 leading-relaxed space-y-1.5">
+                    <div className="rounded-lg sv-well p-2.5 text-[11px] text-[var(--sv-ink-3)] leading-relaxed space-y-1.5">
                       <div>
-                        <strong className="text-teal-300">Chuột phải trên timeline</strong> để cắt đôi tại vị trí chuột, cắt bỏ phần trước/sau, hoặc xóa đoạn đã chọn.
+                        <strong className="text-[var(--sv-accent)]">Chuột phải trên timeline</strong> để cắt đôi tại vị trí chuột, cắt bỏ phần trước/sau, hoặc xóa đoạn đã chọn.
                       </div>
-                      <div className="text-zinc-500">
+                      <div className="text-[var(--sv-ink-3)]">
                         Phím nhanh:{" "}
-                        <span className="text-zinc-300 font-mono">J/K/L</span> tua tốc độ •{" "}
-                        <span className="text-zinc-300 font-mono">S</span> tách •{" "}
-                        <span className="text-zinc-300 font-mono">Q/W</span> cắt đầu/đuôi •{" "}
-                        <span className="text-zinc-300 font-mono">I/O</span> đánh dấu •{" "}
-                        <span className="text-zinc-300 font-mono">[ / ]</span> nhảy mốc •{" "}
-                        <span className="text-zinc-300 font-mono">Del</span> xóa •{" "}
-                        <span className="text-zinc-300 font-mono">Ctrl+Z</span> hoàn tác
+                        <span className="text-[var(--sv-ink-2)] font-mono">J/K/L</span> tua tốc độ •{" "}
+                        <span className="text-[var(--sv-ink-2)] font-mono">S</span> tách •{" "}
+                        <span className="text-[var(--sv-ink-2)] font-mono">Q/W</span> cắt đầu/đuôi •{" "}
+                        <span className="text-[var(--sv-ink-2)] font-mono">I/O</span> đánh dấu •{" "}
+                        <span className="text-[var(--sv-ink-2)] font-mono">[ / ]</span> nhảy mốc •{" "}
+                        <span className="text-[var(--sv-ink-2)] font-mono">Del</span> xóa •{" "}
+                        <span className="text-[var(--sv-ink-2)] font-mono">Ctrl+Z</span> hoàn tác
                       </div>
                     </div>
                   </div>
                 ) : (
-                  <div className="text-zinc-400 text-[11px]">
+                  <div className="text-[var(--sv-ink-3)] text-[11px]">
                     Chọn một clip ở Kho Clip để chỉnh điểm đầu/cuối từng đoạn.
                   </div>
                 )}
@@ -2975,7 +3393,7 @@ export const VideoEditorView = memo(function VideoEditorView({
             {toolTab === "frame" && (
               <div className="space-y-3.5">
                 <div>
-                  <label className="block text-[11px] text-zinc-300 font-medium mb-1.5">
+                  <label className="block text-[11px] text-[var(--sv-ink-2)] font-medium mb-1.5">
                     Cắt khung hình (Crop)
                   </label>
                   <div className="grid grid-cols-3 gap-1.5">
@@ -2995,8 +3413,8 @@ export const VideoEditorView = memo(function VideoEditorView({
                         onClick={() => applyCropPreset(p.id)}
                         className={`py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors ${
                           cropPreset === p.id
-                            ? "bg-teal-500/20 border-teal-400 text-teal-200"
-                            : "bg-[#0B0E15] border-white/[0.08] text-zinc-300 hover:border-white/[0.16]"
+                            ? "bg-teal-500/20 border-teal-400 text-[var(--sv-accent)]"
+                            : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] text-[var(--sv-ink-2)] hover:border-white/[0.16]"
                         }`}
                       >
                         {p.label}
@@ -3008,7 +3426,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                 {cropActive && (
                   <div className="grid grid-cols-2 gap-2.5 pt-1 text-[11px]">
                     <div>
-                      <span className="text-zinc-400 font-mono">
+                      <span className="text-[var(--sv-ink-3)] font-num">
                         Rộng: {Math.round(crop.width * 100)}%
                       </span>
                       <input
@@ -3028,7 +3446,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                       />
                     </div>
                     <div>
-                      <span className="text-zinc-400 font-mono">
+                      <span className="text-[var(--sv-ink-3)] font-num">
                         Cao: {Math.round(crop.height * 100)}%
                       </span>
                       <input
@@ -3050,9 +3468,9 @@ export const VideoEditorView = memo(function VideoEditorView({
                   </div>
                 )}
 
-                <div className="pt-3 border-t border-white/[0.06] space-y-2">
+                <div className="pt-3 border-t border-[var(--sv-border)] space-y-2">
                   <div className="flex items-center justify-between">
-                    <span className="text-[11px] text-zinc-300 font-medium">
+                    <span className="text-[11px] text-[var(--sv-ink-2)] font-medium">
                       Xoay & Lật ({rotateDeg}°)
                     </span>
                     <button
@@ -3062,7 +3480,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                         setFlipH(false);
                         setFlipV(false);
                       }}
-                      className="flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                      className="flex items-center gap-1 text-[11px] text-[var(--sv-ink-3)] hover:text-[var(--sv-ink-2)] cursor-pointer"
                     >
                       <RotateCcw className="w-3 h-3" />
                       <span>Đặt lại</span>
@@ -3073,7 +3491,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                     <button
                       type="button"
                       onClick={() => setRotateDeg((d) => (d + 90) % 360)}
-                      className="flex items-center justify-center gap-1 py-1.5 rounded-lg bg-[#0B0E15] border border-white/[0.08] hover:border-white/[0.16] text-[11px] text-zinc-200 cursor-pointer"
+                      className="flex items-center justify-center gap-1 py-1.5 rounded-lg bg-[var(--sv-bg-well)] border border-[var(--sv-border)] hover:border-white/[0.16] text-[11px] text-[var(--sv-ink-2)] cursor-pointer"
                     >
                       <RotateCw className="w-3.5 h-3.5" />
                       <span>90°</span>
@@ -3083,8 +3501,8 @@ export const VideoEditorView = memo(function VideoEditorView({
                       onClick={() => setFlipH((v) => !v)}
                       className={`flex items-center justify-center gap-1 py-1.5 rounded-lg border text-[11px] cursor-pointer ${
                         flipH
-                          ? "bg-teal-500/20 border-teal-400 text-teal-200"
-                          : "bg-[#0B0E15] border-white/[0.08] text-zinc-300"
+                          ? "bg-teal-500/20 border-teal-400 text-[var(--sv-accent)]"
+                          : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] text-[var(--sv-ink-2)]"
                       }`}
                     >
                       <FlipHorizontal className="w-3.5 h-3.5" />
@@ -3095,8 +3513,8 @@ export const VideoEditorView = memo(function VideoEditorView({
                       onClick={() => setFlipV((v) => !v)}
                       className={`flex items-center justify-center gap-1 py-1.5 rounded-lg border text-[11px] cursor-pointer ${
                         flipV
-                          ? "bg-teal-500/20 border-teal-400 text-teal-200"
-                          : "bg-[#0B0E15] border-white/[0.08] text-zinc-300"
+                          ? "bg-teal-500/20 border-teal-400 text-[var(--sv-accent)]"
+                          : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] text-[var(--sv-ink-2)]"
                       }`}
                     >
                       <FlipVertical className="w-3.5 h-3.5" />
@@ -3111,18 +3529,18 @@ export const VideoEditorView = memo(function VideoEditorView({
               <div className="space-y-3.5">
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
-                    <span className="text-[11px] font-medium text-zinc-300">
+                    <span className="text-[11px] font-medium text-[var(--sv-ink-2)]">
                       Tốc độ xuất MP4: {speed.toFixed(2)}x
                     </span>
                     <button
                       type="button"
                       onClick={() => setSpeed(1.0)}
-                      className="text-[11px] text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                      className="text-[11px] text-[var(--sv-ink-3)] hover:text-[var(--sv-ink-2)] cursor-pointer"
                     >
                       1.0x
                     </button>
                   </div>
-                  <p className="text-[10px] text-zinc-500 mb-2 leading-snug">
+                  <p className="text-[10px] text-[var(--sv-ink-3)] mb-2 leading-snug">
                     Chỉ áp dụng khi xuất file MP4. Muốn tua xem nhanh (2x–16x), dùng nút tốc độ dưới màn hình xem trước hoặc phím J/K/L.
                   </p>
                   <div className="grid grid-cols-6 gap-1 mb-2">
@@ -3131,10 +3549,10 @@ export const VideoEditorView = memo(function VideoEditorView({
                         key={sp}
                         type="button"
                         onClick={() => setSpeed(sp)}
-                        className={`py-1 rounded-md border text-[10.5px] font-mono cursor-pointer ${
+                        className={`py-1 rounded-md border text-[10.5px] font-num cursor-pointer ${
                           Math.abs(speed - sp) < 0.01
-                            ? "bg-teal-500/20 border-teal-400 text-teal-200"
-                            : "bg-[#0B0E15] border-white/[0.08] text-zinc-300"
+                            ? "bg-teal-500/20 border-teal-400 text-[var(--sv-accent)]"
+                            : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] text-[var(--sv-ink-2)]"
                         }`}
                       >
                         {sp}x
@@ -3152,12 +3570,12 @@ export const VideoEditorView = memo(function VideoEditorView({
                   />
                 </div>
 
-                <div className="pt-3 border-t border-white/[0.06] space-y-2">
+                <div className="pt-3 border-t border-[var(--sv-border)] space-y-2">
                   <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-medium text-zinc-300">
+                    <span className="text-[11px] font-medium text-[var(--sv-ink-2)]">
                       Âm lượng: {muted ? "Tắt tiếng" : `${Math.round(volume * 100)}%`}
                     </span>
-                    <label className="flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer">
+                    <label className="flex items-center gap-1.5 text-[11px] text-[var(--sv-ink-2)] cursor-pointer">
                       <input
                         type="checkbox"
                         checked={muted}
@@ -3185,7 +3603,7 @@ export const VideoEditorView = memo(function VideoEditorView({
               <div className="space-y-3.5">
                 <div className="space-y-2">
                   <label className="flex items-center justify-between cursor-pointer">
-                    <span className="text-[11px] font-medium text-zinc-200">
+                    <span className="text-[11px] font-medium text-[var(--sv-ink-2)]">
                       Chèn chữ (Text Watermark)
                     </span>
                     <input
@@ -3197,7 +3615,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                   </label>
 
                   {textEnabled && (
-                    <div className="space-y-2 pl-2.5 border-l border-white/[0.08]">
+                    <div className="space-y-2 pl-2.5 border-l border-[var(--sv-border)]">
                       <input
                         type="text"
                         value={textContent}
@@ -3211,7 +3629,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                           onChange={(e) =>
                             setTextPos(e.target.value as OverlayPosition)
                           }
-                          className="px-2 py-1 rounded-md sv-input text-[11px]"
+                          className="rounded-md sv-input sv-select-sm text-[11px]"
                         >
                           <option value="topLeft">Trên-Trái</option>
                           <option value="topRight">Trên-Phải</option>
@@ -3238,7 +3656,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                           className="w-full h-7 rounded-md sv-input cursor-pointer"
                         />
                       </div>
-                      <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+                      <div className="flex items-center gap-2 text-[11px] text-[var(--sv-ink-3)]">
                         <span>Độ mờ: {Math.round(textOpacity * 100)}%</span>
                         <input
                           type="range"
@@ -3256,9 +3674,9 @@ export const VideoEditorView = memo(function VideoEditorView({
                   )}
                 </div>
 
-                <div className="pt-3 border-t border-white/[0.06] space-y-2">
+                <div className="pt-3 border-t border-[var(--sv-border)] space-y-2">
                   <label className="flex items-center justify-between cursor-pointer">
-                    <span className="text-[11px] font-medium text-zinc-200">
+                    <span className="text-[11px] font-medium text-[var(--sv-ink-2)]">
                       Chèn ảnh Logo / Watermark
                     </span>
                     <input
@@ -3270,17 +3688,17 @@ export const VideoEditorView = memo(function VideoEditorView({
                   </label>
 
                   {logoEnabled && (
-                    <div className="space-y-2 pl-2.5 border-l border-white/[0.08]">
+                    <div className="space-y-2 pl-2.5 border-l border-[var(--sv-border)]">
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
                           onClick={handlePickLogoImage}
-                          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] text-[11px] text-zinc-200 cursor-pointer shrink-0"
+                          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] text-[11px] text-[var(--sv-ink-2)] cursor-pointer shrink-0"
                         >
-                          <ImageIcon className="w-3.5 h-3.5 text-teal-400" />
+                          <ImageIcon className="w-3.5 h-3.5 text-[var(--sv-accent)]" />
                           <span>Chọn ảnh</span>
                         </button>
-                        <span className="text-[11px] text-zinc-400 truncate">
+                        <span className="text-[11px] text-[var(--sv-ink-3)] truncate">
                           {logoInfo ? logoInfo.fileName : "Chưa chọn ảnh"}
                         </span>
                       </div>
@@ -3291,7 +3709,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                           onChange={(e) =>
                             setLogoPos(e.target.value as OverlayPosition)
                           }
-                          className="px-2 py-1 rounded-md sv-input text-[11px]"
+                          className="rounded-md sv-input sv-select-sm text-[11px]"
                         >
                           <option value="topLeft">Trên-Trái</option>
                           <option value="topRight">Trên-Phải</option>
@@ -3299,7 +3717,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                           <option value="bottomRight">Dưới-Phải</option>
                           <option value="center">Giữa</option>
                         </select>
-                        <div className="text-[11px] text-zinc-400 flex items-center gap-1.5">
+                        <div className="text-[11px] text-[var(--sv-ink-3)] flex items-center gap-1.5">
                           <span>Cỡ {logoWidthPct}%</span>
                           <input
                             type="range"
@@ -3314,7 +3732,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+                      <div className="flex items-center gap-2 text-[11px] text-[var(--sv-ink-3)]">
                         <span>Độ mờ: {Math.round(logoOpacity * 100)}%</span>
                         <input
                           type="range"
@@ -3337,7 +3755,7 @@ export const VideoEditorView = memo(function VideoEditorView({
             {toolTab === "export" && (
               <div className="space-y-3">
                 <div>
-                  <label className="block text-[11px] text-zinc-400 mb-1">
+                  <label className="block text-[11px] text-[var(--sv-ink-3)] mb-1">
                     Tên file đầu ra (.mp4)
                   </label>
                   <input
@@ -3353,14 +3771,14 @@ export const VideoEditorView = memo(function VideoEditorView({
 
                 <div>
                   <div className="flex items-center justify-between mb-1">
-                    <label className="block text-[11px] text-zinc-400">
+                    <label className="block text-[11px] text-[var(--sv-ink-3)]">
                       Thư mục lưu
                     </label>
                     {outputDirCustom && (
                       <button
                         type="button"
                         onClick={() => applyCustomOutputDir("")}
-                        className="text-[10px] text-teal-400 hover:text-teal-300 cursor-pointer"
+                        className="text-[10px] text-[var(--sv-accent)] hover:text-[var(--sv-accent)] cursor-pointer"
                         title="Quay lại thư mục mặc định theo Cài đặt"
                       >
                         Về mặc định
@@ -3388,7 +3806,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                     <button
                       type="button"
                       onClick={handlePickOutputDir}
-                      className="px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.08] text-[11px] text-zinc-200 cursor-pointer shrink-0"
+                      className="px-2.5 py-1.5 rounded-lg bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] text-[11px] text-[var(--sv-ink-2)] cursor-pointer shrink-0"
                     >
                       Chọn
                     </button>
@@ -3398,7 +3816,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                 {!willUseFastCopy && (
                   <>
                     <div>
-                      <label className="block text-[11px] text-zinc-400 mb-1">
+                      <label className="block text-[11px] text-[var(--sv-ink-3)] mb-1">
                         Chất lượng mã hóa
                       </label>
                       <select
@@ -3406,7 +3824,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                         onChange={(e) =>
                           setQuality(e.target.value as ExportQuality)
                         }
-                        className="w-full px-2.5 py-1.5 rounded-lg sv-input text-xs"
+                        className="w-full rounded-lg sv-input text-xs"
                       >
                         <option value="high">Cao (Gần như gốc)</option>
                         <option value="balanced">Cân bằng (Khuyên dùng)</option>
@@ -3415,17 +3833,32 @@ export const VideoEditorView = memo(function VideoEditorView({
                     </div>
 
                     <div>
-                      <label className="block text-[11px] text-zinc-400 mb-1">
+                      <label className="block text-[11px] text-[var(--sv-ink-3)] mb-1">
                         Bộ mã hóa (GPU / CPU)
                       </label>
                       <select
                         value={encoder}
+                        title={(() => {
+                          if (encoder === "cpu") {
+                            return "CPU (libx264 — file gọn, tương thích tối đa)";
+                          }
+                          if (encoder !== "auto") {
+                            return (
+                              availableEncoders.find((e) => e.id === encoder)?.label ??
+                              encoder
+                            );
+                          }
+                          const firstHw = availableEncoders.find((e) => e.hardware);
+                          return firstHw
+                            ? `Tự động — Ưu tiên ${firstHw.label}`
+                            : "Tự động — CPU (libx264)";
+                        })()}
                         onChange={(e) => {
                           const next = e.target.value as ExportEncoder;
                           setEncoder(next);
                           writeSavedEditorEncoder(next);
                         }}
-                        className="w-full px-2.5 py-1.5 rounded-lg sv-input text-xs"
+                        className="w-full rounded-lg sv-input text-xs"
                       >
                         <option value="auto">
                           {(() => {
@@ -3434,12 +3867,12 @@ export const VideoEditorView = memo(function VideoEditorView({
                               loadingEncoders &&
                               availableEncoders.length === 0
                             ) {
-                              return "Tự động — Đang kiểm tra GPU...";
+                              return "Tự động · Đang kiểm tra GPU...";
                             }
                             const firstHw = availableEncoders.find((e) => e.hardware);
                             return firstHw
-                              ? `Tự động — Ưu tiên ${firstHw.label}`
-                              : "Tự động — CPU (libx264)";
+                              ? `Tự động · ${firstHw.label}`
+                              : "Tự động · CPU (libx264)";
                           })()}
                         </option>
                         {availableEncoders
@@ -3453,7 +3886,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                           CPU (libx264 — file gọn, tương thích tối đa)
                         </option>
                       </select>
-                      <p className="text-[10px] text-zinc-400 mt-1 leading-snug">
+                      <p className="text-[10px] text-[var(--sv-ink-3)] mt-1 leading-snug">
                         {(() => {
                           if (
                             ffmpegAvailable &&
@@ -3478,7 +3911,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                   </>
                 )}
 
-                <div className="space-y-1.5 pt-1 text-[11px] text-zinc-300">
+                <div className="space-y-1.5 pt-1 text-[11px] text-[var(--sv-ink-2)]">
                   <label className="flex items-center gap-2 cursor-pointer">
                     <input
                       type="checkbox"
@@ -3511,12 +3944,12 @@ export const VideoEditorView = memo(function VideoEditorView({
                           .replace(/[\\/]+$/, "")
                           .toLowerCase()
                       ) && (
-                      <p className="text-[10px] text-amber-300/90 pl-5 leading-snug">
+                      <p className="text-[10px] pl-5 leading-snug" style={{ color: "var(--sv-pend)" }}>
                         Thư viện chỉ tự động đồng bộ các video nằm trong thư mục lưu chính ({saveDir}). Thư mục xuất hiện tại nằm ngoài thư mục đó.
                       </p>
                     )}
 
-                  <label className="flex items-center gap-2 cursor-pointer text-amber-200/90">
+                  <label className="flex items-center gap-2 cursor-pointer" style={{ color: "var(--sv-pend)" }}>
                     <input
                       type="checkbox"
                       checked={deleteSourcesAfter}
@@ -3525,26 +3958,34 @@ export const VideoEditorView = memo(function VideoEditorView({
                     />
                     <span>Xóa file gốc sau khi xuất thành công</span>
                   </label>
+
+                  <div className="mt-2 rounded-lg border border-[var(--sv-border)] bg-[var(--sv-bg-well)] px-2.5 py-2 text-[10.5px] leading-snug text-[var(--sv-ink-3)]">
+                    {cloudSyncEnabled
+                      ? cloudSyncAutoUpload
+                        ? "Google Drive đang bật tự động đẩy sau khi xuất xong (vào Cài đặt → Đồng bộ Drive để điều chỉnh)."
+                        : "Google Drive đã kết nối ở chế độ thủ công — bạn có thể bấm \"Đẩy lên Drive\" trong Hàng đợi xuất hoặc Thư viện."
+                      : "Chưa bật Google Drive Sync — bật trong Cài đặt nếu muốn đẩy video xuất lên Drive."}
+                  </div>
                 </div>
               </div>
             )}
           </div>
 
           {/* Pinned Bottom Export Action Bar */}
-          <div className="shrink-0 p-3 border-t border-white/[0.06] bg-black/25 space-y-2.5">
+          <div className="shrink-0 p-3 border-t border-[var(--sv-border)] bg-[var(--sv-bg-well)] space-y-2.5">
             {activeJobsCount > 0 && (
               <button
                 type="button"
                 onClick={() => setQueueDrawerOpen(true)}
-                className="w-full text-left space-y-1.5 rounded-lg bg-[#090B10] hover:bg-white/[0.04] border border-white/[0.08] p-2 transition-colors cursor-pointer"
+                className="w-full text-left space-y-1.5 rounded-lg bg-[var(--sv-bg-well)] hover:bg-[var(--sv-glass-card)] border border-[var(--sv-border)] p-2 transition-colors cursor-pointer"
               >
                 <div className="flex items-center justify-between text-[11px] gap-2">
-                  <span className="text-zinc-200 font-mono truncate">
+                  <span className="text-[var(--sv-ink-2)] font-mono truncate">
                     {runningJob
                       ? runningJob.outputFileName
                       : `${queuedJobsCount} video đang chờ`}
                   </span>
-                  <span className="font-mono tabular-nums text-teal-300 shrink-0">
+                  <span className="font-num tabular-nums text-[var(--sv-accent)] shrink-0">
                     {runningJob
                       ? `${Math.round(runningJob.percent)}%${
                           queuedJobsCount > 0 ? ` (+${queuedJobsCount} chờ)` : ""
@@ -3554,7 +3995,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                 </div>
                 <div className="w-full h-1.5 bg-white/[0.08] rounded-full overflow-hidden">
                   <div
-                    className="h-full bg-teal-500 transition-all duration-150"
+                    className="h-full bg-teal-500 transition-[width] duration-150 sv-progress-shimmer"
                     style={{
                       width: `${
                         runningJob
@@ -3567,12 +4008,12 @@ export const VideoEditorView = memo(function VideoEditorView({
               </button>
             )}
 
-            <div className="flex items-center justify-between text-[11px] text-zinc-400">
+            <div className="flex items-center justify-between text-[11px] text-[var(--sv-ink-3)]">
               <span className="truncate font-mono">{outputFileName}.mp4</span>
               <button
                 type="button"
                 onClick={() => setToolTab("export")}
-                className="text-teal-300 hover:text-teal-200 shrink-0 ml-2 cursor-pointer"
+                className="text-[var(--sv-accent)] hover:text-[var(--sv-accent)] shrink-0 ml-2 cursor-pointer"
               >
                 Cấu hình xuất
               </button>
@@ -3582,7 +4023,7 @@ export const VideoEditorView = memo(function VideoEditorView({
               type="button"
               disabled={clips.length === 0 || !ffmpegAvailable || enqueuing}
               onClick={handleExport}
-              className="w-full py-2 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:bg-white/[0.06] disabled:text-zinc-500 text-xs font-semibold text-white shadow-[0_1px_10px_rgba(20,184,166,0.22)] transition-colors cursor-pointer disabled:cursor-not-allowed"
+              className="w-full py-2 rounded-lg sv-btn-primary disabled:opacity-50 disabled:shadow-none disabled:bg-[var(--sv-glass-card)] disabled:text-[var(--sv-ink-3)] text-xs font-semibold text-white shadow-[0_1px_10px_rgba(20,184,166,0.22)] transition-colors cursor-pointer disabled:cursor-not-allowed"
             >
               {enqueuing
                 ? "Đang thêm vào hàng đợi..."
@@ -3592,19 +4033,25 @@ export const VideoEditorView = memo(function VideoEditorView({
             </button>
           </div>
         </section>
+        )}
       </div>
 
       {/* 3. BOTTOM FULL-WIDTH NLE TIMELINE DOCK */}
-      <section className="h-[222px] xl:h-[240px] shrink-0 rounded-xl sv-card flex flex-col overflow-hidden">
+      <section className="h-[192px] xl:h-[240px] shrink-0 rounded-xl sv-card flex flex-col overflow-hidden">
         {/* Timeline Action Toolbar */}
-        <div className="h-10 shrink-0 px-3.5 border-b border-white/[0.06] bg-black/25 flex items-center justify-between gap-2 overflow-x-auto">
-          <div className="flex items-center gap-1.5 shrink-0">
+        <div className="min-h-10 shrink-0 px-2.5 py-1.5 border-b border-[var(--sv-border)] bg-[var(--sv-bg-well)] flex items-center justify-between gap-1.5 flex-wrap">
+          <div className="flex items-center gap-1.5 flex-wrap">
             <button
               type="button"
               disabled={!activeClip}
               onClick={() => splitAtTime(currentTimeRef.current)}
               title="Tách đôi đoạn tại vị trí con trỏ (S)"
-              className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 disabled:opacity-35 text-[11px] font-medium text-amber-200 cursor-pointer disabled:cursor-not-allowed"
+              className="flex items-center gap-1 px-2.5 py-1 rounded-md border disabled:opacity-45 text-[11px] font-medium hover:brightness-95 cursor-pointer disabled:cursor-not-allowed"
+              style={{
+                background: "var(--sv-pend-soft)",
+                borderColor: "var(--sv-pend-line)",
+                color: "var(--sv-pend)",
+              }}
             >
               <Scissors className="w-3 h-3" />
               <span>Cắt tại con trỏ</span>
@@ -3615,7 +4062,12 @@ export const VideoEditorView = memo(function VideoEditorView({
               disabled={!activeClip || activeSegments.length <= 1}
               onClick={() => deleteSegmentAtIndex(safeSegIdx)}
               title="Xóa đoạn đang chọn (Delete)"
-              className="flex items-center gap-1 px-2 py-1 rounded-md bg-rose-500/12 hover:bg-rose-500/22 border border-rose-500/25 disabled:opacity-35 text-[11px] font-medium text-rose-200 cursor-pointer disabled:cursor-not-allowed"
+              className="flex items-center gap-1 px-2 py-1 rounded-md border disabled:opacity-45 text-[11px] font-medium hover:brightness-95 cursor-pointer disabled:cursor-not-allowed"
+              style={{
+                background: "var(--sv-rec-soft)",
+                borderColor: "var(--sv-rec-line)",
+                color: "var(--sv-rec)",
+              }}
             >
               <Trash2 className="w-3 h-3" />
               <span>Xóa đoạn</span>
@@ -3626,7 +4078,7 @@ export const VideoEditorView = memo(function VideoEditorView({
               disabled={!activeClip}
               onClick={() => trimSegmentStartAtTime(safeSegIdx, currentTimeRef.current)}
               title="Đặt điểm bắt đầu đoạn tại con trỏ (bỏ phần trước)"
-              className="flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.07] disabled:opacity-35 text-[11px] text-teal-300 cursor-pointer disabled:cursor-not-allowed"
+              className="flex items-center gap-1 px-2 py-1 rounded-md bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] disabled:opacity-35 text-[11px] text-[var(--sv-accent)] cursor-pointer disabled:cursor-not-allowed"
             >
               <ChevronFirst className="w-3.5 h-3.5" />
               <span>Đặt Đầu</span>
@@ -3637,7 +4089,7 @@ export const VideoEditorView = memo(function VideoEditorView({
               disabled={!activeClip}
               onClick={() => trimSegmentEndAtTime(safeSegIdx, currentTimeRef.current)}
               title="Đặt điểm kết thúc đoạn tại con trỏ (bỏ phần sau)"
-              className="flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.07] disabled:opacity-35 text-[11px] text-teal-300 cursor-pointer disabled:cursor-not-allowed"
+              className="flex items-center gap-1 px-2 py-1 rounded-md bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] disabled:opacity-35 text-[11px] text-[var(--sv-accent)] cursor-pointer disabled:cursor-not-allowed"
             >
               <span>Đặt Cuối</span>
               <ChevronLast className="w-3.5 h-3.5" />
@@ -3651,7 +4103,7 @@ export const VideoEditorView = memo(function VideoEditorView({
               onClick={handleUndo}
               title="Hoàn tác (Ctrl+Z)"
               aria-label="Hoàn tác"
-              className="p-1.5 rounded-md bg-white/[0.04] hover:bg-white/[0.1] disabled:opacity-30 text-zinc-300 cursor-pointer disabled:cursor-not-allowed"
+              className="p-1.5 rounded-md bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] disabled:opacity-30 text-[var(--sv-ink-2)] cursor-pointer disabled:cursor-not-allowed"
             >
               <Undo2 className="w-3.5 h-3.5" />
             </button>
@@ -3661,7 +4113,7 @@ export const VideoEditorView = memo(function VideoEditorView({
               onClick={handleRedo}
               title="Làm lại (Ctrl+Y)"
               aria-label="Làm lại"
-              className="p-1.5 rounded-md bg-white/[0.04] hover:bg-white/[0.1] disabled:opacity-30 text-zinc-300 cursor-pointer disabled:cursor-not-allowed"
+              className="p-1.5 rounded-md bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] disabled:opacity-30 text-[var(--sv-ink-2)] cursor-pointer disabled:cursor-not-allowed"
             >
               <Redo2 className="w-3.5 h-3.5" />
             </button>
@@ -3671,7 +4123,7 @@ export const VideoEditorView = memo(function VideoEditorView({
               disabled={!activeClip}
               onClick={handleAddSegment}
               title="Thêm một đoạn mới"
-              className="flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.05] hover:bg-white/[0.1] disabled:opacity-35 text-[11px] text-zinc-200 cursor-pointer disabled:cursor-not-allowed"
+              className="flex items-center gap-1 px-2 py-1 rounded-md bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] disabled:opacity-35 text-[11px] text-[var(--sv-ink-2)] cursor-pointer disabled:cursor-not-allowed"
             >
               <Plus className="w-3 h-3" />
               <span>Thêm</span>
@@ -3682,7 +4134,7 @@ export const VideoEditorView = memo(function VideoEditorView({
               disabled={!activeClip}
               onClick={handleResetSegments}
               title="Đặt lại toàn bộ clip thành 1 đoạn"
-              className="p-1.5 rounded-md hover:bg-white/[0.07] disabled:opacity-35 text-zinc-400 hover:text-zinc-200 cursor-pointer disabled:cursor-not-allowed"
+              className="p-1.5 rounded-md hover:bg-white/[0.07] disabled:opacity-35 text-[var(--sv-ink-3)] hover:text-[var(--sv-ink-2)] cursor-pointer disabled:cursor-not-allowed"
             >
               <RotateCcw className="w-3.5 h-3.5" />
             </button>
@@ -3696,8 +4148,8 @@ export const VideoEditorView = memo(function VideoEditorView({
               title="Mở bảng Lọc cảnh thừa tự động"
               className={`flex items-center gap-1 px-2 py-1 rounded-md border disabled:opacity-35 text-[11px] font-medium cursor-pointer disabled:cursor-not-allowed ${
                 toolTab === "smart"
-                  ? "bg-teal-500/20 border-teal-400/50 text-teal-200"
-                  : "bg-teal-500/10 hover:bg-teal-500/20 border-teal-500/25 text-teal-200"
+                  ? "bg-teal-500/20 border-[var(--sv-accent-line)] text-[var(--sv-accent)]"
+                  : "bg-teal-500/10 hover:bg-teal-500/20 border-teal-500/25 text-[var(--sv-accent)]"
               }`}
             >
               <Sparkles className="w-3 h-3" />
@@ -3719,15 +4171,15 @@ export const VideoEditorView = memo(function VideoEditorView({
                   ? "Mở Lưới cảnh (Storyboard)"
                   : "Quét thông minh trước để mở Lưới cảnh"
               }
-              className="flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] disabled:opacity-35 text-[11px] text-zinc-200 cursor-pointer disabled:cursor-not-allowed"
+              className="flex items-center gap-1 px-2 py-1 rounded-md bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] disabled:opacity-35 text-[11px] text-[var(--sv-ink-2)] cursor-pointer disabled:cursor-not-allowed"
             >
-              <Grid className="w-3 h-3 text-teal-400" />
+              <Grid className="w-3 h-3 text-[var(--sv-accent)]" />
               <span>Lưới cảnh</span>
             </button>
 
             {markInSecs !== null && markOutSecs !== null && (
               <div className="flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-sky-500/15 border border-sky-400/35 text-[10.5px] text-sky-200">
-                <span className="font-mono tabular-nums">
+                <span className="font-num tabular-nums">
                   I-O: {formatTimeSec(Math.min(markInSecs, markOutSecs))}→
                   {formatTimeSec(Math.max(markInSecs, markOutSecs))}
                 </span>
@@ -3763,7 +4215,7 @@ export const VideoEditorView = memo(function VideoEditorView({
           <div className="flex items-center gap-2 shrink-0">
             <label
               title="Khi phát xem trước, tự động nhảy qua các phần đã bị cắt bỏ"
-              className="flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer px-2 py-1 rounded-md bg-white/[0.03] border border-white/[0.06]"
+              className="flex items-center gap-1.5 text-[11px] text-[var(--sv-ink-2)] cursor-pointer px-2 py-1 rounded-md bg-white/[0.03] border border-[var(--sv-border)]"
             >
               <input
                 type="checkbox"
@@ -3775,7 +4227,7 @@ export const VideoEditorView = memo(function VideoEditorView({
             </label>
 
             {/* Timeline Zoom Controls */}
-            <div className="flex items-center gap-1 bg-[#090B10] border border-white/[0.07] rounded-md px-1.5 py-0.5">
+            <div className="flex items-center gap-1 bg-[var(--sv-bg-well)] border border-[var(--sv-border)] rounded-md px-1.5 py-0.5">
               <button
                 type="button"
                 disabled={!activeClip || timelineZoom <= 1}
@@ -3784,7 +4236,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                 }
                 title="Thu nhỏ timeline"
                 aria-label="Thu nhỏ timeline"
-                className="p-0.5 text-zinc-400 hover:text-zinc-100 disabled:opacity-30 cursor-pointer"
+                className="p-0.5 text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] disabled:opacity-30 cursor-pointer"
               >
                 <ZoomOut className="w-3.5 h-3.5" />
               </button>
@@ -3793,7 +4245,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                 disabled={!activeClip}
                 onClick={() => setTimelineZoom(1)}
                 title="Đặt lại zoom 1x"
-                className="text-[10.5px] font-mono tabular-nums text-zinc-300 px-1 cursor-pointer"
+                className="text-[10.5px] font-num tabular-nums text-[var(--sv-ink-2)] px-1 cursor-pointer"
               >
                 {timelineZoom}x
               </button>
@@ -3807,7 +4259,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                 }
                 title="Phóng to timeline (hoặc Ctrl + Cuộn chuột)"
                 aria-label="Phóng to timeline"
-                className="p-0.5 text-zinc-400 hover:text-zinc-100 disabled:opacity-30 cursor-pointer"
+                className="p-0.5 text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] disabled:opacity-30 cursor-pointer"
               >
                 <ZoomIn className="w-3.5 h-3.5" />
               </button>
@@ -3817,8 +4269,8 @@ export const VideoEditorView = memo(function VideoEditorView({
 
         {/* Segment Selector Pills */}
         {activeClip && (
-          <div className="h-8 shrink-0 px-3.5 border-b border-white/[0.05] bg-[#0B0E15] flex items-center gap-1.5 overflow-x-auto">
-            <span className="text-[10.5px] text-zinc-500 shrink-0 mr-1">
+          <div className="h-8 shrink-0 px-3.5 border-b border-white/[0.05] bg-[var(--sv-bg-well)] flex items-center gap-1.5 overflow-x-auto">
+            <span className="text-[10.5px] text-[var(--sv-ink-3)] shrink-0 mr-1">
               Chuột phải trên timeline để cắt / xóa đoạn:
             </span>
             {activeSegments.map((seg, i) => (
@@ -3829,10 +4281,10 @@ export const VideoEditorView = memo(function VideoEditorView({
                   seekTo(seg.startSecs);
                 }}
                 onContextMenu={(e) => handleTimelineContextMenu(e, i)}
-                className={`flex items-center gap-1.5 px-2 py-0.5 rounded text-[10.5px] font-mono tabular-nums border cursor-pointer shrink-0 transition-colors ${
+                className={`flex items-center gap-1.5 px-2 py-0.5 rounded text-[10.5px] font-num tabular-nums border cursor-pointer shrink-0 transition-colors ${
                   i === safeSegIdx
-                    ? "bg-teal-500/18 border-teal-400/50 text-teal-200"
-                    : "bg-white/[0.03] border-white/[0.07] text-zinc-400 hover:text-zinc-200"
+                    ? "bg-teal-500/18 border-[var(--sv-accent-line)] text-[var(--sv-accent)]"
+                    : "bg-white/[0.03] border-[var(--sv-border)] text-[var(--sv-ink-3)] hover:text-[var(--sv-ink-2)]"
                 }`}
               >
                 <span>
@@ -3846,7 +4298,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                       deleteSegmentAtIndex(i);
                     }}
                     title="Xóa đoạn này"
-                    className="text-zinc-400 hover:text-rose-300 cursor-pointer"
+                    className="text-[var(--sv-ink-3)] hover:text-rose-300 cursor-pointer"
                   >
                     <X className="w-3 h-3" />
                   </button>
@@ -3857,22 +4309,22 @@ export const VideoEditorView = memo(function VideoEditorView({
         )}
 
         {/* Multi-Track Canvas with Scroll & Zoom */}
-        <div className="flex-1 min-h-0 flex bg-[#080A0F]">
+        <div className="flex-1 min-h-0 flex bg-[var(--sv-bg-well)]">
           {/* Fixed Left Track Labels Column */}
-          <div className="w-16 shrink-0 border-r border-white/[0.06] bg-[#0B0E15] flex flex-col">
-            <div className="h-6 shrink-0 border-b border-white/[0.06] flex items-center justify-center text-[10px] font-mono text-zinc-500">
+          <div className="w-16 shrink-0 border-r border-[var(--sv-border)] bg-[var(--sv-bg-well)] flex flex-col">
+            <div className="h-6 shrink-0 border-b border-[var(--sv-border)] flex items-center justify-center text-[10px] font-mono text-[var(--sv-ink-3)]">
               TC
             </div>
-            <div className="flex-1 flex items-center justify-center gap-1 text-[10.5px] font-mono font-semibold text-teal-300 border-b border-white/[0.05]">
-              <Film className="w-3 h-3 text-teal-400" />
+            <div className="flex-1 flex items-center justify-center gap-1 text-[10.5px] font-mono font-semibold text-[var(--sv-accent)] border-b border-[var(--sv-border)]">
+              <Film className="w-3 h-3 text-[var(--sv-accent)]" />
               <span>V1</span>
             </div>
-            <div className="h-9 flex items-center justify-center gap-1 text-[10.5px] font-mono font-semibold text-emerald-300/90 border-b border-white/[0.05]">
-              <Volume2 className="w-3 h-3 text-emerald-400/80" />
+            <div className="h-9 flex items-center justify-center gap-1 text-[10.5px] font-mono font-semibold text-[var(--sv-ok)] border-b border-[var(--sv-border)]">
+              <Volume2 className="w-3 h-3 text-[var(--sv-ok)]" />
               <span>A1</span>
             </div>
-            <div className="h-6 flex items-center justify-center gap-1 text-[10px] font-mono font-semibold text-zinc-400">
-              <Type className="w-3 h-3 text-zinc-500" />
+            <div className="h-6 flex items-center justify-center gap-1 text-[10px] font-mono font-semibold text-[var(--sv-ink-3)]">
+              <Type className="w-3 h-3 text-[var(--sv-ink-3)]" />
               <span>T1</span>
             </div>
           </div>
@@ -3903,7 +4355,7 @@ export const VideoEditorView = memo(function VideoEditorView({
               className="h-full flex flex-col relative sv-timeline-grid cursor-pointer"
             >
               {/* Time Ruler */}
-              <div className="h-6 shrink-0 relative border-b border-white/[0.06] bg-[#0B0E15] overflow-hidden">
+              <div className="h-6 shrink-0 relative border-b border-[var(--sv-border)] bg-[var(--sv-bg-well)] overflow-hidden">
                 {activeClip && markInSecs !== null && markOutSecs !== null && (
                   <div
                     style={{
@@ -3925,7 +4377,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                   <div
                     key={idx}
                     style={{ left: `${tick.pct}%` }}
-                    className={`absolute top-0 bottom-0 flex items-center text-[9.5px] font-mono tabular-nums text-zinc-500 pointer-events-none ${
+                    className={`absolute top-0 bottom-0 flex items-center text-[9.5px] font-num tabular-nums text-[var(--sv-ink-3)] pointer-events-none ${
                       idx === rulerTicks.length - 1
                         ? "-translate-x-full pr-1.5"
                         : idx > 0
@@ -3939,7 +4391,7 @@ export const VideoEditorView = memo(function VideoEditorView({
               </div>
 
               {/* Track V1: Video Segments */}
-              <div className="relative flex-1 bg-black/25 border-b border-white/[0.05]">
+              <div className="relative flex-1 bg-[var(--sv-bg-well)] border-b border-white/[0.05]">
                 {/* Smart Cut Dead Region Overlays */}
                 {activeClip &&
                   smartCutResult &&
@@ -3990,7 +4442,8 @@ export const VideoEditorView = memo(function VideoEditorView({
                         onContextMenu={(e) => handleTimelineContextMenu(e, i)}
                         style={{
                           left: `${leftPct}%`,
-                          width: `${Math.max(1.2, widthPct)}%`,
+                          width: `${Math.max(0.5, widthPct)}%`,
+                          minWidth: "4px",
                         }}
                         className={`absolute top-1.5 bottom-1.5 rounded-md overflow-hidden transition-colors ${
                           selected
@@ -3999,10 +4452,10 @@ export const VideoEditorView = memo(function VideoEditorView({
                         }`}
                       >
                         <div className="px-3 h-full flex items-center justify-between gap-2 pointer-events-none">
-                          <span className="text-[11px] font-medium text-zinc-100 truncate">
+                          <span className="text-[11px] font-medium text-[var(--sv-ink)] truncate">
                             Đoạn {i + 1} • {activeClip.fileName}
                           </span>
-                          <span className="text-[10px] font-mono tabular-nums text-teal-200/90 shrink-0">
+                          <span className="text-[10px] font-num tabular-nums text-[var(--sv-accent)]/90 shrink-0">
                             {formatDuration(seg.endSecs - seg.startSecs)}
                           </span>
                         </div>
@@ -4057,7 +4510,7 @@ export const VideoEditorView = memo(function VideoEditorView({
               </div>
 
               {/* Track A1: Audio Waveform Lane */}
-              <div className="relative h-9 shrink-0 bg-black/15 border-b border-white/[0.05]">
+              <div className="relative h-9 shrink-0 bg-[var(--sv-bg-well)] border-b border-[var(--sv-border)]">
                 {activeClip?.analysis?.waveformPeaks?.length ? (
                   <canvas
                     ref={waveformCanvasRef}
@@ -4080,15 +4533,17 @@ export const VideoEditorView = memo(function VideoEditorView({
                         style={{
                           left: `${leftPct}%`,
                           width: `${Math.max(1.2, widthPct)}%`,
+                          background: isAudioOff
+                            ? "var(--sv-tag-bg)"
+                            : "var(--sv-ok-soft)",
+                          borderColor: isAudioOff
+                            ? "var(--sv-tag-line)"
+                            : "var(--sv-ok-line)",
                         }}
-                        className={`absolute top-1 bottom-1 rounded px-1 flex items-center gap-[2px] overflow-hidden border ${
-                          isAudioOff
-                            ? "bg-zinc-800/30 border-zinc-700/40"
-                            : "bg-emerald-500/12 border-emerald-500/30"
-                        }`}
+                        className="absolute top-1 bottom-1 rounded px-1 flex items-center gap-[2px] overflow-hidden border"
                       >
                         {isAudioOff ? (
-                          <div className="w-full h-px bg-zinc-600/60" />
+                          <div className="w-full h-px bg-[var(--sv-ink-3)]/50" />
                         ) : (
                           WAVEFORM_BARS.map((h, barIdx) => (
                             <span
@@ -4099,8 +4554,10 @@ export const VideoEditorView = memo(function VideoEditorView({
                                   15,
                                   92
                                 )}%`,
+                                background: "var(--sv-ok)",
+                                opacity: 0.65,
                               }}
-                              className="flex-1 min-w-[2px] rounded-full bg-emerald-400/55"
+                              className="flex-1 min-w-[2px] rounded-full"
                             />
                           ))
                         )}
@@ -4117,25 +4574,32 @@ export const VideoEditorView = memo(function VideoEditorView({
                   e.stopPropagation();
                   setToolTab("overlay");
                 }}
-                className="relative h-6 shrink-0 bg-black/10 flex items-center px-2.5 gap-2"
+                className="relative h-6 shrink-0 bg-[var(--sv-bg-surface)] flex items-center px-2.5 gap-2 cursor-pointer"
               >
                 {textActive || logoActive ? (
                   <>
                     {textActive && (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-violet-500/20 border border-violet-400/40 text-[10px] text-violet-200 truncate max-w-[220px]">
+                      <span
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] truncate max-w-[220px]"
+                        style={{
+                          background: "var(--sv-accent-soft)",
+                          borderColor: "var(--sv-accent-line)",
+                          color: "var(--sv-accent)",
+                        }}
+                      >
                         <Type className="w-2.5 h-2.5 shrink-0" />
                         <span className="truncate">{textContent}</span>
                       </span>
                     )}
                     {logoActive && logoInfo && (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-500/20 border border-sky-400/40 text-[10px] text-sky-200 truncate max-w-[180px]">
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded sv-plat-tag text-[10px] truncate max-w-[180px]">
                         <ImageIcon className="w-2.5 h-2.5 shrink-0" />
                         <span className="truncate">{logoInfo.fileName}</span>
                       </span>
                     )}
                   </>
                 ) : (
-                  <span className="text-[10px] text-zinc-600 hover:text-zinc-400 transition-colors">
+                  <span className="text-[10px] text-[var(--sv-ink-3)] hover:text-[var(--sv-ink-2)] transition-colors">
                     Track Chữ / Logo — nhấn để thêm watermark
                   </span>
                 )}
@@ -4146,14 +4610,50 @@ export const VideoEditorView = memo(function VideoEditorView({
                 <div
                   ref={hoverLineRef}
                   style={{ opacity: 0 }}
-                  className="absolute top-0 bottom-0 w-px bg-white/30 pointer-events-none z-10 transition-opacity duration-75"
+                  className="absolute top-0 bottom-0 w-px bg-[var(--sv-accent)]/60 pointer-events-none z-10 transition-opacity duration-75"
                 >
                   <span
                     ref={hoverLabelRef}
-                    className="absolute top-0.5 left-1 px-1 py-0.2 rounded bg-zinc-900/90 border border-white/15 text-[9px] font-mono tabular-nums text-zinc-200 whitespace-nowrap"
+                    className="absolute top-0.5 left-1 px-1.5 py-0.5 rounded sv-glass-float text-[9px] font-num tabular-nums text-[var(--sv-ink)] whitespace-nowrap"
                   />
                 </div>
               )}
+
+              {/* Live Bookmark Pin Markers (synced from Live Preview / Multi-View) */}
+              {activeClip &&
+                activeClip.durationSecs > 0 &&
+                clipBookmarks.map((bm) => {
+                  const pct = Math.max(
+                    0,
+                    Math.min(100, (bm.offsetSecs / activeClip.durationSecs) * 100)
+                  );
+                  return (
+                    <button
+                      key={bm.id}
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        seekTo(bm.offsetSecs, true);
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const targetId = bm.id;
+                        setClipBookmarks((prev) => prev.filter((x) => x.id !== targetId));
+                        api.deleteSessionBookmark(targetId).catch(() => {
+                          setClipBookmarks((prev) => [...prev, bm]);
+                        });
+                      }}
+                      title={`${bm.label} (${formatTimeSec(bm.offsetSecs)}) — bấm để nhảy tới • chuột phải để xóa`}
+                      aria-label={`Bookmark ${bm.label}`}
+                      style={{ left: `${pct}%` }}
+                      className="absolute top-0 bottom-0 -translate-x-1/2 w-2 flex flex-col items-center z-20 group cursor-pointer"
+                    >
+                      <span className="w-2.5 h-2.5 rounded-full bg-amber-400 border border-amber-900 shadow group-hover:scale-125 transition-transform" />
+                      <span className="flex-1 w-[1.5px] bg-amber-400/75" />
+                    </button>
+                  );
+                })}
 
               {/* Smooth DOM-Driven Playhead Line */}
               {activeClip && (
@@ -4175,12 +4675,12 @@ export const VideoEditorView = memo(function VideoEditorView({
         <div
           onMouseDown={(e) => e.stopPropagation()}
           style={{ left: contextMenu.x, top: contextMenu.y }}
-          className="fixed z-50 w-64 rounded-xl bg-[#131824] border border-white/[0.14] shadow-2xl py-1.5 text-xs text-zinc-200"
+          className="fixed z-50 w-64 rounded-xl bg-[var(--sv-glass-card)] border border-[var(--sv-border-strong)] shadow-2xl py-1.5 text-xs text-[var(--sv-ink-2)]"
         >
-          <div className="px-3 py-1.5 border-b border-white/[0.07] flex items-center justify-between text-[11px] font-mono text-zinc-400">
+          <div className="px-3 py-1.5 border-b border-[var(--sv-border)] flex items-center justify-between text-[11px] font-num text-[var(--sv-ink-3)]">
             <span>Vị trí: {formatTimeSec(contextMenu.timeSecs)}</span>
             {contextMenu.segIdx !== null && (
-              <span className="text-teal-300">Đoạn #{contextMenu.segIdx + 1}</span>
+              <span className="text-[var(--sv-accent)]">Đoạn #{contextMenu.segIdx + 1}</span>
             )}
           </div>
 
@@ -4213,7 +4713,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                 }}
                 className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-white/[0.07] cursor-pointer"
               >
-                <ChevronFirst className="w-3.5 h-3.5 text-teal-400 shrink-0" />
+                <ChevronFirst className="w-3.5 h-3.5 text-[var(--sv-accent)] shrink-0" />
                 <span>Cắt bỏ phần trước vị trí này</span>
               </button>
 
@@ -4228,7 +4728,7 @@ export const VideoEditorView = memo(function VideoEditorView({
                 }}
                 className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-white/[0.07] cursor-pointer"
               >
-                <ChevronLast className="w-3.5 h-3.5 text-teal-400 shrink-0" />
+                <ChevronLast className="w-3.5 h-3.5 text-[var(--sv-accent)] shrink-0" />
                 <span>Cắt bỏ phần sau vị trí này</span>
               </button>
             </>
@@ -4243,13 +4743,13 @@ export const VideoEditorView = memo(function VideoEditorView({
             }}
             className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-white/[0.07] cursor-pointer"
           >
-            <Play className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+            <Play className="w-3.5 h-3.5 text-[var(--sv-ink-3)] shrink-0" />
             <span>Đưa con trỏ tới vị trí này</span>
           </button>
 
           {contextMenu.segIdx !== null && (
             <>
-              <div className="my-1 border-t border-white/[0.07]" />
+              <div className="my-1 border-t border-[var(--sv-border)]" />
               {activeSegments.length > 1 && (
                 <button
                   type="button"
@@ -4324,6 +4824,14 @@ export const VideoEditorView = memo(function VideoEditorView({
         onClose={() => setLibraryPickerOpen(false)}
       />
 
+      <HotkeyModal
+        open={hotkeyModalOpen}
+        hotkeys={hotkeys}
+        onUpdate={handleUpdateHotkey}
+        onReset={handleResetHotkeys}
+        onClose={() => setHotkeyModalOpen(false)}
+      />
+
       <ExportQueueDrawer
         open={queueDrawerOpen}
         jobs={exportQueue}
@@ -4337,6 +4845,7 @@ export const VideoEditorView = memo(function VideoEditorView({
           });
         }}
         onGoToLibrary={onGoToLibrary}
+        onUploadToDrive={onUploadExportJobToDrive}
         onViewJobLogs={
           onViewJobLogs
             ? (jobId) => {

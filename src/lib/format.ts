@@ -22,6 +22,13 @@ export function formatDuration(totalSecs: number): string {
   return `${pad(mins)}:${pad(secs)}`;
 }
 
+export function formatCompactCount(count: number): string {
+  if (!Number.isFinite(count) || count < 0) return "0";
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1).replace(/\.0$/, "")}K`;
+  return String(Math.floor(count));
+}
+
 export function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB", "TB"];
@@ -68,6 +75,9 @@ export function recordModeLabel(
   return effective === "askApproval" ? "Hỏi duyệt" : "Tự quay";
 }
 
+// Strict Studio Discipline: all 24+ platforms share a unified monochrome badge token.
+const MONO_BADGE = "sv-plat-tag";
+
 export function platformMeta(p: Platform): {
   tag: string;
   label: string;
@@ -75,55 +85,39 @@ export function platformMeta(p: Platform): {
 } {
   switch (p) {
     case "chaturbate":
-      return { tag: "CB", label: "Chaturbate", badgeClass: "bg-amber-500/12 text-amber-300 border-amber-500/25" };
+      return { tag: "CB", label: "Chaturbate", badgeClass: MONO_BADGE };
     case "stripchat":
-      return { tag: "SC", label: "Stripchat", badgeClass: "bg-rose-500/12 text-rose-300 border-rose-500/25" };
+      return { tag: "SC", label: "Stripchat", badgeClass: MONO_BADGE };
     case "bongaCams":
-      return { tag: "BC", label: "BongaCams", badgeClass: "bg-pink-500/12 text-pink-300 border-pink-500/25" };
+      return { tag: "BC", label: "BongaCams", badgeClass: MONO_BADGE };
     case "cam4":
-      return { tag: "C4", label: "CAM4", badgeClass: "bg-orange-500/12 text-orange-300 border-orange-500/25" };
+      return { tag: "C4", label: "CAM4", badgeClass: MONO_BADGE };
     case "camSoda":
-      return { tag: "CS", label: "CamSoda", badgeClass: "bg-cyan-500/12 text-cyan-300 border-cyan-500/25" };
+      return { tag: "CS", label: "CamSoda", badgeClass: MONO_BADGE };
+    case "myFreeCams":
+      return { tag: "MFC", label: "MyFreeCams", badgeClass: MONO_BADGE };
+    case "sinParty":
+      return { tag: "SP", label: "SinParty", badgeClass: MONO_BADGE };
     case "youtube":
-      return { tag: "YT", label: "YouTube", badgeClass: "bg-red-500/12 text-red-300 border-red-500/25" };
+      return { tag: "YT", label: "YouTube", badgeClass: MONO_BADGE };
     case "twitch":
-      return { tag: "TW", label: "Twitch", badgeClass: "bg-purple-500/12 text-purple-300 border-purple-500/25" };
+      return { tag: "TW", label: "Twitch", badgeClass: MONO_BADGE };
     case "kick":
-      return { tag: "KK", label: "Kick", badgeClass: "bg-lime-500/12 text-lime-300 border-lime-500/25" };
-    case "rumble":
-      return { tag: "RB", label: "Rumble", badgeClass: "bg-emerald-500/12 text-emerald-300 border-emerald-500/25" };
-    case "trovo":
-      return { tag: "TV", label: "Trovo", badgeClass: "bg-green-500/12 text-green-300 border-green-500/25" };
-    case "vkPlay":
-      return { tag: "VK", label: "VK Play", badgeClass: "bg-blue-500/12 text-blue-300 border-blue-500/25" };
+      return { tag: "KK", label: "Kick", badgeClass: MONO_BADGE };
     case "tiktok":
-      return { tag: "TT", label: "TikTok Live", badgeClass: "bg-fuchsia-500/12 text-fuchsia-300 border-fuchsia-500/25" };
+      return { tag: "TT", label: "TikTok Live", badgeClass: MONO_BADGE };
     case "facebook":
-      return { tag: "FB", label: "Facebook Live", badgeClass: "bg-blue-500/12 text-blue-300 border-blue-500/25" };
-    case "instagram":
-      return { tag: "IG", label: "Instagram Live", badgeClass: "bg-pink-500/12 text-pink-300 border-pink-500/25" };
-    case "twitter":
-      return { tag: "X", label: "X / Twitter", badgeClass: "bg-zinc-400/12 text-zinc-200 border-zinc-400/25" };
+      return { tag: "FB", label: "Facebook Live", badgeClass: MONO_BADGE };
     case "bigo":
-      return { tag: "BG", label: "Bigo Live", badgeClass: "bg-sky-500/12 text-sky-300 border-sky-500/25" };
+      return { tag: "BG", label: "Bigo Live", badgeClass: MONO_BADGE };
     case "bilibili":
-      return { tag: "BL", label: "Bilibili Live", badgeClass: "bg-sky-400/12 text-sky-200 border-sky-400/25" };
-    case "douyin":
-      return { tag: "DY", label: "Douyin Live", badgeClass: "bg-rose-400/12 text-rose-200 border-rose-400/25" };
-    case "huya":
-      return { tag: "HY", label: "Huya", badgeClass: "bg-amber-400/12 text-amber-200 border-amber-400/25" };
-    case "douyu":
-      return { tag: "DU", label: "Douyu", badgeClass: "bg-orange-400/12 text-orange-200 border-orange-400/25" };
-    case "soop":
-      return { tag: "SP", label: "SOOP", badgeClass: "bg-indigo-500/12 text-indigo-300 border-indigo-500/25" };
+      return { tag: "BL", label: "Bilibili Live", badgeClass: MONO_BADGE };
     case "twitCasting":
-      return { tag: "TC", label: "TwitCasting", badgeClass: "bg-blue-400/12 text-blue-200 border-blue-400/25" };
-    case "nicoNico":
-      return { tag: "NN", label: "NicoNico", badgeClass: "bg-zinc-500/15 text-zinc-200 border-zinc-500/25" };
+      return { tag: "TC", label: "TwitCasting", badgeClass: MONO_BADGE };
     case "directStream":
-      return { tag: "RAW", label: "Luồng trực tiếp", badgeClass: "bg-teal-500/12 text-teal-300 border-teal-500/25" };
+      return { tag: "RAW", label: "Luồng trực tiếp", badgeClass: MONO_BADGE };
     default:
-      return { tag: "WEB", label: "Khác", badgeClass: "bg-zinc-500/15 text-zinc-300 border-zinc-500/25" };
+      return { tag: "WEB", label: "Khác", badgeClass: MONO_BADGE };
   }
 }
 
@@ -137,114 +131,135 @@ export function statusMeta(status: ChannelStatus): {
     case "recording":
       return {
         label: "Đang quay",
-        dotClass: "bg-rose-500 animate-pulse shadow-[0_0_8px_rgba(244,63,94,0.8)]",
-        pillClass: "bg-rose-500/15 text-rose-300 border-rose-500/35",
-        railClass: "bg-rose-500 shadow-[0_0_12px_rgba(244,63,94,0.45)]",
+        dotClass: "sv-rec-halo",
+        pillClass:
+          "bg-[var(--sv-rec-soft)] text-[var(--sv-rec)] border-[var(--sv-rec-line)]",
+        railClass: "bg-[var(--sv-rec)]",
       };
     case "graceWait":
       return {
         label: "Chờ nối lại",
-        dotClass: "bg-amber-400 animate-pulse",
-        pillClass: "bg-amber-500/15 text-amber-300 border-amber-500/35",
-        railClass: "bg-amber-400",
+        dotClass: "bg-[var(--sv-pend)] animate-pulse",
+        pillClass:
+          "bg-[var(--sv-pend-soft)] text-[var(--sv-pend)] border-[var(--sv-pend-line)]",
+        railClass: "bg-[var(--sv-pend)]",
       };
     case "checking":
       return {
         label: "Đang kiểm tra",
-        dotClass: "bg-sky-400 animate-ping",
-        pillClass: "bg-sky-500/15 text-sky-300 border-sky-500/30",
-        railClass: "bg-sky-400",
+        dotClass: "bg-[var(--sv-accent)] animate-pulse",
+        pillClass:
+          "bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] border-[var(--sv-accent-line)]",
+        railClass: "bg-[var(--sv-accent)]",
       };
     case "pendingApproval":
       return {
         label: "Chờ duyệt",
-        dotClass: "bg-amber-400 animate-pulse shadow-[0_0_8px_rgba(251,191,36,0.7)]",
-        pillClass: "bg-amber-500/20 text-amber-200 border-amber-400/45",
-        railClass: "bg-amber-400 shadow-[0_0_12px_rgba(251,191,36,0.4)]",
+        dotClass: "bg-[var(--sv-pend)] animate-pulse",
+        pillClass:
+          "bg-[var(--sv-pend-soft)] text-[var(--sv-pend)] border-[var(--sv-pend-line)]",
+        railClass: "bg-[var(--sv-pend)]",
       };
     case "declinedLive":
       return {
         label: "Đã bỏ qua live",
-        dotClass: "bg-zinc-400",
-        pillClass: "bg-zinc-800/80 text-zinc-300 border-zinc-700",
-        railClass: "bg-zinc-600",
+        dotClass: "bg-[var(--sv-ink-3)]",
+        pillClass: "sv-plat-tag",
+        railClass: "bg-[var(--sv-border-strong)]",
+      };
+    case "filteredOut":
+      return {
+        label: "Lọc tiêu đề",
+        dotClass: "bg-indigo-400",
+        pillClass:
+          "bg-indigo-500/15 text-indigo-300 border-indigo-500/30",
+        railClass: "bg-indigo-400/70",
       };
     case "monitoring":
       return {
         label: "Đang theo dõi",
-        dotClass: "bg-emerald-400",
-        pillClass: "bg-emerald-500/12 text-emerald-300 border-emerald-500/25",
-        railClass: "bg-emerald-500/80",
+        dotClass: "bg-[var(--sv-ok)]",
+        pillClass:
+          "bg-[var(--sv-ok-soft)] text-[var(--sv-ok)] border-[var(--sv-ok-line)]",
+        railClass: "bg-[var(--sv-ok)]",
       };
     case "private":
       return {
         label: "Đang Private",
-        dotClass: "bg-violet-400 animate-pulse shadow-[0_0_8px_rgba(167,139,250,0.75)]",
-        pillClass: "bg-violet-500/15 text-violet-300 border-violet-500/35",
-        railClass: "bg-violet-500",
+        dotClass: "bg-[var(--sv-pend)] animate-pulse",
+        pillClass:
+          "bg-[var(--sv-pend-soft)] text-[var(--sv-pend)] border-[var(--sv-pend-line)]",
+        railClass: "bg-[var(--sv-pend)]",
       };
     case "pausedByUser":
       return {
         label: "Đã ngừng",
-        dotClass: "bg-zinc-400",
-        pillClass: "bg-zinc-800/80 text-zinc-300 border-zinc-700",
-        railClass: "bg-zinc-600",
+        dotClass: "bg-[var(--sv-ink-3)] opacity-60",
+        pillClass: "sv-plat-tag",
+        railClass: "bg-[var(--sv-border-strong)]",
       };
     case "finalizing":
       return {
         label: "Đang xuất MP4",
-        dotClass: "bg-indigo-400 animate-pulse",
-        pillClass: "bg-indigo-500/15 text-indigo-300 border-indigo-500/30",
-        railClass: "bg-indigo-400",
+        dotClass: "bg-[var(--sv-accent)] animate-pulse",
+        pillClass:
+          "bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] border-[var(--sv-accent-line)]",
+        railClass: "bg-[var(--sv-accent)]",
       };
     case "rateLimited":
       return {
         label: "Giới hạn tốc độ",
-        dotClass: "bg-orange-400",
-        pillClass: "bg-orange-500/15 text-orange-300 border-orange-500/30",
-        railClass: "bg-orange-400",
+        dotClass: "bg-[var(--sv-pend)]",
+        pillClass:
+          "bg-[var(--sv-pend-soft)] text-[var(--sv-pend)] border-[var(--sv-pend-line)]",
+        railClass: "bg-[var(--sv-pend)]",
       };
     case "loginRequired":
       return {
         label: "Cần đăng nhập",
-        dotClass: "bg-yellow-400",
-        pillClass: "bg-yellow-500/15 text-yellow-200 border-yellow-500/30",
-        railClass: "bg-yellow-400",
+        dotClass: "bg-[var(--sv-pend)]",
+        pillClass:
+          "bg-[var(--sv-pend-soft)] text-[var(--sv-pend)] border-[var(--sv-pend-line)]",
+        railClass: "bg-[var(--sv-pend)]",
       };
     case "geoBlocked":
       return {
         label: "Chặn vùng",
-        dotClass: "bg-violet-400",
-        pillClass: "bg-violet-500/15 text-violet-300 border-violet-500/30",
-        railClass: "bg-violet-400",
+        dotClass: "bg-[var(--sv-pend)]",
+        pillClass:
+          "bg-[var(--sv-pend-soft)] text-[var(--sv-pend)] border-[var(--sv-pend-line)]",
+        railClass: "bg-[var(--sv-pend)]",
       };
     case "diskFull":
       return {
         label: "Đầy ổ cứng",
-        dotClass: "bg-rose-500",
-        pillClass: "bg-rose-500/15 text-rose-300 border-rose-500/30",
-        railClass: "bg-rose-500",
+        dotClass: "bg-[var(--sv-rec)]",
+        pillClass:
+          "bg-[var(--sv-rec-soft)] text-[var(--sv-rec)] border-[var(--sv-rec-line)]",
+        railClass: "bg-[var(--sv-rec)]",
       };
     case "storageFull":
       return {
         label: "Quá tải dung lượng",
-        dotClass: "bg-rose-500",
-        pillClass: "bg-rose-500/15 text-rose-300 border-rose-500/30",
-        railClass: "bg-rose-500",
+        dotClass: "bg-[var(--sv-rec)]",
+        pillClass:
+          "bg-[var(--sv-rec-soft)] text-[var(--sv-rec)] border-[var(--sv-rec-line)]",
+        railClass: "bg-[var(--sv-rec)]",
       };
     case "error":
       return {
         label: "Lỗi",
-        dotClass: "bg-rose-400",
-        pillClass: "bg-rose-500/15 text-rose-300 border-rose-500/30",
-        railClass: "bg-rose-500",
+        dotClass: "bg-[var(--sv-rec)]",
+        pillClass:
+          "bg-[var(--sv-rec-soft)] text-[var(--sv-rec)] border-[var(--sv-rec-line)]",
+        railClass: "bg-[var(--sv-rec)]",
       };
     default:
       return {
         label: "Đang tắt",
-        dotClass: "bg-zinc-500",
-        pillClass: "bg-zinc-800/70 text-zinc-400 border-zinc-700/80",
-        railClass: "bg-zinc-700",
+        dotClass: "bg-[var(--sv-ink-3)] opacity-50",
+        pillClass: "sv-plat-tag",
+        railClass: "bg-[var(--sv-border-strong)]",
       };
   }
 }

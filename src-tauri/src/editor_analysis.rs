@@ -176,7 +176,8 @@ pub fn compute_frame_metrics(prev: Option<&[u8]>, curr: &[u8]) -> FrameMetrics {
     let changed_ratio = changed_pixels as f32 / curr.len() as f32;
     let motion_score = (mad / 22.0).clamp(0.0, 1.0);
     let scene_change_score = ((mad / 45.0) * 0.7 + (changed_ratio * 0.5)).clamp(0.0, 1.0);
-    let freeze_flag = (mad < 1.8 && changed_ratio < 0.015) || luma_std < 6.0;
+    // Avoid false-positive freezes on dark scenes that still have clear motion.
+    let freeze_flag = (mad < 1.8 && changed_ratio < 0.015) || (luma_std < 2.0 && mad < 3.0);
 
     FrameMetrics {
         luma_std,
@@ -272,11 +273,15 @@ fn build_audio_args(file_path: &Path) -> Vec<String> {
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
         "error".to_string(),
+        "-threads".to_string(),
+        "2".to_string(),
         "-i".to_string(),
         file_path.to_string_lossy().to_string(),
         "-vn".to_string(),
         "-sn".to_string(),
         "-dn".to_string(),
+        "-af".to_string(),
+        "aresample=async=1:first_pts=0".to_string(),
         "-ac".to_string(),
         "1".to_string(),
         "-ar".to_string(),
@@ -289,7 +294,7 @@ fn build_audio_args(file_path: &Path) -> Vec<String> {
 
 fn build_visual_args(file_path: &Path, interval_secs: f64, sprite_pattern: &Path) -> Vec<String> {
     let filter = format!(
-        "[0:v]fps=1/{:.4},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,split=2[thumb][raw];[thumb]tile={cols}x{rows}[sprites];[raw]scale={gw}:{gh},format=gray[gray]",
+        "[0:v]fps=1/{:.4}:start_time=0,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,split=2[thumb][raw];[thumb]tile={cols}x{rows}[sprites];[raw]scale={gw}:{gh},format=gray[gray]",
         interval_secs,
         w = THUMB_WIDTH,
         h = THUMB_HEIGHT,
@@ -298,13 +303,21 @@ fn build_visual_args(file_path: &Path, interval_secs: f64, sprite_pattern: &Path
         gw = GRAY_WIDTH,
         gh = GRAY_HEIGHT
     );
-    vec![
+    let mut args = vec![
         "-nostdin".to_string(),
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
         "error".to_string(),
+        "-threads".to_string(),
+        "2".to_string(),
         "-skip_loop_filter".to_string(),
         "all".to_string(),
+    ];
+    if interval_secs >= 3.0 {
+        args.push("-skip_frame".to_string());
+        args.push("nokey".to_string());
+    }
+    args.extend([
         "-i".to_string(),
         file_path.to_string_lossy().to_string(),
         "-an".to_string(),
@@ -328,7 +341,8 @@ fn build_visual_args(file_path: &Path, interval_secs: f64, sprite_pattern: &Path
         "-f".to_string(),
         "rawvideo".to_string(),
         "pipe:1".to_string(),
-    ]
+    ]);
+    args
 }
 
 fn spawn_bounded_stderr_reader(
@@ -376,6 +390,7 @@ async fn run_audio_pass(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Không khởi chạy được FFmpeg (âm thanh): {}", e))?;
+    crate::tools::assign_child_to_app_job(&child);
     let mut stdout = child
         .stdout
         .take()
@@ -567,6 +582,7 @@ async fn run_visual_pass(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Không khởi chạy được FFmpeg (hình ảnh): {}", e))?;
+    crate::tools::assign_child_to_app_job(&child);
     let mut stdout = child
         .stdout
         .take()
@@ -683,12 +699,23 @@ async fn run_visual_pass(
         return Err("FFmpeg thất bại khi quét hình ảnh.".to_string());
     }
 
-    if freeze_flags.len() >= 2 && freeze_flags[1] {
-        freeze_flags[0] = true;
+    if motion_scores.len() >= 2 {
+        motion_scores[0] = motion_scores[1];
+        scene_change_scores[0] = scene_change_scores[1];
+    }
+    if freeze_flags.len() >= 2 {
+        freeze_flags[0] = freeze_flags[1];
     }
 
     let sample_count = motion_scores.len();
     Ok((motion_scores, scene_change_scores, freeze_flags, sample_count))
+}
+
+fn parse_sprite_sheet_index(name: &str) -> u32 {
+    name.strip_prefix("sprite_")
+        .and_then(|s| s.strip_suffix(".jpg"))
+        .and_then(|d| d.parse::<u32>().ok())
+        .unwrap_or(u32::MAX)
 }
 
 fn collect_sprite_sheets(work_dir: &Path, total_frames: usize) -> Vec<SpriteSheetInfo> {
@@ -704,7 +731,11 @@ fn collect_sprite_sheets(work_dir: &Path, total_frames: usize) -> Vec<SpriteShee
             }
         }
     }
-    sheet_names.sort();
+    sheet_names.sort_by(|a, b| {
+        parse_sprite_sheet_index(a)
+            .cmp(&parse_sprite_sheet_index(b))
+            .then_with(|| a.cmp(b))
+    });
 
     let total_sheets = sheet_names.len();
     sheet_names

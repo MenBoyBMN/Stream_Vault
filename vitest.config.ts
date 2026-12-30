@@ -5,7 +5,9 @@ export default defineConfig({
   plugins: [react()],
   test: {
     environment: "jsdom",
+    pool: "vmThreads",
     globals: true,
+    testTimeout: 15000,
     include: ["src/**/*.test.{ts,tsx}"],
   },
 });

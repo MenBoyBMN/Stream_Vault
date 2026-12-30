@@ -1,41 +1,56 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { AnimatePresence, motion } from "motion/react";
 import {
-  Activity,
-  AlertTriangle,
-  BellRing,
-  Camera,
-  CheckSquare,
   ChevronLeft,
   ChevronRight,
-  Download,
   Eye,
-  FolderPlus,
   Pause,
-  PauseCircle,
   Play,
-  Plus,
-  Radio,
   RefreshCw,
-  Search,
-  Trash2,
-  Upload,
-  Video,
-  X,
 } from "lucide-react";
+import {
+  SvAlertIcon,
+  SvBellIcon,
+  SvCheckIcon,
+  SvCheckSquareIcon,
+  SvChevronIcon,
+  SvCloseIcon,
+  SvFolderPlusIcon,
+  SvImportIcon,
+  SvPauseIcon,
+  SvPlusIcon,
+  SvRadarIcon,
+  SvRefreshIcon,
+  SvSearchIcon,
+  SvShutterIcon,
+  SvTrashIcon,
+  SvVaultIcon,
+} from "./components/icons/StreamVaultIcons";
 import { api } from "./lib/api";
 import {
   assignChannelToGroup,
   setAllChannelGroupsCollapsed,
 } from "./lib/channelGroups";
 import {
+  formatBytes,
   formatDateTime,
   formatDuration,
   formatError,
   platformMeta,
 } from "./lib/format";
+import {
+  DEFAULT_MEDIA_ASPECT,
+  aspectRatioNumber,
+  formatMediaAspect,
+  parseResolutionAspect,
+} from "./lib/mediaAspect";
+import { ModalPortal } from "./components/ui/ModalPortal";
+import { WindowTitleBar } from "./components/WindowTitleBar";
 import { Sidebar, type NavTab } from "./components/Sidebar";
 import { ChannelCard } from "./components/ChannelCard";
+import { ChannelDetailInspector } from "./components/ChannelDetailInspector";
+import { ChannelMonitorHeading } from "./components/ChannelMonitorHeading";
 import { ChannelMonitorList } from "./components/ChannelMonitorList";
 import { DateGroupToggleAllButton } from "./components/DateGroupSection";
 import { ConfirmDialog } from "./components/ConfirmDialog";
@@ -45,19 +60,27 @@ import {
   ImportChannelsModal,
 } from "./components/ChannelShareModals";
 import { PreviewModal } from "./components/PreviewModal";
+import { MultiViewModal } from "./components/MultiViewModal";
+import { CloudUploadQueueDrawer } from "./components/CloudUploadQueueDrawer";
+import { QuickMergeModal } from "./components/QuickMergeModal";
+import { VodDownloaderModal } from "./components/VodDownloaderModal";
+import { PinLockOverlay } from "./components/PinLockOverlay";
+import { PlatformLoginModal } from "./components/PlatformLoginModal";
 import { LibraryView } from "./components/LibraryView";
 import { ActivityLogView } from "./components/ActivityLogView";
 import { NotesDrawer } from "./components/NotesDrawer";
-import { SettingsView } from "./components/SettingsView";
+import { SettingsView, type SettingsCategory } from "./components/SettingsView";
 import { VideoEditorView } from "./components/VideoEditorView";
 import { UpdateModal } from "./components/UpdateModal";
 import { useAppUpdater } from "./hooks/useAppUpdater";
+import { useTheme } from "./hooks/useTheme";
 import type {
   ActivityLogNavigationTarget,
   AppSettings,
   AppStateSnapshot,
   Channel,
   ChannelGroup,
+  CloudUploadJob,
   EditorExportQueueJob,
   EnginePreference,
   Platform,
@@ -65,6 +88,7 @@ import type {
   RecordMode,
   RecordingEntry,
   ResolutionCap,
+  VodDownloadJob,
 } from "./types";
 
 type StatusFilter =
@@ -86,7 +110,25 @@ const ISSUE_STATUSES = [
 ];
 
 export function App() {
+  const {
+    style,
+    colorMode,
+    resolvedMode,
+    isDark,
+    glassAccent,
+    glassBlur,
+    glassOpacity,
+    setStyle,
+    setColorMode,
+    setGlassAccent,
+    setGlassBlur,
+    setGlassOpacity,
+    toggleLightDark,
+  } = useTheme();
   const [state, setState] = useState<AppStateSnapshot | null>(null);
+  const [inspectedChannelId, setInspectedChannelId] = useState<string | null>(
+    null
+  );
   const [supportedPlatforms, setSupportedPlatforms] = useState<PlatformSpec[]>(
     []
   );
@@ -114,10 +156,17 @@ export function App() {
   } | null>(null);
   const [screenshotLightboxChannelId, setScreenshotLightboxChannelId] =
     useState<string | null>(null);
+  const [screenshotLightboxAspect, setScreenshotLightboxAspect] =
+    useState<string>(DEFAULT_MEDIA_ASPECT);
   const [capturingLightbox, setCapturingLightbox] = useState(false);
   const [installingYtdlp, setInstallingYtdlp] = useState(false);
   const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
   const [refreshingAll, setRefreshingAll] = useState(false);
+  const [stoppingAll, setStoppingAll] = useState(false);
+  const [resumingAll, setResumingAll] = useState(false);
+  const [pendingStopAllIds, setPendingStopAllIds] = useState<string[] | null>(
+    null
+  );
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [initError, setInitError] = useState<string | null>(null);
   const [pendingDeleteChannel, setPendingDeleteChannel] =
@@ -133,6 +182,9 @@ export function App() {
   const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>(
     {}
   );
+  const [pendingExpanded, setPendingExpanded] = useState(false);
+  const [approvingAllPending, setApprovingAllPending] = useState(false);
+  const [decliningAllPending, setDecliningAllPending] = useState(false);
 
   // Multi-channel filters & custom channel groups
   const [searchQuery, setSearchQuery] = useState("");
@@ -151,6 +203,86 @@ export function App() {
   const [bulkDeleteChannelsBusy, setBulkDeleteChannelsBusy] = useState(false);
   const [notesOpen, setNotesOpen] = useState(false);
   const [notesCount, setNotesCount] = useState(0);
+  const [loginModalState, setLoginModalState] = useState<{
+    platform: Platform;
+    channelId?: string | null;
+    isRelogin?: boolean;
+  } | null>(null);
+  const [settingsInitialCategory, setSettingsInitialCategory] = useState<
+    SettingsCategory | undefined
+  >(undefined);
+  const [settingsCategoryKey, setSettingsCategoryKey] = useState(0);
+
+  // Package B & C state
+  const [cloudUploadQueue, setCloudUploadQueue] = useState<CloudUploadJob[]>([]);
+  const [cloudQueueOpen, setCloudQueueOpen] = useState(false);
+  const [vodDownloadQueue, setVodDownloadQueue] = useState<VodDownloadJob[]>([]);
+  const [vodDownloaderOpen, setVodDownloaderOpen] = useState(false);
+  const [quickMergeEntries, setQuickMergeEntries] = useState<RecordingEntry[] | null>(null);
+  const [multiViewOpen, setMultiViewOpen] = useState(false);
+  const [appLocked, setAppLocked] = useState(false);
+  const pinInitializedRef = useRef(false);
+
+  useEffect(() => {
+    if (!state) return;
+    if (!pinInitializedRef.current) {
+      pinInitializedRef.current = true;
+      if (state.settings.appPinEnabled) {
+        setAppLocked(true);
+      }
+    }
+  }, [state]);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .listCloudUploadQueue()
+      .then((jobs) => {
+        if (active) setCloudUploadQueue(jobs);
+      })
+      .catch(() => {});
+    api
+      .listVodDownloadQueue()
+      .then((jobs) => {
+        if (active) setVodDownloadQueue(jobs);
+      })
+      .catch(() => {});
+    const unlistenCloud = api.onCloudUploadQueueUpdated((jobs) => {
+      if (active) setCloudUploadQueue(jobs);
+    });
+    const unlistenVod = api.onVodDownloadQueueUpdated((jobs) => {
+      if (active) setVodDownloadQueue(jobs);
+    });
+    const unlistenBoss = api.onBossKeyTriggered(({ hidden, lockPin }) => {
+      if (!active || !hidden) return;
+      setMultiViewOpen(false);
+      setPreviewChannelId(null);
+      if (lockPin) setAppLocked(true);
+    });
+    return () => {
+      active = false;
+      unlistenCloud.then((u) => u()).catch(() => {});
+      unlistenVod.then((u) => u()).catch(() => {});
+      unlistenBoss.then((u) => u()).catch(() => {});
+    };
+  }, []);
+
+  useEffect(() => {
+    const mins = state?.settings.pinIdleLockMinutes ?? 0;
+    if (!state?.settings.appPinEnabled || mins <= 0 || appLocked) return;
+    let timer: number | null = null;
+    const reset = () => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => setAppLocked(true), mins * 60 * 1000);
+    };
+    reset();
+    const events = ["pointerdown", "keydown", "wheel"];
+    for (const ev of events) window.addEventListener(ev, reset, { passive: true });
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      for (const ev of events) window.removeEventListener(ev, reset);
+    };
+  }, [state?.settings.appPinEnabled, state?.settings.pinIdleLockMinutes, appLocked]);
 
   const updateChannelGroups = useCallback(
     (updater: (prev: ChannelGroup[]) => ChannelGroup[]) => {
@@ -230,7 +362,27 @@ export function App() {
       if (mounted) setRecordings(list);
     });
     const unlistenExportQueuePromise = api.onEditorExportQueueUpdated((jobs) => {
-      if (mounted) setExportQueue(jobs);
+      if (!mounted) return;
+      setExportQueue((prev) => {
+        const prevById = new Map(prev.map((j) => [j.id, j]));
+        return jobs.map((incoming) => {
+          const existing = prevById.get(incoming.id);
+          if (
+            existing &&
+            existing.status === "running" &&
+            incoming.status === "running" &&
+            existing.percent > incoming.percent
+          ) {
+            return {
+              ...incoming,
+              percent: existing.percent,
+              statusText: existing.statusText || incoming.statusText,
+              mode: existing.mode || incoming.mode,
+            };
+          }
+          return incoming;
+        });
+      });
     });
     const unlistenExportProgressPromise = api.onEditorExportProgress((prog) => {
       if (!mounted) return;
@@ -331,7 +483,11 @@ export function App() {
     let monitoring = 0;
     let issues = 0;
     for (const ch of state.channels) {
-      if (ch.status === "recording" || ch.status === "graceWait") {
+      if (
+        ch.status === "recording" ||
+        ch.status === "graceWait" ||
+        ch.status === "finalizing"
+      ) {
         recording++;
       } else if (ch.status === "pendingApproval") {
         pendingApproval++;
@@ -339,7 +495,8 @@ export function App() {
         ch.status === "monitoring" ||
         ch.status === "private" ||
         ch.status === "checking" ||
-        ch.status === "declinedLive"
+        ch.status === "declinedLive" ||
+        ch.status === "filteredOut"
       ) {
         monitoring++;
       } else if (ISSUE_STATUSES.includes(ch.status)) {
@@ -365,13 +522,19 @@ export function App() {
       if (statusFilter === "pendingApproval") {
         if (ch.status !== "pendingApproval") return false;
       } else if (statusFilter === "recording") {
-        if (ch.status !== "recording" && ch.status !== "graceWait") return false;
+        if (
+          ch.status !== "recording" &&
+          ch.status !== "graceWait" &&
+          ch.status !== "finalizing"
+        )
+          return false;
       } else if (statusFilter === "monitoring") {
         if (
           ch.status !== "monitoring" &&
           ch.status !== "private" &&
           ch.status !== "checking" &&
-          ch.status !== "declinedLive"
+          ch.status !== "declinedLive" &&
+          ch.status !== "filteredOut"
         ) {
           return false;
         }
@@ -599,6 +762,36 @@ export function App() {
     }
   }, []);
 
+  const handleApproveAllPending = useCallback(
+    async (ids: string[]) => {
+      if (ids.length === 0) return;
+      setApprovingAllPending(true);
+      try {
+        for (const id of ids) {
+          await handleApproveChannel(id);
+        }
+      } finally {
+        setApprovingAllPending(false);
+      }
+    },
+    [handleApproveChannel]
+  );
+
+  const handleDeclineAllPending = useCallback(
+    async (ids: string[]) => {
+      if (ids.length === 0) return;
+      setDecliningAllPending(true);
+      try {
+        for (const id of ids) {
+          await handleDeclineChannel(id);
+        }
+      } finally {
+        setDecliningAllPending(false);
+      }
+    },
+    [handleDeclineChannel]
+  );
+
   const handleDeleteChannel = useCallback((ch: Channel) => {
     setPendingDeleteChannel(ch);
   }, []);
@@ -709,8 +902,30 @@ export function App() {
     setLogNavigationTarget(null);
   }, []);
 
+  // Auto-reset stale platform filter when all channels for that platform are deleted.
+  useEffect(() => {
+    if (!state || platformFilter === "all") return;
+    if (!state.channels.some((c) => c.platform === platformFilter)) {
+      setPlatformFilter("all");
+    }
+  }, [state, platformFilter]);
+
+  // Pause decorative orb/halo CSS animations while document is hidden to save CPU/GPU.
+  useEffect(() => {
+    const syncVisibility = () => {
+      document.documentElement.classList.toggle("sv-doc-hidden", document.hidden);
+    };
+    syncVisibility();
+    document.addEventListener("visibilitychange", syncVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", syncVisibility);
+      document.documentElement.classList.remove("sv-doc-hidden");
+    };
+  }, []);
+
   useEffect(() => {
     const onGlobalKey = (e: KeyboardEvent) => {
+      if (appLocked) return;
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "n") {
         e.preventDefault();
         setNotesOpen((prev) => !prev);
@@ -718,7 +933,7 @@ export function App() {
     };
     window.addEventListener("keydown", onGlobalKey);
     return () => window.removeEventListener("keydown", onGlobalKey);
-  }, []);
+  }, [appLocked]);
 
   useEffect(() => {
     if (!state) return;
@@ -791,6 +1006,16 @@ export function App() {
   );
 
   useEffect(() => {
+    if (!screenshotLightboxChannelId) return;
+    const ch = state?.channels.find((c) => c.id === screenshotLightboxChannelId);
+    setScreenshotLightboxAspect(
+      parseResolutionAspect(ch?.resolvedResolution) ?? DEFAULT_MEDIA_ASPECT
+    );
+    // Reset only when opening or switching channels in screenshot lightbox
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [screenshotLightboxChannelId]);
+
+  useEffect(() => {
     if (!imageLightbox && !screenshotLightboxChannelId) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -805,19 +1030,21 @@ export function App() {
   if (!state) {
     if (initError) {
       return (
-        <div className="h-full flex flex-col items-center justify-center gap-4 bg-[#090B10] text-zinc-200 p-6">
-          <div className="max-w-md w-full rounded-2xl bg-[#111520] border border-rose-500/30 p-5 space-y-3 text-center">
-            <AlertTriangle className="w-7 h-7 text-rose-400 mx-auto" />
+        <div className="h-full flex flex-col items-center justify-center gap-4 bg-[var(--sv-bg)] text-[var(--sv-ink)] p-6">
+          <div className="max-w-md w-full rounded-[15px] sv-glass-float p-6 space-y-3 text-center">
+            <SvAlertIcon className="w-7 h-7 text-[var(--sv-rec)] mx-auto" />
             <div className="text-sm font-semibold">
               Không thể khởi tạo StreamVault
             </div>
-            <p className="text-xs text-zinc-400 break-words">{initError}</p>
+            <p className="text-xs text-[var(--sv-ink-3)] break-words">
+              {initError}
+            </p>
             <button
               type="button"
               onClick={loadInitialData}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-500 text-xs font-semibold text-white cursor-pointer"
+              className="sv-btn sv-btn-primary h-[34px] px-4 text-xs mx-auto"
             >
-              <RefreshCw className="w-3.5 h-3.5" />
+              <SvRefreshIcon className="w-3.5 h-3.5" />
               <span>Thử lại</span>
             </button>
           </div>
@@ -825,14 +1052,20 @@ export function App() {
       );
     }
     return (
-      <div className="h-full flex flex-col items-center justify-center gap-3 bg-[#090B10] text-zinc-400 text-sm">
-        <div className="w-8 h-8 rounded-full border-2 border-teal-500/30 border-t-teal-400 animate-spin" />
+      <div className="h-full flex flex-col items-center justify-center gap-3 bg-[var(--sv-bg)] text-[var(--sv-ink-3)] text-sm">
+        <div className="w-8 h-8 rounded-full border-2 border-[var(--sv-accent-soft)] border-t-[var(--sv-accent)] animate-spin" />
         <span>Đang khởi động StreamVault...</span>
       </div>
     );
   }
 
   const recordingCount = statusCounts.recording;
+  const stoppableChannels = state.channels.filter(
+    (c) => c.status === "recording" || c.status === "graceWait"
+  );
+  const pausedChannels = state.channels.filter(
+    (c) => c.status === "pausedByUser"
+  );
   const pendingChannels = state.channels.filter(
     (c) => c.status === "pendingApproval"
   );
@@ -887,6 +1120,72 @@ export function App() {
       setBannerError(typeof err === "string" ? err : String(err));
     } finally {
       setRefreshingAll(false);
+    }
+  };
+
+  const executeStopAllChannels = async (ids: string[]) => {
+    if (ids.length === 0 || stoppingAll) return;
+    setStoppingAll(true);
+    setBannerError(null);
+    try {
+      const results = await Promise.allSettled(
+        ids.map((id) => api.stopChannelRecording(id))
+      );
+      const errors = results
+        .filter((r): r is PromiseRejectedResult => r.status === "rejected")
+        .map((r) => formatError(r.reason));
+      if (errors.length > 0) {
+        setBannerError(
+          `Không thể dừng ${errors.length}/${ids.length} luồng: ${errors[0]}`
+        );
+      }
+    } finally {
+      setStoppingAll(false);
+      setPendingStopAllIds(null);
+    }
+  };
+
+  const handleRequestStopAll = () => {
+    const ids = stoppableChannels.map((c) => c.id);
+    if (ids.length === 0 || stoppingAll) return;
+    if (ids.length >= 2) {
+      setPendingStopAllIds(ids);
+      return;
+    }
+    void executeStopAllChannels(ids);
+  };
+
+  const handleConfirmStopAll = () => {
+    if (!pendingStopAllIds) return;
+    const liveStoppable = new Set(stoppableChannels.map((c) => c.id));
+    const targetIds = pendingStopAllIds.filter((id) => liveStoppable.has(id));
+    if (targetIds.length === 0) {
+      setPendingStopAllIds(null);
+      return;
+    }
+    void executeStopAllChannels(targetIds);
+  };
+
+  const handleResumeAllPaused = async () => {
+    if (resumingAll || state.settings.globalMonitoringPaused) return;
+    const ids = pausedChannels.map((c) => c.id);
+    if (ids.length === 0) return;
+    setResumingAll(true);
+    setBannerError(null);
+    try {
+      const results = await Promise.allSettled(
+        ids.map((id) => api.resumeChannelRecording(id))
+      );
+      const errors = results
+        .filter((r): r is PromiseRejectedResult => r.status === "rejected")
+        .map((r) => formatError(r.reason));
+      if (errors.length > 0) {
+        setBannerError(
+          `Không thể quay tiếp ${errors.length}/${ids.length} luồng: ${errors[0]}`
+        );
+      }
+    } finally {
+      setResumingAll(false);
     }
   };
 
@@ -990,8 +1289,34 @@ export function App() {
   const enginesReady =
     state.engineStatus.ffmpegAvailable && state.engineStatus.ytdlpAvailable;
 
+  const inspectedChannel =
+    inspectedChannelId !== null
+      ? state.channels.find((c) => c.id === inspectedChannelId) ?? null
+      : null;
+
+  const inspectedInGroup =
+    inspectedChannel !== null &&
+    channelGroups.some((g) => g.channelIds.includes(inspectedChannel.id));
+
   return (
-    <div className="h-full flex bg-[#090B10] text-zinc-100 overflow-hidden">
+    <div className="sv-app-shell h-screen w-screen flex flex-col bg-[var(--sv-bg)] text-[var(--sv-ink)] overflow-hidden relative isolate">
+      {/* Subtle drifting ambient light mesh behind frosted chrome */}
+      <div className="sv-mesh-bg" aria-hidden="true">
+        <div className="sv-mesh-orb sv-mesh-orb-1" />
+        <div className="sv-mesh-orb sv-mesh-orb-2" />
+        <div className="sv-mesh-orb sv-mesh-orb-3" />
+      </div>
+
+      {/* Integrated frameless desktop titlebar */}
+      <WindowTitleBar
+        ghostMode={state.settings.ghostMode}
+        recordingCount={recordingCount}
+        pendingApprovalCount={pendingChannels.length}
+        pinEnabled={Boolean(state.settings.appPinEnabled)}
+        onLockApp={() => setAppLocked(true)}
+      />
+
+      <div className="relative z-10 flex flex-1 min-w-0 min-h-0 px-2 pb-2 gap-2 overflow-hidden">
       <Sidebar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
@@ -1007,19 +1332,48 @@ export function App() {
         unreadLogErrorCount={unreadLogErrorCount}
         notesCount={notesCount}
         onOpenNotes={() => setNotesOpen(true)}
+        cloudUploadActiveCount={
+          cloudUploadQueue.filter(
+            (j) =>
+              j.status === "queued" ||
+              j.status === "uploading" ||
+              j.status === "verifying"
+          ).length
+        }
+        cloudUploadTotalCount={cloudUploadQueue.length}
+        onOpenCloudQueue={() => setCloudQueueOpen(true)}
+        vodDownloadActiveCount={
+          vodDownloadQueue.filter(
+            (j) =>
+              j.status === "queued" ||
+              j.status === "downloading" ||
+              j.status === "processing"
+          ).length
+        }
+        vodDownloadTotalCount={vodDownloadQueue.length}
+        onOpenVodModal={() => setVodDownloaderOpen(true)}
         globalPaused={state.settings.globalMonitoringPaused}
         onToggleGlobalPause={handleToggleGlobalPause}
         engineStatus={state.engineStatus}
         maxFolderSizeGb={state.settings.maxFolderSizeGb}
+        minFreeDiskGb={state.settings.minFreeDiskGb}
+        onOpenStorageSettings={() => {
+          setSettingsInitialCategory("recording");
+          setSettingsCategoryKey((k) => k + 1);
+          setActiveTab("settings");
+        }}
         discreetMode={state.settings.discreetMode || state.settings.ghostMode}
         availableUpdateVersion={updater.availableUpdate?.version ?? null}
         onOpenUpdateModal={updater.openUpdateModal}
+        designStyle={style}
+        isDark={isDark}
+        onToggleTheme={toggleLightDark}
       />
 
       <main
-        className={`flex-1 bg-[radial-gradient(ellipse_at_top,_rgba(20,184,166,0.055),_transparent_55%)] ${
-          activeTab === "editor" || activeTab === "logs"
-            ? "overflow-y-auto md:overflow-hidden flex flex-col"
+        className={`flex-1 min-w-0 rounded-[15px] sv-glass-sheet overflow-hidden flex flex-col ${
+          activeTab === "editor" || activeTab === "logs" || activeTab === "settings" || activeTab === "channels"
+            ? ""
             : "overflow-y-auto"
         }`}
       >
@@ -1029,40 +1383,47 @@ export function App() {
               ? "flex-1 min-h-0 flex flex-col p-3 gap-2.5"
               : activeTab === "logs"
               ? "flex-1 min-h-0 flex flex-col px-6 py-5 gap-4"
-              : "w-full px-6 py-5 space-y-5"
+              : activeTab === "settings" || activeTab === "channels"
+              ? "flex-1 min-h-0 flex flex-col"
+              : "w-full px-6 py-5 space-y-5 overflow-y-auto flex-1 min-h-0"
           }
         >
-          {bannerError && (
-            <div
-              role="alert"
-              className="rounded-xl bg-rose-500/15 border border-rose-500/35 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-rose-200"
-            >
-              <div className="flex items-center gap-2 min-w-0">
-                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
-                <span className="break-words">{bannerError}</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setBannerError(null)}
-                aria-label="Ẩn thông báo lỗi"
-                className="p-1 rounded-md hover:bg-rose-500/20 text-rose-300 shrink-0 cursor-pointer"
+          <AnimatePresence initial={false}>
+            {bannerError && (
+              <motion.div
+                key="banner-error"
+                role="alert"
+                initial={{ opacity: 0, y: -8, scale: 0.99 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: -6, scale: 0.99 }}
+                transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                className="mx-5 mt-3 shrink-0 rounded-[12px] bg-[var(--sv-rec-soft)] border border-[var(--sv-rec-line)] px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-[var(--sv-rec)]"
               >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          )}
+                <div className="flex items-center gap-2 min-w-0">
+                  <SvAlertIcon className="w-4 h-4 shrink-0" />
+                  <span className="break-words">{bannerError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setBannerError(null)}
+                  aria-label="Ẩn thông báo lỗi"
+                  className="p-1 rounded-md hover:opacity-80 shrink-0 cursor-pointer"
+                >
+                  <SvCloseIcon className="w-3.5 h-3.5" />
+                </button>
+              </motion.div>
+            )}
+          </AnimatePresence>
 
           {!enginesReady && (
-            <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-4 flex items-center justify-between gap-4 flex-wrap">
+            <div className="mx-5 mt-3 shrink-0 rounded-[12px] bg-[var(--sv-pend-soft)] border border-[var(--sv-pend-line)] p-3.5 flex items-center justify-between gap-4 flex-wrap">
               <div className="flex items-start gap-3">
-                <div className="p-2 rounded-lg bg-amber-500/15 text-amber-400 shrink-0">
-                  <AlertTriangle className="w-4 h-4" />
-                </div>
-                <div className="text-xs space-y-1">
-                  <div className="font-semibold text-amber-200">
+                <SvAlertIcon className="w-4 h-4 text-[var(--sv-pend)] shrink-0 mt-0.5" />
+                <div className="text-xs space-y-0.5">
+                  <div className="font-semibold text-[var(--sv-ink)]">
                     Thiếu công cụ ghi luồng
                   </div>
-                  <div className="text-amber-200/80">
+                  <div className="text-[var(--sv-ink-2)]">
                     {!state.engineStatus.ytdlpAvailable &&
                       "Chưa có yt-dlp.exe để bắt link luồng. "}
                     {!state.engineStatus.ffmpegAvailable &&
@@ -1077,13 +1438,13 @@ export function App() {
                     type="button"
                     onClick={handleQuickDownloadYtdlp}
                     disabled={installingYtdlp}
-                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-xs font-semibold text-zinc-950 transition-colors cursor-pointer"
+                    className="sv-btn sv-btn-pend h-[30px] px-3 text-xs"
                   >
-                    <Download className="w-3.5 h-3.5" />
+                    <SvImportIcon className="w-3.5 h-3.5" />
                     <span>
                       {installingYtdlp
-                        ? "Đang tải yt-dlp.exe..."
-                        : "Tải yt-dlp.exe ngay"}
+                        ? "Đang tải yt-dlp..."
+                        : "Tải yt-dlp ngay"}
                     </span>
                   </button>
                 )}
@@ -1092,12 +1453,12 @@ export function App() {
                     type="button"
                     onClick={handleQuickDownloadFfmpeg}
                     disabled={installingFfmpeg}
-                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-teal-500 hover:bg-teal-400 disabled:opacity-50 text-xs font-semibold text-zinc-950 transition-colors cursor-pointer"
+                    className="sv-btn sv-btn-primary h-[30px] px-3 text-xs"
                   >
-                    <Download className="w-3.5 h-3.5" />
+                    <SvImportIcon className="w-3.5 h-3.5" />
                     <span>
                       {installingFfmpeg
-                        ? "Đang tải FFmpeg (~80MB)..."
+                        ? "Đang tải FFmpeg..."
                         : "Tải FFmpeg ngay"}
                     </span>
                   </button>
@@ -1107,17 +1468,17 @@ export function App() {
           )}
 
           {state.settings.globalMonitoringPaused && (
-            <div className="rounded-xl bg-amber-500/8 border border-amber-500/25 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-amber-200">
+            <div className="mx-5 mt-3 shrink-0 rounded-[12px] bg-[var(--sv-pend-soft)] border border-[var(--sv-pend-line)] px-4 py-2 flex items-center justify-between gap-3 text-xs text-[var(--sv-pend)]">
               <div className="flex items-center gap-2">
-                <PauseCircle className="w-4 h-4 text-amber-400 shrink-0" />
+                <SvPauseIcon className="w-3.5 h-3.5 shrink-0" />
                 <span>
-                  Đang tạm dừng quét tự động toàn bộ kênh (các phiên đang quay vẫn tiếp tục cho tới khi ngừng).
+                  Đang tạm dừng quét tự động toàn bộ kênh (các phiên đang quay vẫn tiếp tục).
                 </span>
               </div>
               <button
                 type="button"
                 onClick={handleToggleGlobalPause}
-                className="px-3 py-1 rounded-md bg-amber-500/20 hover:bg-amber-500/30 font-medium text-amber-100 transition-colors cursor-pointer shrink-0"
+                className="sv-btn sv-btn-pend h-[26px] px-2.5 text-[11px] shrink-0"
               >
                 Tiếp tục quét
               </button>
@@ -1125,540 +1486,804 @@ export function App() {
           )}
 
           {activeTab === "channels" && (
-            <div className="space-y-5">
-              <div className="flex items-center justify-between gap-4 flex-wrap">
-                <div>
-                  <h1 className="text-xl font-semibold tracking-tight text-zinc-50">
-                    Trung tâm theo dõi
-                  </h1>
-                  <p className="text-xs text-zinc-400 mt-1">
-                    Giám sát đa nền tảng, tự động phát hiện và ghi hình livestream từ đầu tới cuối.
-                  </p>
-                </div>
+            <div
+              key="tab-channels"
+              className="flex-1 min-h-0 flex overflow-hidden sv-view-enter"
+            >
+              <div className="flex-1 min-w-0 overflow-y-auto px-6 py-5 space-y-4">
+                <ChannelMonitorHeading
+                  totalChannels={state.channels.length}
+                  recordingCount={recordingCount}
+                  stoppableCount={stoppableChannels.length}
+                  pausedCount={pausedChannels.length}
+                  globalMonitoringPaused={state.settings.globalMonitoringPaused}
+                  refreshingAll={refreshingAll}
+                  stoppingAll={stoppingAll}
+                  resumingAll={resumingAll}
+                  onImport={() => setImportModalOpen(true)}
+                  onExport={() => setExportModalOpen(true)}
+                  onRefreshAll={() => void handleCheckAllChannelsNow()}
+                  onStopAll={handleRequestStopAll}
+                  onResumeAll={() => void handleResumeAllPaused()}
+                  onOpenMultiView={() => setMultiViewOpen(true)}
+                  onAddChannel={() => setAddModalOpen(true)}
+                />
 
-                <div className="flex items-center gap-2.5 shrink-0 flex-wrap">
+                {/* Compact 4-Card Studio Stats Strip */}
+                <div
+                  className="grid grid-cols-2 lg:grid-cols-4 gap-2.5"
+                  aria-label="Thống kê nhanh"
+                >
                   <button
                     type="button"
-                    onClick={() => setImportModalOpen(true)}
-                    title="Nạp danh sách kênh từ file .json hoặc mã chia sẻ"
-                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.09] text-xs font-medium text-zinc-200 transition-colors cursor-pointer shrink-0"
-                  >
-                    <Upload className="w-3.5 h-3.5 text-teal-400" />
-                    <span>Nạp</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setExportModalOpen(true)}
-                    disabled={state.channels.length === 0}
-                    title="Xuất danh sách kênh đang theo dõi để chia sẻ sang máy khác"
-                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.09] disabled:opacity-45 disabled:cursor-not-allowed text-xs font-medium text-zinc-200 transition-colors cursor-pointer shrink-0"
-                  >
-                    <Download className="w-3.5 h-3.5 text-teal-400" />
-                    <span>Xuất</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleCheckAllChannelsNow}
-                    disabled={
-                      refreshingAll ||
-                      state.settings.globalMonitoringPaused ||
-                      state.channels.length === 0
+                    onClick={() =>
+                      setStatusFilter(
+                        statusFilter === "recording" ? "all" : "recording"
+                      )
                     }
-                    title={
-                      state.settings.globalMonitoringPaused
-                        ? "Đang tạm dừng theo dõi toàn bộ"
-                        : "Làm mới tất cả các kênh đang theo dõi (bỏ qua kênh đang quay, tạm ngừng hoặc không làm mới được)"
-                    }
-                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.09] disabled:opacity-45 disabled:cursor-not-allowed text-xs font-medium text-zinc-200 transition-colors cursor-pointer shrink-0"
+                    className={`sv-card sv-card-interactive sv-spotlight text-left rounded-[13px] px-3.5 py-2.5 cursor-pointer ${
+                      statusFilter === "recording"
+                        ? "border-[var(--sv-rec-line)] ring-2 ring-[var(--sv-rec-soft)]"
+                        : recordingCount > 0
+                        ? "border-[var(--sv-rec-line)]"
+                        : ""
+                    }`}
                   >
-                    <RefreshCw
-                      className={`w-3.5 h-3.5 ${
-                        refreshingAll ? "animate-spin text-teal-400" : ""
-                      }`}
-                    />
-                    <span>Làm mới tất cả</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setAddModalOpen(true)}
-                    className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-500 text-xs font-semibold text-white shadow-[0_1px_12px_rgba(20,184,166,0.3)] transition-colors cursor-pointer shrink-0"
-                  >
-                    <Plus className="w-4 h-4" />
-                    <span>Thêm kênh</span>
-                  </button>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setStatusFilter(
-                      statusFilter === "recording" ? "all" : "recording"
-                    )
-                  }
-                  className={`text-left rounded-xl sv-card p-4 transition-all cursor-pointer ${
-                    recordingCount > 0
-                      ? "border-rose-500/30 hover:border-rose-500/50"
-                      : "hover:border-white/[0.14]"
-                  }`}
-                >
-                  <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                    <span>Đang ghi hình</span>
-                    <span
-                      className={`w-2 h-2 rounded-full ${
-                        recordingCount > 0
-                          ? "bg-rose-500 animate-pulse shadow-[0_0_8px_rgba(244,63,94,0.85)]"
-                          : "bg-zinc-600"
-                      }`}
-                    />
-                  </div>
-                  <div className="mt-1.5 flex items-baseline gap-1.5 font-mono tabular-nums">
-                    <span
-                      className={`text-2xl font-semibold ${
-                        recordingCount > 0 ? "text-rose-400" : "text-zinc-100"
-                      }`}
-                    >
-                      {recordingCount}
-                    </span>
-                    <span className="text-xs text-zinc-500">
-                      / {state.settings.maxConcurrentRecordings} luồng
-                    </span>
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() =>
-                    setStatusFilter(
-                      statusFilter === "pendingApproval"
-                        ? "all"
-                        : "pendingApproval"
-                    )
-                  }
-                  className={`text-left rounded-xl sv-card p-4 transition-all cursor-pointer ${
-                    pendingChannels.length > 0
-                      ? "border-amber-400/40 bg-amber-500/[0.06] hover:border-amber-400/60"
-                      : "hover:border-white/[0.14]"
-                  }`}
-                >
-                  <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                    <span>Chờ xét duyệt</span>
-                    <BellRing
-                      className={`w-3.5 h-3.5 ${
-                        pendingChannels.length > 0
-                          ? "text-amber-400"
-                          : "text-zinc-600"
-                      }`}
-                    />
-                  </div>
-                  <div className="mt-1.5 flex items-baseline gap-1.5 font-mono tabular-nums">
-                    <span
-                      className={`text-2xl font-semibold ${
-                        pendingChannels.length > 0
-                          ? "text-amber-300"
-                          : "text-zinc-100"
-                      }`}
-                    >
-                      {pendingChannels.length}
-                    </span>
-                    <span className="text-xs text-zinc-500">kênh live</span>
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() =>
-                    setStatusFilter(
-                      statusFilter === "monitoring" ? "all" : "monitoring"
-                    )
-                  }
-                  className="text-left rounded-xl sv-card p-4 hover:border-white/[0.14] transition-all cursor-pointer"
-                >
-                  <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                    <span>Đang theo dõi</span>
-                    <Activity className="w-3.5 h-3.5 text-emerald-400/80" />
-                  </div>
-                  <div className="mt-1.5 flex items-baseline gap-1.5 font-mono tabular-nums">
-                    <span className="text-2xl font-semibold text-zinc-100">
-                      {statusCounts.monitoring}
-                    </span>
-                    <span className="text-xs text-zinc-500">
-                      / {state.channels.length} kênh
-                    </span>
-                  </div>
-                </button>
-              </div>
-
-              {pendingChannels.length > 0 && (
-                <div className="rounded-xl bg-amber-500/[0.08] border border-amber-400/35 p-4 space-y-3">
-                  <div className="flex items-center justify-between gap-3 flex-wrap">
-                    <div className="flex items-center gap-2">
-                      <span className="relative flex h-2.5 w-2.5 shrink-0">
-                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75" />
-                        <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-amber-400" />
-                      </span>
-                      <span className="text-sm font-semibold text-amber-100">
-                        Phát hiện {pendingChannels.length} kênh đang livestream — chờ xét duyệt ghi hình
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="space-y-2">
-                    {pendingChannels.map((ch) => {
-                      const pMeta = platformMeta(ch.platform);
-                      const busy = Boolean(approvalBusyIds[ch.id]);
-                      const errMsg = approvalErrors[ch.id];
-                      return (
-                        <div
-                          key={ch.id}
-                          className="rounded-lg bg-[#0B0E15]/90 border border-white/[0.08] px-3.5 py-2.5 flex items-center justify-between gap-3 flex-wrap"
-                        >
-                          <div className="min-w-0 flex-1 space-y-0.5">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span
-                                className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border ${pMeta.badgeClass}`}
-                              >
-                                {pMeta.tag}
-                              </span>
-                              <span className="text-sm font-semibold text-zinc-100 truncate">
-                                {ch.displayName}
-                              </span>
-                              {ch.resolvedResolution && (
-                                <span className="text-[11px] font-mono text-zinc-400">
-                                  • {ch.resolvedResolution}
-                                </span>
-                              )}
-                              {ch.liveDetectedAt && (
-                                <span className="text-[11px] font-mono tabular-nums text-zinc-400">
-                                  • {formatDateTime(ch.liveDetectedAt)}
-                                </span>
-                              )}
-                            </div>
-                            {errMsg && (
-                              <div className="text-xs text-rose-300">
-                                {errMsg}
-                              </div>
-                            )}
-                          </div>
-
-                          <div className="flex items-center gap-2 shrink-0">
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => handleApproveChannel(ch.id)}
-                              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-semibold text-white transition-colors cursor-pointer"
-                            >
-                              <Video className="w-3.5 h-3.5" />
-                              <span>
-                                {busy ? "Đang bắt luồng..." : "Ghi hình"}
-                              </span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => handleDeclineChannel(ch.id)}
-                              className="px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.08] disabled:opacity-50 text-xs font-medium text-zinc-200 transition-colors cursor-pointer"
-                            >
-                              Bỏ qua
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {state.channels.length > 0 && (
-                <div className="flex items-center justify-between gap-3 flex-wrap">
-                  <div
-                    role="tablist"
-                    aria-label="Lọc trạng thái kênh"
-                    className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#0D1017] border border-white/[0.07] flex-wrap"
-                  >
-                    {filterTabs.map((tab) => {
-                      const active = statusFilter === tab.id;
-                      return (
-                        <button
-                          key={tab.id}
-                          type="button"
-                          role="tab"
-                          aria-selected={active}
-                          onClick={() => setStatusFilter(tab.id)}
-                          className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
-                            active
-                              ? "bg-white/[0.1] text-zinc-50 shadow-sm"
-                              : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]"
-                          }`}
-                        >
-                          <span>{tab.label}</span>
-                          <span
-                            className={`text-[10px] font-mono tabular-nums px-1.5 py-0.2 rounded-md ${
-                              active
-                                ? "bg-teal-500/20 text-teal-300"
-                                : tab.id === "pendingApproval" && tab.count > 0
-                                ? "bg-amber-500/20 text-amber-300"
-                                : tab.id === "recording" && tab.count > 0
-                                ? "bg-rose-500/20 text-rose-300"
-                                : "bg-white/[0.05] text-zinc-500"
-                            }`}
-                          >
-                            {tab.count}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  <div className="flex items-center gap-2 flex-wrap flex-1 justify-end min-w-[260px]">
-                    <div className="relative flex-1 min-w-[200px] max-w-xs">
-                      <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        type="text"
-                        value={searchQuery}
-                        onChange={(e) => setSearchQuery(e.target.value)}
-                        placeholder="Tìm tên kênh, URL, nền tảng..."
-                        className="w-full pl-8 pr-7 py-1.5 rounded-lg sv-input text-xs placeholder:text-zinc-500"
-                      />
-                      {searchQuery && (
-                        <button
-                          type="button"
-                          onClick={() => setSearchQuery("")}
-                          aria-label="Xóa từ khóa tìm kiếm"
-                          className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-zinc-500 hover:text-zinc-200 cursor-pointer"
-                        >
-                          <X className="w-3 h-3" />
-                        </button>
+                    <div className="flex items-center justify-between text-[11px] font-medium text-[var(--sv-ink-3)]">
+                      <span>Đang ghi hình</span>
+                      {recordingCount > 0 ? (
+                        <span className="sv-rec-halo" />
+                      ) : (
+                        <span className="w-1.5 h-1.5 rounded-full bg-[var(--sv-border-strong)]" />
                       )}
                     </div>
+                    <div className="mt-1 flex items-baseline gap-1.5 font-num tabular-nums">
+                      <span
+                        className={`text-[20px] font-bold leading-none ${
+                          recordingCount > 0
+                            ? "text-[var(--sv-rec)]"
+                            : "text-[var(--sv-ink)]"
+                        }`}
+                      >
+                        {recordingCount}
+                      </span>
+                      <span className="text-[11px] text-[var(--sv-ink-3)]">
+                        / {state.settings.maxConcurrentRecordings} luồng
+                      </span>
+                      {recordingCount > 0 && (
+                        <span className="sv-live-eq ml-auto" aria-hidden="true">
+                          <span />
+                          <span />
+                          <span />
+                        </span>
+                      )}
+                    </div>
+                  </button>
 
-                    <select
-                      aria-label="Lọc theo nền tảng"
-                      value={platformFilter}
-                      onChange={(e) =>
-                        setPlatformFilter(e.target.value as Platform | "all")
-                      }
-                      className="px-3 py-1.5 rounded-lg sv-input text-xs text-zinc-200 cursor-pointer"
-                    >
-                      <option value="all">Tất cả nền tảng</option>
-                      {presentPlatforms.map((p) => (
-                        <option key={p} value={p}>
-                          {platformMeta(p).label}
-                        </option>
-                      ))}
-                    </select>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setStatusFilter(
+                        statusFilter === "pendingApproval"
+                          ? "all"
+                          : "pendingApproval"
+                      )
+                    }
+                    className={`sv-card sv-card-interactive sv-spotlight text-left rounded-[13px] px-3.5 py-2.5 cursor-pointer ${
+                      statusFilter === "pendingApproval"
+                        ? "border-[var(--sv-pend-line)] ring-2 ring-[var(--sv-pend-soft)]"
+                        : pendingChannels.length > 0
+                        ? "border-[var(--sv-pend-line)] bg-[var(--sv-pend-soft)]"
+                        : ""
+                    }`}
+                  >
+                    <div className="flex items-center justify-between text-[11px] font-medium text-[var(--sv-ink-3)]">
+                      <span>Chờ xét duyệt</span>
+                      <SvBellIcon
+                        className={`w-3.5 h-3.5 ${
+                          pendingChannels.length > 0
+                            ? "text-[var(--sv-pend)] sv-icon-wiggle-hover"
+                            : "text-[var(--sv-ink-3)] opacity-60"
+                        }`}
+                      />
+                    </div>
+                    <div className="mt-1 flex items-baseline gap-1.5 font-num tabular-nums">
+                      <span
+                        className={`text-[20px] font-bold leading-none ${
+                          pendingChannels.length > 0
+                            ? "text-[var(--sv-pend)]"
+                            : "text-[var(--sv-ink)]"
+                        }`}
+                      >
+                        {pendingChannels.length}
+                      </span>
+                      <span className="text-[11px] text-[var(--sv-ink-3)]">
+                        kênh live
+                      </span>
+                    </div>
+                  </button>
 
-                    <button
-                      type="button"
-                      onClick={() => setCreatingGroup((prev) => !prev)}
-                      title="Tạo thanh gom nhóm kênh mới"
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors shrink-0 cursor-pointer ${
-                        creatingGroup
-                          ? "bg-teal-500/15 border-teal-500/40 text-teal-200"
-                          : "bg-white/[0.04] hover:bg-white/[0.09] border-white/[0.08] text-zinc-200"
-                      }`}
-                    >
-                      <FolderPlus className="w-3.5 h-3.5 text-teal-400" />
-                      <span>Tạo nhóm</span>
-                    </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setStatusFilter(
+                        statusFilter === "monitoring" ? "all" : "monitoring"
+                      )
+                    }
+                    className={`sv-card sv-card-interactive sv-spotlight text-left rounded-[13px] px-3.5 py-2.5 cursor-pointer ${
+                      statusFilter === "monitoring"
+                        ? "border-[var(--sv-ok-line)] ring-2 ring-[var(--sv-ok-soft)]"
+                        : ""
+                    }`}
+                  >
+                    <div className="flex items-center justify-between text-[11px] font-medium text-[var(--sv-ink-3)]">
+                      <span>Đang theo dõi</span>
+                      <span
+                        className="w-1.5 h-1.5 rounded-full"
+                        style={{
+                          background:
+                            statusCounts.monitoring > 0
+                              ? "var(--sv-ok)"
+                              : "var(--sv-border-strong)",
+                        }}
+                      />
+                    </div>
+                    <div className="mt-1 flex items-baseline gap-1.5 font-num tabular-nums">
+                      <span className="text-[20px] font-bold leading-none text-[var(--sv-ink)]">
+                        {statusCounts.monitoring}
+                      </span>
+                      <span className="text-[11px] text-[var(--sv-ink-3)]">
+                        / {state.channels.length} kênh
+                      </span>
+                    </div>
+                  </button>
 
+                  {statusCounts.issues > 0 ? (
                     <button
                       type="button"
                       onClick={() =>
-                        channelSelectionMode
-                          ? exitChannelSelectionMode()
-                          : setChannelSelectionMode(true)
+                        setStatusFilter(
+                          statusFilter === "issues" ? "all" : "issues"
+                        )
                       }
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors shrink-0 cursor-pointer ${
-                        channelSelectionMode
-                          ? "bg-teal-500/15 border-teal-500/40 text-teal-200"
-                          : "bg-white/[0.04] hover:bg-white/[0.09] border-white/[0.08] text-zinc-200"
+                      className={`sv-card sv-card-interactive sv-spotlight text-left rounded-[13px] px-3.5 py-2.5 cursor-pointer ${
+                        statusFilter === "issues"
+                          ? "border-[var(--sv-rec-line)] ring-2 ring-[var(--sv-rec-soft)]"
+                          : "border-[var(--sv-rec-line)]"
                       }`}
                     >
-                      <CheckSquare className="w-3.5 h-3.5 text-teal-400" />
-                      <span>{channelSelectionMode ? "Xong" : "Chọn nhiều"}</span>
+                      <div className="flex items-center justify-between text-[11px] font-medium text-[var(--sv-ink-3)]">
+                        <span>Cần chú ý</span>
+                        <SvAlertIcon className="w-3.5 h-3.5 text-[var(--sv-rec)]" />
+                      </div>
+                      <div className="mt-1 flex items-baseline gap-1.5 font-num tabular-nums">
+                        <span className="text-[20px] font-bold leading-none text-[var(--sv-rec)]">
+                          {statusCounts.issues}
+                        </span>
+                        <span className="text-[11px] text-[var(--sv-ink-3)]">
+                          cần xử lý
+                        </span>
+                      </div>
                     </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("library")}
+                      className="sv-card sv-card-interactive sv-spotlight text-left rounded-[13px] px-3.5 py-2.5 cursor-pointer"
+                    >
+                      <div className="flex items-center justify-between text-[11px] font-medium text-[var(--sv-ink-3)]">
+                        <span>Thư viện</span>
+                        <SvVaultIcon className="w-3.5 h-3.5 text-[var(--sv-accent)]" />
+                      </div>
+                      <div className="mt-1 flex items-baseline gap-1.5 font-num tabular-nums min-w-0">
+                        <span className="text-[20px] font-bold leading-none text-[var(--sv-ink)]">
+                          {recordings.length}
+                        </span>
+                        <span className="text-[11px] text-[var(--sv-ink-3)] truncate">
+                          video · {formatBytes(state.engineStatus.saveDirUsedBytes)}
+                        </span>
+                      </div>
+                    </button>
+                  )}
+                </div>
 
-                    {channelSelectionMode && filteredChannels.length > 0 && (
+                {/* Ultra-Compact Live-Detected Bar (1 slim line by default, scrollable max-h cap when expanded) */}
+                <AnimatePresence initial={false}>
+                  {pendingChannels.length > 0 && (() => {
+                    const isSingle = pendingChannels.length === 1;
+                    const singleCh = pendingChannels[0];
+                    const singleMeta = platformMeta(singleCh.platform);
+                    const batchPendingBusy =
+                      approvingAllPending || decliningAllPending;
+                    const singleBusy =
+                      batchPendingBusy || Boolean(approvalBusyIds[singleCh.id]);
+                    const singleErr = approvalErrors[singleCh.id];
+                    const previewNames = pendingChannels
+                      .slice(0, 2)
+                      .map((c) => c.displayName)
+                      .join(", ");
+                    const extraCount = Math.max(0, pendingChannels.length - 2);
+
+                    return (
+                      <motion.div
+                        key="pending-channels-banner"
+                        initial={{ opacity: 0, y: -6, scale: 0.99 }}
+                        animate={{ opacity: 1, y: 0, scale: 1 }}
+                        exit={{ opacity: 0, y: -4, scale: 0.99 }}
+                        transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                        className="rounded-[11px] bg-[var(--sv-pend-soft)] border border-[var(--sv-pend-line)] overflow-hidden"
+                      >
+                        <div className="px-3 py-1.5 min-h-[38px] flex items-center justify-between gap-2.5 flex-wrap sm:flex-nowrap">
+                          <div className="flex items-center gap-2 min-w-0 flex-1">
+                            <span className="w-2 h-2 rounded-full bg-[var(--sv-pend)] animate-pulse shrink-0" />
+                            {isSingle ? (
+                              <>
+                                <span
+                                  className={`text-[10px] font-medium px-1.5 py-[1px] rounded-[5px] whitespace-nowrap shrink-0 ${singleMeta.badgeClass}`}
+                                >
+                                  {singleMeta.label}
+                                </span>
+                                <span className="text-xs font-semibold text-[var(--sv-ink)] truncate">
+                                  {singleCh.displayName}
+                                </span>
+                                <span className="hidden sm:inline text-[11px] text-[var(--sv-ink-3)] shrink-0">
+                                  đang live
+                                </span>
+                                {singleCh.resolvedResolution && (
+                                  <span className="hidden md:inline text-[10.5px] font-num text-[var(--sv-ink-3)] shrink-0">
+                                    · {singleCh.resolvedResolution}
+                                  </span>
+                                )}
+                                {singleCh.liveDetectedAt && (
+                                  <span className="hidden lg:inline text-[10.5px] font-num tabular-nums text-[var(--sv-ink-3)] shrink-0">
+                                    · {formatDateTime(singleCh.liveDetectedAt)}
+                                  </span>
+                                )}
+                                {singleErr && (
+                                  <span className="text-[11px] text-[var(--sv-rec)] truncate">
+                                    {singleErr}
+                                  </span>
+                                )}
+                              </>
+                            ) : (
+                              <>
+                                <span className="text-xs font-semibold text-[var(--sv-ink)] whitespace-nowrap shrink-0">
+                                  {pendingChannels.length} live chờ duyệt
+                                </span>
+                                <span className="hidden sm:inline text-[11.5px] text-[var(--sv-ink-2)] truncate">
+                                  {previewNames}
+                                </span>
+                                {extraCount > 0 && (
+                                  <span className="hidden sm:inline-flex items-center px-1.5 py-[1px] rounded-full text-[10px] font-num bg-[var(--sv-bg-surface)]/70 border border-[var(--sv-pend-line)] text-[var(--sv-pend)] shrink-0">
+                                    +{extraCount}
+                                  </span>
+                                )}
+                              </>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {isSingle ? (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={singleBusy}
+                                  onClick={() => handleApproveChannel(singleCh.id)}
+                                  className="sv-btn sv-btn-pend h-[25px] px-2.5 text-[11px]"
+                                >
+                                  <SvCheckIcon className="w-3 h-3" />
+                                  <span>{singleBusy ? "Đang bắt..." : "Ghi"}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={singleBusy}
+                                  onClick={() => handleDeclineChannel(singleCh.id)}
+                                  className="sv-btn h-[25px] px-2 text-[11px]"
+                                >
+                                  Bỏ
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={batchPendingBusy}
+                                  onClick={() =>
+                                    handleApproveAllPending(
+                                      pendingChannels.map((c) => c.id)
+                                    )
+                                  }
+                                  className="sv-btn sv-btn-pend h-[25px] px-2.5 text-[11px]"
+                                >
+                                  <SvCheckIcon className="w-3 h-3" />
+                                  <span>
+                                    {approvingAllPending
+                                      ? "Đang bắt..."
+                                      : "Ghi tất cả"}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={batchPendingBusy}
+                                  onClick={() =>
+                                    handleDeclineAllPending(
+                                      pendingChannels.map((c) => c.id)
+                                    )
+                                  }
+                                  className="sv-btn h-[25px] px-2 text-[11px]"
+                                >
+                                  {decliningAllPending ? "..." : "Bỏ hết"}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setPendingExpanded((v) => !v)}
+                                  className="sv-btn h-[25px] px-2 text-[11px]"
+                                  aria-expanded={pendingExpanded}
+                                >
+                                  <SvChevronIcon
+                                    className={`w-3 h-3 transition-transform duration-150 ${
+                                      pendingExpanded ? "" : "-rotate-90"
+                                    }`}
+                                  />
+                                  <span>
+                                    {pendingExpanded
+                                      ? "Thu gọn"
+                                      : `Danh sách (${pendingChannels.length})`}
+                                  </span>
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+
+                        <AnimatePresence initial={false}>
+                          {!isSingle && pendingExpanded && (
+                            <motion.div
+                              key="pending-channels-list"
+                              initial={{ opacity: 0, y: -4 }}
+                              animate={{ opacity: 1, y: 0 }}
+                              exit={{ opacity: 0, y: -4 }}
+                              transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+                              className="max-h-[168px] overflow-y-auto divide-y divide-[var(--sv-border)] bg-[var(--sv-bg-surface)]/85 border-t border-[var(--sv-pend-line)]"
+                            >
+                              {pendingChannels.map((ch) => {
+                                const pMeta = platformMeta(ch.platform);
+                                const busy =
+                                  batchPendingBusy ||
+                                  Boolean(approvalBusyIds[ch.id]);
+                                const errMsg = approvalErrors[ch.id];
+                                return (
+                                  <div
+                                    key={ch.id}
+                                    className="px-3 py-1.5 flex items-center justify-between gap-2"
+                                  >
+                                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                                      <span
+                                        className={`text-[10px] font-medium px-1.5 py-[1px] rounded-[5px] whitespace-nowrap shrink-0 ${pMeta.badgeClass}`}
+                                      >
+                                        {pMeta.label}
+                                      </span>
+                                      <span className="text-[12px] font-semibold text-[var(--sv-ink)] truncate">
+                                        {ch.displayName}
+                                      </span>
+                                      {ch.resolvedResolution && (
+                                        <span className="hidden sm:inline text-[10.5px] font-num text-[var(--sv-ink-3)] shrink-0">
+                                          {ch.resolvedResolution}
+                                        </span>
+                                      )}
+                                      {ch.liveDetectedAt && (
+                                        <span className="hidden md:inline text-[10.5px] font-num tabular-nums text-[var(--sv-ink-3)] shrink-0">
+                                          {formatDateTime(ch.liveDetectedAt)}
+                                        </span>
+                                      )}
+                                      {errMsg && (
+                                        <span className="text-[10.5px] text-[var(--sv-rec)] truncate">
+                                          {errMsg}
+                                        </span>
+                                      )}
+                                    </div>
+
+                                    <div className="flex items-center gap-1 shrink-0">
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() => handleApproveChannel(ch.id)}
+                                        className="sv-btn sv-btn-pend h-[23px] px-2 text-[10.5px]"
+                                      >
+                                        <SvCheckIcon className="w-2.5 h-2.5" />
+                                        <span>{busy ? "..." : "Ghi"}</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() => handleDeclineChannel(ch.id)}
+                                        className="sv-btn h-[23px] px-2 text-[10.5px]"
+                                      >
+                                        Bỏ
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </motion.div>
+                          )}
+                        </AnimatePresence>
+                      </motion.div>
+                    );
+                  })()}
+                </AnimatePresence>
+
+                {state.channels.length > 0 && (
+                  <div className="flex items-center justify-between gap-3 flex-wrap">
+                    <div
+                      role="tablist"
+                      aria-label="Lọc trạng thái kênh"
+                      className="inline-flex items-center gap-0.5 p-[3px] rounded-full sv-well flex-wrap"
+                    >
+                      {filterTabs.map((tab) => {
+                        const active = statusFilter === tab.id;
+                        return (
+                          <button
+                            key={tab.id}
+                            type="button"
+                            role="tab"
+                            aria-selected={active}
+                            onClick={() => setStatusFilter(tab.id)}
+                            className={`relative inline-flex items-center gap-1.5 h-[28px] px-3 rounded-full text-xs transition-colors cursor-pointer whitespace-nowrap ${
+                              active
+                                ? "text-[var(--sv-ink)] font-semibold"
+                                : "text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] font-medium"
+                            }`}
+                          >
+                            {active && (
+                              <motion.span
+                                layoutId="sv-channel-filter-pill"
+                                aria-hidden="true"
+                                transition={{
+                                  type: "spring",
+                                  stiffness: 420,
+                                  damping: 32,
+                                }}
+                                className="absolute inset-0 rounded-full border"
+                                style={{
+                                  background: "var(--sv-glass-pill)",
+                                  borderColor: "var(--sv-border-strong)",
+                                  boxShadow: "var(--sv-specular-soft)",
+                                }}
+                              />
+                            )}
+                            <span className="relative z-10">{tab.label}</span>
+                            <span
+                              className={`relative z-10 text-[10.5px] font-num tabular-nums ${
+                                active
+                                  ? "text-[var(--sv-accent)]"
+                                  : tab.id === "pendingApproval" && tab.count > 0
+                                  ? "text-[var(--sv-pend)]"
+                                  : tab.id === "recording" && tab.count > 0
+                                  ? "text-[var(--sv-rec)]"
+                                  : "text-[var(--sv-ink-3)] opacity-75"
+                              }`}
+                            >
+                              {tab.count}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex items-center gap-2 flex-wrap flex-1 justify-end min-w-[240px]">
+                      <div className="relative flex-1 min-w-[180px] max-w-[240px]">
+                        <SvSearchIcon className="w-3.5 h-3.5 text-[var(--sv-ink-3)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={searchQuery}
+                          onChange={(e) => setSearchQuery(e.target.value)}
+                          placeholder="Tìm kênh..."
+                          className="w-full h-[32px] pl-8 pr-7 rounded-full sv-input text-xs"
+                        />
+                        {searchQuery && (
+                          <button
+                            type="button"
+                            onClick={() => setSearchQuery("")}
+                            aria-label="Xóa từ khóa tìm kiếm"
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] cursor-pointer"
+                          >
+                            <SvCloseIcon className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+
+                      <select
+                        aria-label="Lọc theo nền tảng"
+                        value={platformFilter}
+                        onChange={(e) =>
+                          setPlatformFilter(e.target.value as Platform | "all")
+                        }
+                        className="rounded-[10px] sv-input text-xs"
+                      >
+                        <option value="all">Tất cả nền tảng</option>
+                        {presentPlatforms.map((p) => (
+                          <option key={p} value={p}>
+                            {platformMeta(p).label}
+                          </option>
+                        ))}
+                      </select>
+
                       <button
                         type="button"
-                        onClick={() => {
-                          const allSelected = filteredChannels.every((c) =>
-                            selectedChannelIds.has(c.id)
-                          );
-                          if (allSelected) {
-                            setSelectedChannelIds(new Set());
-                          } else {
-                            setSelectedChannelIds(
-                              new Set(filteredChannels.map((c) => c.id))
-                            );
-                          }
-                        }}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.1] text-xs font-medium text-zinc-200 shrink-0 cursor-pointer"
+                        onClick={() => setCreatingGroup((prev) => !prev)}
+                        title="Tạo nhóm kênh mới"
+                        className={`sv-btn h-[32px] px-2.5 text-xs ${
+                          creatingGroup ? "sv-btn-active" : ""
+                        }`}
                       >
-                        <span>
+                        <SvFolderPlusIcon className="w-3.5 h-3.5" />
+                        <span>Nhóm</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          channelSelectionMode
+                            ? exitChannelSelectionMode()
+                            : setChannelSelectionMode(true)
+                        }
+                        className={`sv-btn h-[32px] px-2.5 text-xs ${
+                          channelSelectionMode ? "sv-btn-active" : ""
+                        }`}
+                      >
+                        <SvCheckSquareIcon className="w-3.5 h-3.5" />
+                        <span>{channelSelectionMode ? "Xong" : "Chọn"}</span>
+                      </button>
+
+                      {channelSelectionMode && filteredChannels.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const allSelected = filteredChannels.every((c) =>
+                              selectedChannelIds.has(c.id)
+                            );
+                            setSelectedChannelIds(
+                              allSelected
+                                ? new Set()
+                                : new Set(filteredChannels.map((c) => c.id))
+                            );
+                          }}
+                          className="sv-btn h-[32px] px-2.5 text-xs"
+                        >
                           {filteredChannels.every((c) =>
                             selectedChannelIds.has(c.id)
                           )
-                            ? "Bỏ chọn tất cả"
-                            : `Chọn tất cả (${filteredChannels.length})`}
-                        </span>
-                      </button>
-                    )}
-
-                    {channelGroups.length >= 2 &&
-                      !searchQuery.trim() &&
-                      platformFilter === "all" &&
-                      statusFilter === "all" && (
-                        <DateGroupToggleAllButton
-                          allExpanded={channelGroups.every((g) => !g.collapsed)}
-                          onToggle={() => {
-                            const allOpen = channelGroups.every(
-                              (g) => !g.collapsed
-                            );
-                            updateChannelGroups((prev) =>
-                              setAllChannelGroupsCollapsed(prev, allOpen)
-                            );
-                          }}
-                        />
+                            ? "Bỏ chọn"
+                            : `Chọn hết (${filteredChannels.length})`}
+                        </button>
                       )}
-                  </div>
-                </div>
-              )}
 
-              {state.channels.length === 0 ? (
-                <div className="rounded-2xl border border-dashed border-white/[0.1] bg-[#0D1017]/70 p-14 text-center">
-                  <div className="w-12 h-12 rounded-2xl bg-teal-500/10 border border-teal-500/25 flex items-center justify-center mx-auto mb-3.5">
-                    <Radio className="w-6 h-6 text-teal-400" />
+                      {channelGroups.length >= 2 &&
+                        !searchQuery.trim() &&
+                        platformFilter === "all" &&
+                        statusFilter === "all" && (
+                          <DateGroupToggleAllButton
+                            allExpanded={channelGroups.every(
+                              (g) => !g.collapsed
+                            )}
+                            onToggle={() => {
+                              const allOpen = channelGroups.every(
+                                (g) => !g.collapsed
+                              );
+                              updateChannelGroups((prev) =>
+                                setAllChannelGroupsCollapsed(prev, allOpen)
+                              );
+                            }}
+                          />
+                        )}
+                    </div>
                   </div>
-                  <div className="text-base font-semibold text-zinc-100">
-                    Chưa có kênh nào được theo dõi
-                  </div>
-                  <div className="text-xs text-zinc-400 mt-1.5 mb-5 max-w-md mx-auto leading-relaxed">
-                    Dán 1 đường dẫn livestream hoặc nhập hàng loạt danh sách URL từ 25+ nền tảng để StreamVault tự động theo dõi và ghi hình.
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setAddModalOpen(true)}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-500 text-xs font-semibold text-white shadow-[0_1px_12px_rgba(20,184,166,0.3)] transition-colors cursor-pointer"
-                  >
-                    <Plus className="w-4 h-4" />
-                    <span>Thêm kênh đầu tiên</span>
-                  </button>
-                </div>
-              ) : (
-                <ChannelMonitorList
-                  channels={state.channels}
-                  filteredChannels={filteredChannels}
-                  isFiltering={
-                    searchQuery.trim().length > 0 ||
-                    platformFilter !== "all" ||
-                    statusFilter !== "all"
-                  }
-                  groups={channelGroups}
-                  creatingGroup={creatingGroup}
-                  onCloseCreateGroup={() => setCreatingGroup(false)}
-                  onUpdateGroups={updateChannelGroups}
-                  onResetFilters={() => {
-                    setSearchQuery("");
-                    setPlatformFilter("all");
-                    setStatusFilter("all");
-                  }}
-                  renderChannelCard={(ch, options) => (
-                    <ChannelCard
-                      key={ch.id}
-                      channel={ch}
-                      previewPort={state.previewPort}
-                      defaultResolution={state.settings.defaultResolution}
-                      defaultRecordMode={state.settings.defaultRecordMode}
-                      defaultScreenshotEnabled={
-                        state.settings.liveScreenshotEnabled
-                      }
-                      defaultScreenshotIntervalSecs={
-                        state.settings.liveScreenshotIntervalSecs
-                      }
-                      approvalBusy={Boolean(approvalBusyIds[ch.id])}
-                      inGroup={options.inGroup}
-                      onRemoveFromGroup={options.onRemoveFromGroup}
-                      onDragStartChannel={options.onDragStartChannel}
-                      onDragEndChannel={options.onDragEndChannel}
-                      onWatch={handleWatchChannel}
-                      onStop={handleStopChannel}
-                      onResume={handleResumeChannel}
-                      onApprove={handleApproveChannel}
-                      onDecline={handleDeclineChannel}
-                      onCheckNow={handleCheckChannelNow}
-                      onToggleEnabled={handleToggleEnabled}
-                      onToggleStar={handleToggleStar}
-                      onChangeResolution={handleChangeResolution}
-                      onChangeEngine={handleChangeEngine}
-                      onChangeRecordMode={handleChangeRecordMode}
-                      onChangeScreenshotConfig={handleChangeScreenshotConfig}
-                      onCaptureScreenshotNow={handleCaptureScreenshotNow}
-                      onPreviewScreenshot={handlePreviewScreenshot}
-                      onRename={handleRenameChannel}
-                      onDelete={handleDeleteChannel}
-                      onAddImages={handleAddChannelImages}
-                      onRemoveImage={handleRemoveChannelImage}
-                      onPreviewImage={handlePreviewImage}
-                      onViewLogs={(channel) =>
-                        handleOpenLogsFor({
-                          channelId: channel.id,
-                          sessionId: channel.activeSessionId,
-                          level: "all",
-                        })
-                      }
-                      selectionMode={channelSelectionMode}
-                      selected={selectedChannelIds.has(ch.id)}
-                      onToggleSelect={toggleChannelSelect}
-                    />
-                  )}
-                />
-              )}
+                )}
 
-              {channelSelectionMode && (
-                <div className="sticky bottom-4 z-30 rounded-2xl bg-[#111520]/95 backdrop-blur-md border border-white/[0.12] shadow-2xl px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
-                  <div className="text-xs text-zinc-200">
-                    Đã chọn{" "}
-                    <strong className="font-mono text-teal-300">
-                      {selectedChannelIds.size}
-                    </strong>{" "}
-                    kênh
-                  </div>
-                  <div className="flex items-center gap-2">
+                {state.channels.length === 0 ? (
+                  <div className="rounded-[15px] border border-dashed border-[var(--sv-border-strong)] sv-well p-14 text-center">
+                    <div className="w-12 h-12 rounded-[14px] bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-line)] flex items-center justify-center mx-auto mb-3.5 text-[var(--sv-accent)]">
+                      <SvRadarIcon className="w-6 h-6" />
+                    </div>
+                    <div className="text-base font-semibold text-[var(--sv-ink)]">
+                      Chưa có kênh nào được theo dõi
+                    </div>
+                    <div className="text-xs text-[var(--sv-ink-3)] mt-1.5 mb-5 max-w-md mx-auto leading-relaxed">
+                      Dán 1 đường dẫn livestream hoặc nhập hàng loạt danh sách URL từ 25+ nền tảng để StreamVault tự động theo dõi và ghi hình.
+                    </div>
                     <button
                       type="button"
-                      onClick={exitChannelSelectionMode}
-                      className="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-xs font-medium text-zinc-300 cursor-pointer"
+                      onClick={() => setAddModalOpen(true)}
+                      className="sv-btn sv-btn-primary h-[34px] px-4 text-xs mx-auto"
                     >
-                      Hủy chọn
-                    </button>
-                    <button
-                      type="button"
-                      disabled={selectedChannelIds.size === 0 || bulkDeleteChannelsBusy}
-                      onClick={() => setBulkDeleteChannelsOpen(true)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-45 text-xs font-semibold text-white cursor-pointer disabled:cursor-not-allowed"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>Xóa đã chọn ({selectedChannelIds.size})</span>
+                      <SvPlusIcon className="w-4 h-4" />
+                      <span>Thêm kênh đầu tiên</span>
                     </button>
                   </div>
-                </div>
-              )}
+                ) : (
+                  <ChannelMonitorList
+                    channels={state.channels}
+                    filteredChannels={filteredChannels}
+                    isFiltering={
+                      searchQuery.trim().length > 0 ||
+                      platformFilter !== "all" ||
+                      statusFilter !== "all"
+                    }
+                    groups={channelGroups}
+                    creatingGroup={creatingGroup}
+                    onCloseCreateGroup={() => setCreatingGroup(false)}
+                    onUpdateGroups={updateChannelGroups}
+                    onResetFilters={() => {
+                      setSearchQuery("");
+                      setPlatformFilter("all");
+                      setStatusFilter("all");
+                    }}
+                    renderChannelCard={(ch, options) => (
+                      <ChannelCard
+                        key={ch.id}
+                        channel={ch}
+                        previewPort={state.previewPort}
+                        defaultResolution={state.settings.defaultResolution}
+                        defaultRecordMode={state.settings.defaultRecordMode}
+                        defaultScreenshotEnabled={
+                          state.settings.liveScreenshotEnabled
+                        }
+                        defaultScreenshotIntervalSecs={
+                          state.settings.liveScreenshotIntervalSecs
+                        }
+                        approvalBusy={Boolean(approvalBusyIds[ch.id])}
+                        isSelected={inspectedChannelId === ch.id}
+                        onSelectChannel={(selectedCh) =>
+                          setInspectedChannelId((prev) =>
+                            prev === selectedCh.id ? null : selectedCh.id
+                          )
+                        }
+                        inGroup={options.inGroup}
+                        onRemoveFromGroup={options.onRemoveFromGroup}
+                        onDragStartChannel={options.onDragStartChannel}
+                        onDragEndChannel={options.onDragEndChannel}
+                        onWatch={handleWatchChannel}
+                        onStop={handleStopChannel}
+                        onResume={handleResumeChannel}
+                        onApprove={handleApproveChannel}
+                        onDecline={handleDeclineChannel}
+                        onCheckNow={handleCheckChannelNow}
+                        onToggleEnabled={handleToggleEnabled}
+                        onToggleStar={handleToggleStar}
+                        onChangeResolution={handleChangeResolution}
+                        onChangeEngine={handleChangeEngine}
+                        onChangeRecordMode={handleChangeRecordMode}
+                        onChangeScreenshotConfig={handleChangeScreenshotConfig}
+                        onCaptureScreenshotNow={handleCaptureScreenshotNow}
+                        onPreviewScreenshot={handlePreviewScreenshot}
+                        onRename={handleRenameChannel}
+                        onDelete={handleDeleteChannel}
+                        onAddImages={handleAddChannelImages}
+                        onRemoveImage={handleRemoveChannelImage}
+                        onPreviewImage={handlePreviewImage}
+                        onViewLogs={(channel) =>
+                          handleOpenLogsFor({
+                            channelId: channel.id,
+                            sessionId: channel.activeSessionId,
+                            level: "all",
+                          })
+                        }
+                        onLoginPlatform={(platform, channelId, isRelogin) =>
+                          setLoginModalState({ platform, channelId, isRelogin })
+                        }
+                        platformAuthSessions={state.settings.platformAuthSessions}
+                        selectionMode={channelSelectionMode}
+                        selected={selectedChannelIds.has(ch.id)}
+                        onToggleSelect={toggleChannelSelect}
+                      />
+                    )}
+                  />
+                )}
+
+                {channelSelectionMode && (
+                  <div className="sticky bottom-3 z-30 rounded-[14px] sv-glass-float px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
+                    <div className="text-xs text-[var(--sv-ink-2)]">
+                      Đã chọn{" "}
+                      <strong className="font-num text-[var(--sv-accent)]">
+                        {selectedChannelIds.size}
+                      </strong>{" "}
+                      kênh
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={exitChannelSelectionMode}
+                        className="sv-btn h-[30px] px-3 text-xs"
+                      >
+                        Hủy chọn
+                      </button>
+                      <button
+                        type="button"
+                        disabled={
+                          selectedChannelIds.size === 0 || bulkDeleteChannelsBusy
+                        }
+                        onClick={() => setBulkDeleteChannelsOpen(true)}
+                        className="sv-btn sv-btn-danger h-[30px] px-3.5 text-xs"
+                      >
+                        <SvTrashIcon className="w-3.5 h-3.5" />
+                        <span>Xóa đã chọn ({selectedChannelIds.size})</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <AnimatePresence initial={false}>
+                {inspectedChannel && (
+                  <ChannelDetailInspector
+                    channel={inspectedChannel}
+                    previewPort={state.previewPort}
+                    defaultResolution={state.settings.defaultResolution}
+                    defaultRecordMode={state.settings.defaultRecordMode}
+                    defaultScreenshotEnabled={
+                      state.settings.liveScreenshotEnabled
+                    }
+                    defaultScreenshotIntervalSecs={
+                      state.settings.liveScreenshotIntervalSecs
+                    }
+                    approvalBusy={Boolean(approvalBusyIds[inspectedChannel.id])}
+                    inGroup={inspectedInGroup}
+                    onClose={() => setInspectedChannelId(null)}
+                    onWatch={handleWatchChannel}
+                    onStop={handleStopChannel}
+                    onResume={handleResumeChannel}
+                    onApprove={handleApproveChannel}
+                    onDecline={handleDeclineChannel}
+                    onCheckNow={handleCheckChannelNow}
+                    onToggleEnabled={handleToggleEnabled}
+                    onToggleStar={handleToggleStar}
+                    onChangeResolution={handleChangeResolution}
+                    onChangeEngine={handleChangeEngine}
+                    onChangeRecordMode={handleChangeRecordMode}
+                    onChangeScreenshotConfig={handleChangeScreenshotConfig}
+                    onCaptureScreenshotNow={handleCaptureScreenshotNow}
+                    onPreviewScreenshot={handlePreviewScreenshot}
+                    onRename={handleRenameChannel}
+                    onDelete={handleDeleteChannel}
+                    onAddImages={handleAddChannelImages}
+                    onRemoveImage={handleRemoveChannelImage}
+                    onPreviewImage={handlePreviewImage}
+                    onViewLogs={(channel) =>
+                      handleOpenLogsFor({
+                        channelId: channel.id,
+                        sessionId: channel.activeSessionId,
+                        level: "all",
+                      })
+                    }
+                    onLoginPlatform={(platform, channelId, isRelogin) =>
+                      setLoginModalState({ platform, channelId, isRelogin })
+                    }
+                    platformAuthSessions={state.settings.platformAuthSessions}
+                    onRemoveFromGroup={(cid) =>
+                      updateChannelGroups((prev) =>
+                        assignChannelToGroup(prev, cid, null)
+                      )
+                    }
+                  />
+                )}
+              </AnimatePresence>
             </div>
           )}
 
           {activeTab === "library" && (
+            <div
+              key="tab-library"
+              className="space-y-5 sv-view-enter"
+            >
             <LibraryView
               recordings={recordings}
               previewPort={state.previewPort}
               saveDir={state.settings.saveDir}
               discreetMode={state.settings.discreetMode || state.settings.ghostMode}
               exportQueue={exportQueue}
+              cloudUploadQueue={cloudUploadQueue}
+              vodDownloadQueue={vodDownloadQueue}
               onRefresh={handleRefreshRecordings}
               onOpenFolder={(id) =>
                 api.openRecordingInFolder(id).catch((err) => {
@@ -1672,15 +2297,36 @@ export function App() {
                 }));
                 setActiveTab("editor");
               }}
+              onTogglePin={(entry, pinned) =>
+                api.setRecordingPinned(entry.id, pinned).catch((err) => {
+                  setBannerError(formatError(err));
+                })
+              }
+              onUploadToDrive={(entry) => {
+                api
+                  .enqueueCloudUpload(entry.id)
+                  .then(() => setCloudQueueOpen(true))
+                  .catch((err) => setBannerError(formatError(err)));
+              }}
+              onBulkUploadToDrive={(entries) => {
+                api
+                  .enqueueCloudUploadBulk(entries.map((e) => e.id))
+                  .then(() => setCloudQueueOpen(true))
+                  .catch((err) => setBannerError(formatError(err)));
+              }}
+              onOpenCloudQueue={() => setCloudQueueOpen(true)}
+              onOpenQuickMerge={(entries) => setQuickMergeEntries(entries)}
+              onOpenVodDownloader={() => setVodDownloaderOpen(true)}
               onDelete={handleDeleteRecording}
               onBulkDelete={handleBulkDeleteRecordings}
             />
+            </div>
           )}
 
           <div
             className={
               activeTab === "editor"
-                ? "flex-1 min-h-0 flex flex-col"
+                ? "flex-1 min-h-0 flex flex-col sv-view-enter"
                 : "hidden"
             }
           >
@@ -1691,11 +2337,31 @@ export function App() {
               saveDir={state.settings.saveDir}
               discreetMode={state.settings.discreetMode || state.settings.ghostMode}
               ffmpegAvailable={state.engineStatus.ffmpegAvailable}
+              cloudSyncEnabled={state.settings.cloudSync?.mode !== "disabled"}
+              cloudSyncAutoUpload={
+                state.settings.cloudSync?.mode !== "disabled" &&
+                state.settings.cloudSync?.trigger !== "manualOnly"
+              }
               pendingHandoff={editorHandoff}
               onConsumeHandoff={handleConsumeEditorHandoff}
               onGoToLibrary={handleGoToLibrary}
               exportQueue={exportQueue}
               onQueueUpdated={setExportQueue}
+              onUploadExportJobToDrive={(job) => {
+                const recId = job.result?.recording?.id;
+                if (!recId) return;
+                api
+                  .enqueueCloudUpload(recId)
+                  .then((uploadJob) => {
+                    setCloudUploadQueue((prev) => [
+                      uploadJob,
+                      ...prev.filter((u) => u.jobId !== uploadJob.jobId),
+                    ]);
+                  })
+                  .catch((err) => {
+                    window.alert(formatError(err));
+                  });
+              }}
               onViewJobLogs={(jobId) =>
                 handleOpenLogsFor({
                   category: "editor",
@@ -1707,20 +2373,68 @@ export function App() {
           </div>
 
           {activeTab === "logs" && (
+            <div
+              key="tab-logs"
+              className="flex-1 min-h-0 flex flex-col gap-4 sv-view-enter"
+            >
             <ActivityLogView
               channels={state.channels}
+              settings={state.settings}
+              engineStatus={state.engineStatus}
               navigationTarget={logNavigationTarget}
               onConsumeNavigationTarget={handleConsumeLogNavigation}
+              onOpenSettings={(cat) => {
+                setSettingsInitialCategory(cat);
+                setSettingsCategoryKey((k) => k + 1);
+                setActiveTab("settings");
+              }}
+              onOpenPlatformLogin={(platform, channelId, isRelogin) =>
+                setLoginModalState({ platform, channelId, isRelogin })
+              }
+              onSettingsUpdated={(updated) =>
+                setState((prev) => (prev ? { ...prev, settings: updated } : prev))
+              }
             />
+            </div>
           )}
 
           {activeTab === "settings" && (
+            <div
+              key="tab-settings"
+              className="flex-1 min-h-0 flex flex-col sv-view-enter"
+            >
             <SettingsView
               settings={state.settings}
               engineStatus={state.engineStatus}
               supportedPlatforms={supportedPlatforms}
+              initialCategory={settingsInitialCategory}
+              initialCategoryKey={settingsCategoryKey}
               onSaveSettings={handleSaveSettings}
+              onOpenPlatformLogin={(platform, isRelogin) =>
+                setLoginModalState({ platform, isRelogin })
+              }
+              onLogoutPlatformAuth={async (platform) => {
+                const updated = await api.logoutPlatformAuth(platform);
+                setState((prev) =>
+                  prev ? { ...prev, settings: updated } : prev
+                );
+              }}
+              onSettingsUpdated={(updated) =>
+                setState((prev) => (prev ? { ...prev, settings: updated } : prev))
+              }
+              onLockApp={() => setAppLocked(true)}
               updater={updater}
+              designStyle={style}
+              colorMode={colorMode}
+              resolvedMode={resolvedMode}
+              glassAccent={glassAccent}
+              glassBlur={glassBlur}
+              glassOpacity={glassOpacity}
+              onChangeStyle={setStyle}
+              onChangeColorMode={setColorMode}
+              onChangeGlassAccent={setGlassAccent}
+              onChangeGlassBlur={setGlassBlur}
+              onChangeGlassOpacity={setGlassOpacity}
               onToggleAutoStart={async (enabled) => {
                 try {
                   await api.setAutoStart(enabled);
@@ -1728,9 +2442,9 @@ export function App() {
                   setBannerError(formatError(err));
                 }
               }}
-              onRefreshEngine={async () => {
+              onRefreshEngine={async (checkRemoteUpdates = false) => {
                 try {
-                  const freshStatus = await api.refreshEngineStatus();
+                  const freshStatus = await api.refreshEngineStatus(checkRemoteUpdates);
                   setState((prev) =>
                     prev ? { ...prev, engineStatus: freshStatus } : prev
                   );
@@ -1743,9 +2457,11 @@ export function App() {
               onDownloadYtdlp={() => api.downloadOrUpdateYtdlp()}
               onDownloadFfmpeg={() => api.downloadOrUpdateFfmpeg()}
             />
+            </div>
           )}
         </div>
       </main>
+      </div>
 
       <AddChannelModal
         open={addModalOpen}
@@ -1754,6 +2470,40 @@ export function App() {
         onClose={() => setAddModalOpen(false)}
         onAdd={handleAddChannel}
         onAddBulk={handleAddChannelsBulk}
+      />
+
+      <PlatformLoginModal
+        platform={loginModalState?.platform ?? null}
+        platformSpec={
+          loginModalState
+            ? supportedPlatforms.find((p) => p.id === loginModalState.platform)
+            : undefined
+        }
+        triggerChannelId={loginModalState?.channelId ?? null}
+        isRelogin={loginModalState?.isRelogin ?? false}
+        onClose={() => setLoginModalState(null)}
+        onCompleted={(platform, session) => {
+          setBannerError(null);
+          setState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  settings: {
+                    ...prev.settings,
+                    platformAuthSessions: {
+                      ...(prev.settings.platformAuthSessions ?? {}),
+                      [platform]: session,
+                    },
+                  },
+                }
+              : prev
+          );
+        }}
+        onOpenSettingsAccounts={() => {
+          setSettingsInitialCategory("accounts");
+          setSettingsCategoryKey((k) => k + 1);
+          setActiveTab("settings");
+        }}
       />
 
       <ExportChannelsModal
@@ -1783,6 +2533,78 @@ export function App() {
             setBannerError(formatError(err));
           })
         }
+      />
+
+      <MultiViewModal
+        open={multiViewOpen}
+        channels={state.channels}
+        previewPort={state.previewPort}
+        onClose={() => setMultiViewOpen(false)}
+        onOpenSingle={(id) => setPreviewChannelId(id)}
+        onStopChannel={(id) =>
+          api.stopChannelRecording(id).catch((err) => {
+            setBannerError(formatError(err));
+          })
+        }
+      />
+
+      <CloudUploadQueueDrawer
+        open={cloudQueueOpen}
+        jobs={cloudUploadQueue}
+        onClose={() => setCloudQueueOpen(false)}
+        onCancelJob={(jobId) =>
+          void api.cancelCloudUploadJob(jobId).then(setCloudUploadQueue)
+        }
+        onRetryJob={(jobId) =>
+          void api
+            .retryCloudUploadJob(jobId)
+            .catch((err) => setBannerError(formatError(err)))
+        }
+        onClearFinished={() =>
+          void api.clearFinishedCloudUploadJobs().then(setCloudUploadQueue)
+        }
+      />
+
+      <QuickMergeModal
+        open={quickMergeEntries !== null}
+        initialEntries={quickMergeEntries ?? []}
+        onClose={() => setQuickMergeEntries(null)}
+        onMerged={() => {
+          void handleRefreshRecordings();
+        }}
+      />
+
+      <VodDownloaderModal
+        open={vodDownloaderOpen}
+        jobs={vodDownloadQueue}
+        onClose={() => setVodDownloaderOpen(false)}
+        onQueueUpdated={setVodDownloadQueue}
+      />
+
+      <PinLockOverlay
+        open={appLocked}
+        onUnlocked={() => setAppLocked(false)}
+      />
+
+      <ConfirmDialog
+        open={
+          pendingStopAllIds !== null &&
+          pendingStopAllIds.some((id) =>
+            stoppableChannels.some((c) => c.id === id)
+          )
+        }
+        title="Xác nhận dừng tất cả luồng đang ghi"
+        description={`Bạn có chắc muốn dừng ghi hình ${
+          pendingStopAllIds
+            ? pendingStopAllIds.filter((id) =>
+                stoppableChannels.some((c) => c.id === id)
+              ).length
+            : 0
+        } luồng đang quay?\nCác file đã ghi sẽ được đóng gói MP4 an toàn và bạn có thể bấm "Quay tiếp tất cả" bất cứ lúc nào.`}
+        confirmLabel="Dừng tất cả"
+        busy={stoppingAll}
+        onConfirm={handleConfirmStopAll}
+        onCancel={() => setPendingStopAllIds(null)}
       />
 
       <ConfirmDialog
@@ -1845,10 +2667,10 @@ export function App() {
               role="dialog"
               aria-modal="true"
               aria-label={`Ảnh gợi nhớ của ${lightboxChannel.displayName}`}
-              className="relative w-full max-w-xl rounded-2xl bg-[#111520] border border-white/[0.12] shadow-2xl overflow-hidden"
+              className="relative w-full max-w-xl rounded-[16px] sv-glass-float overflow-hidden"
             >
-              <div className="flex items-center justify-between px-4 py-3 border-b border-white/[0.07] bg-[#0D1017]">
-                <div className="text-sm font-semibold text-zinc-100 truncate">
+              <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--sv-border)]">
+                <div className="text-sm font-semibold text-[var(--sv-ink)] truncate">
                   {lightboxChannel.displayName} — Ảnh{" "}
                   {imageLightbox.index + 1}/{lightboxChannel.avatarImages.length}
                 </div>
@@ -1856,9 +2678,9 @@ export function App() {
                   type="button"
                   onClick={() => setImageLightbox(null)}
                   aria-label="Đóng xem ảnh"
-                  className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.07] cursor-pointer"
+                  className="sv-btn w-7 h-7 p-0 rounded-[9px]"
                 >
-                  <X className="w-4 h-4" />
+                  <SvCloseIcon className="w-4 h-4" />
                 </button>
               </div>
 
@@ -1917,25 +2739,25 @@ export function App() {
 
       {screenshotLightboxChannel &&
         screenshotLightboxChannel.activeSessionId && (
-          <div
-            onClick={() => setScreenshotLightboxChannelId(null)}
-            className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4"
-          >
+          <ModalPortal>
             <div
-              onClick={(e) => e.stopPropagation()}
+              onClick={() => setScreenshotLightboxChannelId(null)}
               role="dialog"
               aria-modal="true"
               aria-label={`Ảnh chụp trực tiếp của ${screenshotLightboxChannel.displayName}`}
-              className="w-full max-w-4xl rounded-2xl bg-[#111520] border border-white/[0.12] shadow-2xl overflow-hidden flex flex-col"
+              className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex flex-col sv-backdrop-in"
             >
-              <div className="flex items-center justify-between px-5 py-3.5 border-b border-white/[0.07] bg-[#0D1017] gap-3 flex-wrap">
+              <header
+                onClick={(e) => e.stopPropagation()}
+                className="flex items-center justify-between gap-3 px-4 h-12 border-b border-white/10 bg-black/55 shrink-0"
+              >
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <Camera className="w-4 h-4 text-teal-400 shrink-0" />
+                  <SvShutterIcon className="w-4 h-4 text-[var(--sv-accent)] shrink-0" />
                   <h2 className="text-sm font-semibold text-zinc-100 truncate">
                     {screenshotLightboxChannel.displayName} — Ảnh chụp trực tiếp
                   </h2>
                   {screenshotLightboxChannel.lastScreenshotAt && (
-                    <span className="text-[11px] font-mono tabular-nums text-zinc-400 shrink-0">
+                    <span className="text-[11px] font-num tabular-nums text-zinc-400 shrink-0">
                       •{" "}
                       {screenshotLightboxChannel.lastScreenshotAt.startsWith(
                         "data:"
@@ -1952,37 +2774,67 @@ export function App() {
                   type="button"
                   onClick={() => setScreenshotLightboxChannelId(null)}
                   aria-label="Đóng cửa sổ ảnh chụp"
-                  className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.07] cursor-pointer"
+                  className="p-1.5 rounded-lg text-zinc-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer shrink-0"
                 >
-                  <X className="w-4 h-4" />
+                  <SvCloseIcon className="w-4 h-4" />
                 </button>
-              </div>
+              </header>
 
-              <div className="relative bg-black aspect-video w-full flex items-center justify-center">
+              <div
+                onClick={() => setScreenshotLightboxChannelId(null)}
+                className="sv-cinema-stage relative flex-1 min-h-0 w-full p-3 sm:p-4 flex items-center justify-center overflow-hidden"
+              >
                 {screenshotLightboxChannel.lastScreenshotAt ? (
-                  <img
-                    src={
-                      api.liveScreenshotUrl(
-                        state.previewPort,
-                        screenshotLightboxChannel.activeSessionId,
-                        screenshotLightboxChannel.lastScreenshotAt
-                      ) ?? ""
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    style={
+                      {
+                        aspectRatio: screenshotLightboxAspect,
+                        "--sv-media-ratio": String(
+                          aspectRatioNumber(screenshotLightboxAspect)
+                        ),
+                      } as React.CSSProperties
                     }
-                    alt={screenshotLightboxChannel.displayName}
-                    className="w-full h-full object-contain"
-                  />
+                    className="sv-cinema-media relative max-w-full max-h-full rounded-lg overflow-hidden bg-black"
+                  >
+                    <img
+                      src={
+                        api.liveScreenshotUrl(
+                          state.previewPort,
+                          screenshotLightboxChannel.activeSessionId,
+                          screenshotLightboxChannel.lastScreenshotAt
+                        ) ?? ""
+                      }
+                      alt={screenshotLightboxChannel.displayName}
+                      onLoad={(e) => {
+                        const { naturalWidth, naturalHeight } = e.currentTarget;
+                        if (naturalWidth > 0 && naturalHeight > 0) {
+                          setScreenshotLightboxAspect(
+                            formatMediaAspect(naturalWidth, naturalHeight)
+                          );
+                        }
+                      }}
+                      className="absolute inset-0 w-full h-full object-contain"
+                    />
+                  </div>
                 ) : (
-                  <div className="text-sm text-zinc-400">
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="px-5 py-4 rounded-xl sv-glass-float border border-white/15 text-sm text-zinc-300"
+                  >
                     Đang chờ khung hình đầu tiên...
                   </div>
                 )}
               </div>
 
-              <div className="px-5 py-3 bg-[#0D1017] border-t border-white/[0.07] flex items-center justify-between gap-3 flex-wrap">
-                <div className="flex items-center gap-3 text-xs font-mono tabular-nums text-zinc-300">
+              <footer
+                onClick={(e) => e.stopPropagation()}
+                className="px-4 py-2.5 bg-black/55 border-t border-white/10 flex items-center justify-between gap-3 flex-wrap shrink-0"
+              >
+                <div className="flex items-center gap-3 text-xs font-num tabular-nums text-zinc-300">
                   <span>
                     Đã quay:{" "}
-                    <strong className="text-teal-300">
+                    <strong className="text-[var(--sv-accent)]">
                       {formatDuration(
                         screenshotLightboxChannel.recordedDurationSecs
                       )}
@@ -2020,7 +2872,7 @@ export function App() {
                           setCapturingLightbox(false);
                         }
                       }}
-                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.08] disabled:opacity-50 text-xs font-medium text-zinc-200 transition-colors cursor-pointer"
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 border border-white/10 disabled:opacity-50 text-xs font-medium text-zinc-100 transition-colors cursor-pointer"
                     >
                       <RefreshCw
                         className={`w-3.5 h-3.5 ${
@@ -2047,7 +2899,7 @@ export function App() {
                         }
                         className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
                           en
-                            ? "bg-white/[0.06] hover:bg-rose-500/20 border-white/[0.08] hover:border-rose-500/35 text-zinc-200 hover:text-rose-200"
+                            ? "bg-white/10 hover:bg-rose-500/20 border-white/10 hover:border-rose-500/35 text-zinc-100 hover:text-rose-200"
                             : "bg-emerald-600 hover:bg-emerald-500 border-emerald-500/40 text-white"
                         }`}
                       >
@@ -2079,9 +2931,9 @@ export function App() {
                     <span>Xem video live</span>
                   </button>
                 </div>
-              </div>
+              </footer>
             </div>
-          </div>
+          </ModalPortal>
         )}
 
       <UpdateModal

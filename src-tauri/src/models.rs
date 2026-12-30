@@ -10,59 +10,56 @@ pub enum Platform {
     BongaCams,
     Cam4,
     CamSoda,
+    MyFreeCams,
+    SinParty,
     // Global & Gaming
     #[serde(rename = "youtube")]
     YouTube,
     Twitch,
     Kick,
-    Rumble,
-    Trovo,
-    VkPlay,
     // Social
     #[serde(rename = "tiktok")]
     TikTok,
     Facebook,
-    Instagram,
-    Twitter,
     // Asian
     Bigo,
     Bilibili,
-    Douyin,
-    Huya,
-    Douyu,
-    Soop,
     TwitCasting,
-    NicoNico,
     // Direct & Other
     DirectStream,
     Generic,
 }
 
 impl Platform {
+    pub const REMOVED_SLUGS: &'static [&'static str] = &[
+        "instagram",
+        "douyin",
+        "twitter",
+        "douyu",
+        "huya",
+        "trovo",
+        "vkPlay",
+        "soop",
+        "rumble",
+        "nicoNico",
+    ];
+
     pub const ALL: &'static [Platform] = &[
         Platform::Chaturbate,
         Platform::Stripchat,
         Platform::BongaCams,
         Platform::Cam4,
         Platform::CamSoda,
+        Platform::MyFreeCams,
+        Platform::SinParty,
         Platform::YouTube,
         Platform::Twitch,
         Platform::Kick,
-        Platform::Rumble,
-        Platform::Trovo,
-        Platform::VkPlay,
         Platform::TikTok,
         Platform::Facebook,
-        Platform::Instagram,
-        Platform::Twitter,
         Platform::Bigo,
         Platform::Bilibili,
-        Platform::Douyin,
-        Platform::Huya,
-        Platform::Douyu,
-        Platform::Soop,
         Platform::TwitCasting,
-        Platform::NicoNico,
         Platform::DirectStream,
         Platform::Generic,
     ];
@@ -74,57 +71,46 @@ impl Platform {
             Platform::BongaCams => "bongaCams",
             Platform::Cam4 => "cam4",
             Platform::CamSoda => "camSoda",
+            Platform::MyFreeCams => "myFreeCams",
+            Platform::SinParty => "sinParty",
             Platform::YouTube => "youtube",
             Platform::Twitch => "twitch",
             Platform::Kick => "kick",
-            Platform::Rumble => "rumble",
-            Platform::Trovo => "trovo",
-            Platform::VkPlay => "vkPlay",
             Platform::TikTok => "tiktok",
             Platform::Facebook => "facebook",
-            Platform::Instagram => "instagram",
-            Platform::Twitter => "twitter",
             Platform::Bigo => "bigo",
             Platform::Bilibili => "bilibili",
-            Platform::Douyin => "douyin",
-            Platform::Huya => "huya",
-            Platform::Douyu => "douyu",
-            Platform::Soop => "soop",
             Platform::TwitCasting => "twitCasting",
-            Platform::NicoNico => "nicoNico",
             Platform::DirectStream => "directStream",
             Platform::Generic => "generic",
         }
     }
 
-    pub fn from_str_lossy(s: &str) -> Self {
+    pub fn try_from_str(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
-            "chaturbate" => Platform::Chaturbate,
-            "stripchat" => Platform::Stripchat,
-            "bongacams" => Platform::BongaCams,
-            "cam4" => Platform::Cam4,
-            "camsoda" => Platform::CamSoda,
-            "youtube" => Platform::YouTube,
-            "twitch" => Platform::Twitch,
-            "kick" => Platform::Kick,
-            "rumble" => Platform::Rumble,
-            "trovo" => Platform::Trovo,
-            "vkplay" => Platform::VkPlay,
-            "tiktok" => Platform::TikTok,
-            "facebook" => Platform::Facebook,
-            "instagram" => Platform::Instagram,
-            "twitter" | "x" => Platform::Twitter,
-            "bigo" => Platform::Bigo,
-            "bilibili" => Platform::Bilibili,
-            "douyin" => Platform::Douyin,
-            "huya" => Platform::Huya,
-            "douyu" => Platform::Douyu,
-            "soop" | "afreecatv" => Platform::Soop,
-            "twitcasting" => Platform::TwitCasting,
-            "niconico" => Platform::NicoNico,
-            "directstream" | "direct" => Platform::DirectStream,
-            _ => Platform::Generic,
+            "chaturbate" => Some(Platform::Chaturbate),
+            "stripchat" => Some(Platform::Stripchat),
+            "bongacams" => Some(Platform::BongaCams),
+            "cam4" => Some(Platform::Cam4),
+            "camsoda" => Some(Platform::CamSoda),
+            "myfreecams" | "mfc" => Some(Platform::MyFreeCams),
+            "sinparty" | "sp" => Some(Platform::SinParty),
+            "youtube" => Some(Platform::YouTube),
+            "twitch" => Some(Platform::Twitch),
+            "kick" => Some(Platform::Kick),
+            "tiktok" => Some(Platform::TikTok),
+            "facebook" => Some(Platform::Facebook),
+            "bigo" => Some(Platform::Bigo),
+            "bilibili" => Some(Platform::Bilibili),
+            "twitcasting" => Some(Platform::TwitCasting),
+            "directstream" | "direct" => Some(Platform::DirectStream),
+            "generic" => Some(Platform::Generic),
+            _ => None,
         }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        Self::try_from_str(s).unwrap_or(Platform::Generic)
     }
 
     pub fn is_adult(&self) -> bool {
@@ -135,6 +121,8 @@ impl Platform {
                 | Platform::BongaCams
                 | Platform::Cam4
                 | Platform::CamSoda
+                | Platform::MyFreeCams
+                | Platform::SinParty
         )
     }
 
@@ -149,7 +137,7 @@ impl Platform {
                 | Platform::Kick
                 | Platform::TikTok
                 | Platform::Facebook
-                | Platform::Douyin
+                | Platform::Bigo
         )
     }
 
@@ -159,8 +147,11 @@ impl Platform {
             Platform::Chaturbate
             | Platform::Stripchat
             | Platform::BongaCams
-            | Platform::CamSoda => 25,
-            Platform::Kick | Platform::TikTok | Platform::Douyin => 30,
+            | Platform::Cam4
+            | Platform::CamSoda
+            | Platform::MyFreeCams
+            | Platform::SinParty => 25,
+            Platform::Kick | Platform::TikTok | Platform::Bigo => 30,
             Platform::DirectStream => 15,
             _ => 30,
         }
@@ -172,23 +163,17 @@ impl Platform {
             Platform::Twitch
                 | Platform::YouTube
                 | Platform::Kick
-                | Platform::Trovo
                 | Platform::TikTok
                 | Platform::Facebook
                 | Platform::Bigo
                 | Platform::Bilibili
-                | Platform::Huya
-                | Platform::Douyu
-                | Platform::Soop
                 | Platform::TwitCasting
-                | Platform::NicoNico
-                | Platform::VkPlay
                 | Platform::Generic
         )
     }
 
     pub fn prefers_streamlink_first(&self) -> bool {
-        matches!(self, Platform::Trovo)
+        false
     }
 }
 
@@ -275,6 +260,182 @@ fn default_auto_check_updates() -> bool {
     true
 }
 
+fn default_auto_update_tools() -> bool {
+    true
+}
+
+fn default_auto_self_heal_enabled() -> bool {
+    true
+}
+
+fn default_auto_cookie_on_demand() -> bool {
+    true
+}
+
+fn default_filename_template() -> String {
+    "{date}_{time}_p{part}".to_string()
+}
+
+fn default_auto_prune_target_percent() -> u8 {
+    90
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub bot_token: String,
+    #[serde(default)]
+    pub chat_id: String,
+    #[serde(default = "default_true")]
+    pub interactive_bot_enabled: bool,
+}
+
+impl Default for TelegramConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bot_token: String::new(),
+            chat_id: String::new(),
+            interactive_bot_enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscordWebhookConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub webhook_url: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomWebhookConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub secret_header_name: Option<String>,
+    #[serde(default)]
+    pub secret_header_value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationEventsConfig {
+    #[serde(default = "default_true")]
+    pub live_detected: bool,
+    #[serde(default = "default_true")]
+    pub recording_started: bool,
+    #[serde(default = "default_true")]
+    pub recording_finished: bool,
+    #[serde(default)]
+    pub auto_split_part: bool,
+    #[serde(default = "default_true")]
+    pub auto_pruned: bool,
+    #[serde(default = "default_true")]
+    pub auth_expired: bool,
+    #[serde(default = "default_true")]
+    pub storage_or_disk_full: bool,
+    #[serde(default = "default_true")]
+    pub errors: bool,
+}
+
+impl Default for NotificationEventsConfig {
+    fn default() -> Self {
+        Self {
+            live_detected: true,
+            recording_started: true,
+            recording_finished: true,
+            auto_split_part: false,
+            auto_pruned: true,
+            auth_expired: true,
+            storage_or_disk_full: true,
+            errors: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationPrivacyConfig {
+    #[serde(default)]
+    pub mask_details: Option<bool>,
+    #[serde(default = "default_true")]
+    pub attach_snapshot_normal: bool,
+    #[serde(default)]
+    pub attach_snapshot_adult: bool,
+}
+
+impl Default for NotificationPrivacyConfig {
+    fn default() -> Self {
+        Self {
+            mask_details: None,
+            attach_snapshot_normal: true,
+            attach_snapshot_adult: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub telegram: TelegramConfig,
+    #[serde(default)]
+    pub discord: DiscordWebhookConfig,
+    #[serde(default)]
+    pub custom_webhook: CustomWebhookConfig,
+    #[serde(default)]
+    pub events: NotificationEventsConfig,
+    #[serde(default)]
+    pub privacy: NotificationPrivacyConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoPrunePreviewReport {
+    pub eligible_count: usize,
+    pub eligible_bytes: u64,
+    pub protected_count: usize,
+    pub protected_bytes: u64,
+    pub starred_eligible_count: usize,
+    pub current_used_bytes: u64,
+    pub max_bytes: u64,
+    pub target_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoPruneResult {
+    pub deleted_count: usize,
+    pub freed_bytes: u64,
+    pub deleted_files: Vec<String>,
+    pub eligible_remaining_count: usize,
+    pub protected_bytes: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FolderLayoutPreset {
+    #[default]
+    PlatformChannel,
+    ChannelOnly,
+    PlatformChannelYearMonth,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ResolutionCap {
@@ -332,6 +493,7 @@ pub enum ChannelStatus {
     Checking,
     PendingApproval,
     DeclinedLive,
+    FilteredOut,
     Recording,
     GraceWait,
     PausedByUser,
@@ -353,6 +515,7 @@ impl ChannelStatus {
             ChannelStatus::Checking => "checking",
             ChannelStatus::PendingApproval => "pendingApproval",
             ChannelStatus::DeclinedLive => "declinedLive",
+            ChannelStatus::FilteredOut => "filteredOut",
             ChannelStatus::Recording => "recording",
             ChannelStatus::GraceWait => "graceWait",
             ChannelStatus::PausedByUser => "pausedByUser",
@@ -374,6 +537,7 @@ impl ChannelStatus {
             "checking" => ChannelStatus::Checking,
             "pendingApproval" => ChannelStatus::PendingApproval,
             "declinedLive" => ChannelStatus::DeclinedLive,
+            "filteredOut" => ChannelStatus::FilteredOut,
             "recording" => ChannelStatus::Recording,
             "graceWait" => ChannelStatus::GraceWait,
             "pausedByUser" => ChannelStatus::PausedByUser,
@@ -400,6 +564,38 @@ pub struct PlatformSpec {
     pub min_poll_secs: u64,
     pub supports_streamlink: bool,
     pub url_example: String,
+    #[serde(default)]
+    pub supports_in_app_login: bool,
+    #[serde(default)]
+    pub webview_login_caveat: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AuthSessionStatus {
+    Active,
+    Expired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformAuthSession {
+    pub status: AuthSessionStatus,
+    pub cookie_count: usize,
+    pub updated_at: String,
+    #[serde(default)]
+    pub consecutive_auth_failures: u8,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenLoginWindowResult {
+    pub platform: Platform,
+    pub login_url: String,
+    pub proxy_applied: bool,
+    pub caveat: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -441,6 +637,22 @@ pub struct Channel {
     pub is_starred: bool,
     #[serde(default)]
     pub last_live_at: Option<String>,
+    #[serde(default)]
+    pub finalize_progress: Option<u8>,
+    #[serde(default)]
+    pub live_title: Option<String>,
+    #[serde(default)]
+    pub live_viewer_count: Option<u64>,
+    #[serde(default)]
+    pub live_category: Option<String>,
+    #[serde(default)]
+    pub title_include_keywords: Vec<String>,
+    #[serde(default)]
+    pub title_exclude_keywords: Vec<String>,
+    #[serde(default)]
+    pub auto_split_max_minutes_override: Option<u64>,
+    #[serde(default)]
+    pub auto_split_max_mb_override: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -463,9 +675,211 @@ pub struct RecordingEntry {
     pub is_edited: bool,
     #[serde(default)]
     pub is_external: bool,
+    #[serde(default)]
+    pub is_pinned: bool,
+    #[serde(default)]
+    pub stream_title: Option<String>,
+    #[serde(default)]
+    pub peak_viewers: Option<u64>,
+    #[serde(default)]
+    pub cloud_synced_at: Option<String>,
+    #[serde(default)]
+    pub cloud_remote_path: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CloudSyncMode {
+    #[default]
+    Disabled,
+    RcloneDrive,
+    LocalDriveFolder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CloudSyncTrigger {
+    #[default]
+    EditedOnly,
+    Both,
+    RawOnly,
+    ManualOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CloudFolderLayout {
+    #[default]
+    PlatformChannel,
+    ChannelOnly,
+    Flat,
+}
+
+fn default_cloud_remote_name() -> String {
+    "gdrive".to_string()
+}
+
+fn default_cloud_base_folder() -> String {
+    "StreamVault".to_string()
+}
+
+fn default_cloud_max_concurrent() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudSyncSettings {
+    #[serde(default)]
+    pub mode: CloudSyncMode,
+    #[serde(default)]
+    pub trigger: CloudSyncTrigger,
+    #[serde(default = "default_cloud_remote_name")]
+    pub remote_name: String,
+    #[serde(default = "default_cloud_base_folder")]
+    pub remote_base_folder: String,
+    #[serde(default)]
+    pub local_drive_dir: Option<String>,
+    #[serde(default)]
+    pub folder_layout: CloudFolderLayout,
+    #[serde(default = "default_cloud_max_concurrent")]
+    pub max_concurrent_uploads: u32,
+    #[serde(default)]
+    pub bandwidth_limit_mbps: u32,
+    #[serde(default)]
+    pub delete_local_after_upload: bool,
+    #[serde(default)]
+    pub post_process_command: Option<String>,
+}
+
+impl Default for CloudSyncSettings {
+    fn default() -> Self {
+        Self {
+            mode: CloudSyncMode::Disabled,
+            trigger: CloudSyncTrigger::EditedOnly,
+            remote_name: default_cloud_remote_name(),
+            remote_base_folder: default_cloud_base_folder(),
+            local_drive_dir: None,
+            folder_layout: CloudFolderLayout::PlatformChannel,
+            max_concurrent_uploads: 1,
+            bandwidth_limit_mbps: 0,
+            delete_local_after_upload: false,
+            post_process_command: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CloudUploadJobStatus {
+    Queued,
+    Uploading,
+    Verifying,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudUploadJob {
+    pub job_id: String,
+    pub recording_id: String,
+    pub file_path: String,
+    pub file_name: String,
+    pub channel_name: String,
+    pub platform: Platform,
+    pub destination_label: String,
+    pub file_size_bytes: u64,
+    pub uploaded_bytes: u64,
+    pub percent: f32,
+    pub speed_bps: u64,
+    pub status: CloudUploadJobStatus,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub finished_at: Option<String>,
+    pub deleted_local: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RcloneAuthStatus {
+    pub rclone_available: bool,
+    pub rclone_path: Option<String>,
+    pub rclone_version: Option<String>,
+    pub gdrive_connected: bool,
+    pub remote_name: String,
+    pub config_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionBookmark {
+    pub id: String,
+    pub session_id: String,
+    pub recording_id: Option<String>,
+    pub channel_id: String,
+    pub offset_secs: f64,
+    pub label: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VodDownloadStatus {
+    Queued,
+    Downloading,
+    Processing,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VodDownloadJob {
+    pub job_id: String,
+    pub url: String,
+    pub title: String,
+    pub resolution_cap: ResolutionCap,
+    pub status: VodDownloadStatus,
+    pub percent: f32,
+    pub speed_text: Option<String>,
+    pub output_path: Option<String>,
+    pub recording_id: Option<String>,
+    pub error: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeRecordingsRequest {
+    pub recording_ids: Vec<String>,
+    pub output_title: Option<String>,
+    #[serde(default)]
+    pub delete_sources_after_merge: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeRecordingsResult {
+    pub recording: RecordingEntry,
+    pub deleted_source_count: usize,
+}
+
+fn default_boss_key_enabled() -> bool {
+    true
+}
+
+fn default_boss_key_shortcut() -> String {
+    "Ctrl+Shift+H".to_string()
+}
+
+fn default_pin_lock_on_boss_key() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlatformConfig {
     pub cookies_path: Option<String>,
@@ -487,6 +901,21 @@ impl PlatformConfig {
     }
 }
 
+fn deserialize_platform_map<'de, D, V>(deserializer: D) -> Result<HashMap<Platform, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: serde::Deserialize<'de>,
+{
+    let raw: HashMap<String, V> = HashMap::deserialize(deserializer)?;
+    let mut out = HashMap::new();
+    for (k, v) in raw {
+        if let Some(p) = Platform::try_from_str(&k) {
+            out.insert(p, v);
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -498,6 +927,38 @@ pub struct AppSettings {
     pub min_free_disk_gb: u64,
     #[serde(default)]
     pub max_folder_size_gb: u64,
+    #[serde(default)]
+    pub folder_layout_preset: FolderLayoutPreset,
+    #[serde(default = "default_filename_template")]
+    pub filename_template: String,
+    #[serde(default)]
+    pub auto_split_max_minutes: u64,
+    #[serde(default)]
+    pub auto_split_max_mb: u64,
+    #[serde(default)]
+    pub auto_prune_enabled: bool,
+    #[serde(default = "default_auto_prune_target_percent")]
+    pub auto_prune_target_percent: u8,
+    #[serde(default)]
+    pub auto_prune_max_age_days: u32,
+    #[serde(default)]
+    pub notifications: NotificationSettings,
+    #[serde(default)]
+    pub cloud_sync: CloudSyncSettings,
+    #[serde(default = "default_boss_key_enabled")]
+    pub boss_key_enabled: bool,
+    #[serde(default = "default_boss_key_shortcut")]
+    pub boss_key_shortcut: String,
+    #[serde(default)]
+    pub app_pin_enabled: bool,
+    #[serde(default)]
+    pub app_pin_hash: Option<String>,
+    #[serde(default)]
+    pub app_pin_salt: Option<String>,
+    #[serde(default)]
+    pub pin_idle_lock_minutes: u32,
+    #[serde(default = "default_pin_lock_on_boss_key")]
+    pub pin_lock_on_boss_key: bool,
     pub minimize_to_tray: bool,
     pub discreet_mode: bool,
     #[serde(default)]
@@ -520,6 +981,12 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub skipped_update_version: Option<String>,
+    #[serde(default = "default_auto_update_tools")]
+    pub auto_update_tools: bool,
+    #[serde(default = "default_auto_self_heal_enabled")]
+    pub auto_self_heal_enabled: bool,
+    #[serde(default)]
+    pub last_tools_update_check_at: Option<String>,
     pub ffmpeg_path_override: Option<String>,
     pub ytdlp_path_override: Option<String>,
     #[serde(default)]
@@ -534,10 +1001,30 @@ pub struct AppSettings {
     pub use_system_proxy: bool,
     #[serde(default)]
     pub adult_impersonate_migrated: bool,
+    #[serde(default)]
+    pub platform_impersonate_v2_migrated: bool,
+    #[serde(default = "default_auto_cookie_on_demand")]
+    pub auto_cookie_on_demand: bool,
+    #[serde(default)]
+    pub global_cookies_path: Option<String>,
+    #[serde(default)]
+    pub global_cookies_from_browser: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_platform_map")]
+    pub platform_auth_sessions: HashMap<Platform, PlatformAuthSession>,
+    #[serde(default, deserialize_with = "deserialize_platform_map")]
     pub platforms: HashMap<Platform, PlatformConfig>,
 }
 
 impl AppSettings {
+    /// Returns a copy safe to send over IPC to the WebView frontend.
+    /// Does NOT affect SQLite serialization (`db::save_settings` persists the real struct).
+    pub fn redacted_for_frontend(&self) -> Self {
+        let mut copy = self.clone();
+        copy.app_pin_hash = None;
+        copy.app_pin_salt = None;
+        copy
+    }
+
     pub fn default_with_save_dir(save_dir: String) -> Self {
         let mut platforms = HashMap::new();
         for &p in Platform::ALL {
@@ -552,6 +1039,22 @@ impl AppSettings {
             max_concurrent_recordings: 5,
             min_free_disk_gb: 5,
             max_folder_size_gb: 0,
+            folder_layout_preset: FolderLayoutPreset::PlatformChannel,
+            filename_template: default_filename_template(),
+            auto_split_max_minutes: 0,
+            auto_split_max_mb: 0,
+            auto_prune_enabled: false,
+            auto_prune_target_percent: default_auto_prune_target_percent(),
+            auto_prune_max_age_days: 0,
+            notifications: NotificationSettings::default(),
+            cloud_sync: CloudSyncSettings::default(),
+            boss_key_enabled: true,
+            boss_key_shortcut: default_boss_key_shortcut(),
+            app_pin_enabled: false,
+            app_pin_hash: None,
+            app_pin_salt: None,
+            pin_idle_lock_minutes: 0,
+            pin_lock_on_boss_key: true,
             minimize_to_tray: true,
             discreet_mode: true,
             ghost_mode: false,
@@ -565,6 +1068,9 @@ impl AppSettings {
             auto_cleanup_junk: true,
             auto_check_updates: true,
             skipped_update_version: None,
+            auto_update_tools: true,
+            auto_self_heal_enabled: true,
+            last_tools_update_check_at: None,
             ffmpeg_path_override: None,
             ytdlp_path_override: None,
             streamlink_path_override: None,
@@ -573,6 +1079,11 @@ impl AppSettings {
             force_ipv4: true,
             use_system_proxy: true,
             adult_impersonate_migrated: true,
+            platform_impersonate_v2_migrated: true,
+            auto_cookie_on_demand: true,
+            global_cookies_path: None,
+            global_cookies_from_browser: None,
+            platform_auth_sessions: HashMap::new(),
             platforms,
         }
     }
@@ -586,6 +1097,29 @@ impl AppSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolAutoUpdatePhase {
+    #[default]
+    Idle,
+    Checking,
+    UpdatingYtdlp,
+    UpdatingFfmpeg,
+    DeferredBusy,
+    Error,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolAutoUpdateStatus {
+    pub phase: ToolAutoUpdatePhase,
+    pub message: Option<String>,
+    pub last_checked_at: Option<String>,
+    pub last_updated_at: Option<String>,
+    pub ytdlp_latest_version: Option<String>,
+    pub ffmpeg_latest_version: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineStatus {
@@ -593,10 +1127,16 @@ pub struct EngineStatus {
     pub ffmpeg_path: Option<String>,
     pub ffmpeg_version: Option<String>,
     #[serde(default)]
+    pub ffmpeg_short_version: Option<String>,
+    #[serde(default)]
+    pub ffmpeg_managed: bool,
+    #[serde(default)]
     pub ffprobe_available: bool,
     pub ytdlp_available: bool,
     pub ytdlp_path: Option<String>,
     pub ytdlp_version: Option<String>,
+    #[serde(default)]
+    pub ytdlp_managed: bool,
     pub streamlink_available: bool,
     pub streamlink_path: Option<String>,
     pub streamlink_version: Option<String>,
@@ -604,6 +1144,8 @@ pub struct EngineStatus {
     pub disk_total_bytes: u64,
     #[serde(default)]
     pub save_dir_used_bytes: u64,
+    #[serde(default)]
+    pub tool_auto_update: ToolAutoUpdateStatus,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -678,6 +1220,10 @@ pub struct AppStateSnapshot {
 pub struct ActiveWorkStatus {
     pub active_recordings: usize,
     pub active_editor_export: bool,
+    #[serde(default)]
+    pub active_cloud_uploads: bool,
+    #[serde(default)]
+    pub active_vod_downloads: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -745,4 +1291,77 @@ pub struct BulkDeleteRecordingsResult {
     pub deleted_count: usize,
     pub freed_bytes: u64,
     pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HealthCheckStatus {
+    Ok,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthCheckItem {
+    pub id: String,
+    pub title: String,
+    pub status: HealthCheckStatus,
+    pub summary: String,
+    pub detail: Option<String>,
+    pub fix_action_id: Option<String>,
+    pub fix_label: Option<String>,
+    pub settings_category: Option<String>,
+    pub affected_platform: Option<String>,
+    pub affected_channel_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemHealthReport {
+    pub checked_at: String,
+    pub overall_status: HealthCheckStatus,
+    pub items: Vec<HealthCheckItem>,
+    pub orphaned_session_count: usize,
+    pub issue_channel_count: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_app_settings_deserialize_with_auto_cookie_defaults() {
+        let legacy_json = r#"{
+            "saveDir": "C:\\Videos\\StreamVault",
+            "defaultResolution": "1080p",
+            "pollIntervalSecs": 45,
+            "gracePeriodSecs": 240,
+            "maxConcurrentRecordings": 5,
+            "minFreeDiskGb": 5,
+            "minimizeToTray": true,
+            "discreetMode": true,
+            "autoStart": false,
+            "globalMonitoringPaused": false,
+            "ffmpegPathOverride": null,
+            "ytdlpPathOverride": null,
+            "platformAuthSessions": {
+                "instagram": { "status": "active", "cookieCount": 4, "updatedAt": "2026-12-27T00:00:00Z" }
+            },
+            "platforms": {
+                "douyu": { "cookiesPath": null, "cookiesFromBrowser": null, "proxyUrl": null, "impersonateBrowser": false },
+                "rumble": { "cookiesPath": null, "cookiesFromBrowser": null, "proxyUrl": null, "impersonateBrowser": false },
+                "nicoNico": { "cookiesPath": null, "cookiesFromBrowser": null, "proxyUrl": null, "impersonateBrowser": false },
+                "kick": { "cookiesPath": null, "cookiesFromBrowser": null, "proxyUrl": null, "impersonateBrowser": false }
+            }
+        }"#;
+
+        let parsed: AppSettings = serde_json::from_str(legacy_json).expect("legacy json should parse");
+        assert!(parsed.auto_cookie_on_demand);
+        assert!(parsed.global_cookies_path.is_none());
+        assert!(parsed.global_cookies_from_browser.is_none());
+        assert!(parsed.platform_auth_sessions.is_empty());
+        assert!(parsed.platforms.contains_key(&Platform::Kick));
+        assert_eq!(parsed.platforms.len(), 1);
+    }
 }

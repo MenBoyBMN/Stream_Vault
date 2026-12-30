@@ -19,6 +19,9 @@
         "minWidth": 920,
         "minHeight": 620,
         "resizable": true,
+        "decorations": false,
+        "transparent": true,
+        "shadow": true,
         "visible": false,
         "dragDropEnabled": false
       },

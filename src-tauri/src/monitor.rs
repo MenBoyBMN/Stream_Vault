@@ -1,3 +1,7 @@
+use crate::auth_sessions::{
+    apply_candidate_to_platform_cfg, build_cookie_candidates, platform_always_requires_cookies,
+    platform_display_label, strip_cookies_from_platform_cfg, CookieSourceKind,
+};
 use crate::cleaner::{
     clean_junk_blocking, collect_locked_thumb_ids, collect_valid_ids_from_db,
     purge_deleted_editor_media_tokens, scan_junk_blocking, CleanJunkRequest, CleanJunkResult,
@@ -6,18 +10,22 @@ use crate::cleaner::{
 use crate::db::Database;
 use crate::library_sync::{is_path_under_dir, sync_recordings_with_save_dir, ActiveWriteGuard};
 use crate::models::{
-    AppSettings, AppStateSnapshot, Channel, ChannelStatus, EnginePreference, EngineStatus,
-    Platform, RecordMode, RecordingEntry,
+    AppSettings, AppStateSnapshot, AuthSessionStatus, AutoPrunePreviewReport, AutoPruneResult,
+    Channel, ChannelStatus, EnginePreference, EngineStatus, FolderLayoutPreset, HealthCheckItem,
+    HealthCheckStatus, Platform, PlatformConfig, RecordMode, RecordingEntry, SiteDiagnosticStatus,
+    SystemHealthReport, ToolAutoUpdatePhase, ToolAutoUpdateStatus,
 };
-use crate::platform::sanitize_filename_segment;
+use crate::notifications::{
+    dispatch_notification, NotificationActionMode, NotificationEventKind, NotificationPayload,
+};
 use crate::preview_server::{HlsRelayEntry, ThumbLockMap};
 use crate::recorder::{
-    capture_latest_segment_snapshot, finalize_session_to_mp4_with_guard, find_latest_segment_fast,
-    get_session_metrics, graceful_stop_session_processes, infer_session_time_bounds,
-    read_playlist_duration_secs, read_session_meta, start_or_resume_ffmpeg_monitored,
-    start_or_resume_ytdlp_pipe_monitored, summarize_session_stderr,
-    update_session_metrics_incremental, write_session_meta, ActiveSession, RecordingTransport,
-    SessionMetricsTracker, SessionRecoveryMeta,
+    capture_latest_segment_snapshot, finalize_session_to_mp4_with_progress_from,
+    find_latest_segment_fast, get_session_metrics, graceful_stop_session_processes,
+    infer_session_time_bounds, promote_orphaned_tmp_segments, read_playlist_duration_secs,
+    read_session_meta, start_or_resume_ffmpeg_monitored, start_or_resume_ytdlp_pipe_monitored,
+    summarize_session_stderr, update_session_metrics_incremental, write_session_meta,
+    ActiveSession, RecordingTransport, SessionMetricsTracker, SessionRecoveryMeta,
 };
 use crate::resolver::{
     check_cam_room_status_fast, probe_channel_skip_fast_precheck, supports_fast_room_status,
@@ -25,7 +33,9 @@ use crate::resolver::{
 };
 use crate::security::RwLockExt;
 use crate::tools::{
-    check_engine_status, format_bytes_gb, query_disk_space_async, query_save_dir_video_bytes_async,
+    check_engine_status, compare_tool_versions, diagnose_adult_network, download_or_update_ffmpeg,
+    download_or_update_ytdlp, fetch_latest_ffmpeg_version, fetch_latest_ytdlp_version,
+    format_bytes_gb, query_disk_space_async, query_save_dir_video_bytes_async,
     resolve_effective_proxy, resolve_ffmpeg_path, resolve_streamlink_path, resolve_ytdlp_path,
 };
 use chrono::{DateTime, Duration, Local, Utc};
@@ -61,14 +71,21 @@ pub struct AppCore {
     pub declined_offline_streak: Arc<Mutex<HashMap<String, u8>>>,
     pub next_poll_at: Arc<Mutex<HashMap<String, DateTime<Utc>>>>,
     pub probe_semaphore: Arc<Semaphore>,
+    pub priority_probe_semaphore: Arc<Semaphore>,
     pub fast_status_semaphore: Arc<Semaphore>,
     pub platform_semaphores: Arc<Mutex<HashMap<Platform, Arc<Semaphore>>>>,
     pub preview_port: u16,
     pub engine_status: Arc<RwLock<EngineStatus>>,
     pub wake_notify: Arc<Notify>,
+    pub state_dirty: Arc<std::sync::atomic::AtomicBool>,
+    pub state_emit_notify: Arc<Notify>,
+    pub save_dir_bytes_cache: Arc<Mutex<Option<(std::time::Instant, u64)>>>,
     pub editor_media: Arc<RwLock<HashMap<String, PathBuf>>>,
     pub editor_export_queue: Arc<crate::editor::EditorExportQueue>,
+    pub cloud_upload_queue: Arc<crate::cloud_sync::CloudUploadQueue>,
+    pub vod_download_queue: Arc<crate::vod_tools::VodDownloadQueue>,
     pub editor_analysis_cancels: Arc<Mutex<HashMap<String, (String, tokio::sync::watch::Sender<bool>)>>>,
+    pub editor_analysis_semaphore: Arc<Semaphore>,
     pub thumb_semaphore: Arc<Semaphore>,
     pub thumb_locks: ThumbLockMap,
     pub screenshot_in_flight: Arc<Mutex<HashSet<String>>>,
@@ -80,7 +97,25 @@ pub struct AppCore {
     pub recovery_lock: Arc<Mutex<()>>,
     pub finalize_semaphore: Arc<Semaphore>,
     pub finalizing_sessions: Arc<Mutex<HashSet<String>>>,
+    pub pending_post_finalize_status: Arc<Mutex<HashMap<String, (ChannelStatus, Option<String>)>>>,
     pub relay_verify_in_flight: Arc<Mutex<HashSet<String>>>,
+    pub channels_needing_cookies: Arc<Mutex<HashSet<String>>>,
+    pub tool_update_lock: Arc<Mutex<()>>,
+    pub tool_update_wake: Arc<Notify>,
+    pub tools_update_in_progress: Arc<std::sync::atomic::AtomicBool>,
+    pub self_heal_last_ytdlp_at: Arc<Mutex<Option<DateTime<Utc>>>>,
+    pub self_heal_parse_fail_streak: Arc<Mutex<u32>>,
+    pub self_heal_engine_swapped_channels: Arc<Mutex<HashSet<String>>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolAutoUpdateOutcome {
+    Skipped,
+    UpToDate,
+    Updated,
+    UpdateAvailableManual,
+    DeferredBusy,
+    NetworkError,
 }
 
 impl AppCore {
@@ -91,7 +126,7 @@ impl AppCore {
         };
         channels_vec.sort_by(|a, b| a.created_at.cmp(&b.created_at));
 
-        let settings = self.settings.read_unpoisoned().clone();
+        let settings = self.settings.read_unpoisoned().redacted_for_frontend();
         let engine_status = self.engine_status.read_unpoisoned().clone();
 
         AppStateSnapshot {
@@ -103,8 +138,21 @@ impl AppCore {
     }
 
     pub fn emit_state(&self, app: &AppHandle) {
+        self.state_dirty
+            .store(false, std::sync::atomic::Ordering::Release);
         let snap = self.snapshot();
         let _ = app.emit("state-updated", snap);
+    }
+
+    /// Coalesced state emitter for high-frequency polling/progress/screenshot updates
+    /// so 100+ channels never flood Tauri IPC with back-to-back full JSON snapshots.
+    pub fn emit_state_throttled(&self) {
+        if !self
+            .state_dirty
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.state_emit_notify.notify_one();
+        }
     }
 
     pub fn emit_recordings(&self, app: &AppHandle) {
@@ -127,18 +175,12 @@ impl AppCore {
         let _sync_guard = self.library_sync_lock.lock().await;
         let settings = self.settings.read_unpoisoned().clone();
         let ffmpeg_opt = resolve_ffmpeg_path(&settings, &self.app_data_dir);
-        let active_snapshot = {
-            self.active_write_paths
-                .read_unpoisoned()
-                .clone()
-        };
-
         let (entries, changed) = sync_recordings_with_save_dir(
             &self.db,
             &self.app_data_dir,
             ffmpeg_opt.as_deref(),
             &settings.save_dir,
-            &active_snapshot,
+            &self.active_write_paths,
             &self.thumb_semaphore,
             &self.thumb_locks,
         )
@@ -154,20 +196,891 @@ impl AppCore {
 
     pub async fn refresh_engine_status(&self) -> EngineStatus {
         let settings = self.settings.read_unpoisoned().clone();
-        let status = check_engine_status(&settings, &self.app_data_dir).await;
+        let mut status = check_engine_status(&settings, &self.app_data_dir).await;
         {
             let mut lock = self.engine_status.write_unpoisoned();
+            let mut preserved = lock.tool_auto_update.clone();
+            if preserved.last_checked_at.is_none() {
+                preserved.last_checked_at = settings.last_tools_update_check_at.clone();
+            }
+            status.tool_auto_update = preserved;
             *lock = status.clone();
         }
         status
     }
 
-    pub async fn check_folder_quota_status(&self, settings: &AppSettings) -> Option<(u64, u64)> {
-        let used_bytes = query_save_dir_video_bytes_async(&settings.save_dir).await;
+    pub async fn tools_update_long_busy_reason(&self) -> Option<&'static str> {
+        if self.has_active_sessions().await {
+            return Some("đang ghi hình livestream");
+        }
+        if !self.starting_channels.lock().await.is_empty() {
+            return Some("đang khởi động ghi hình");
+        }
+        if self.finalizing_session_count().await > 0 {
+            return Some("đang hoàn tất video");
+        }
+        if self.editor_export_queue.has_active_work().await {
+            return Some("đang xuất video");
+        }
+        if !self.editor_analysis_cancels.lock().await.is_empty() {
+            return Some("đang phân tích video");
+        }
+        if !self.hls_relays.read_unpoisoned().is_empty() {
+            return Some("đang xem trước live");
+        }
+        None
+    }
+
+    async fn wait_for_short_tool_activity(&self, max_wait_ms: u64) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(max_wait_ms);
+        loop {
+            if self
+                .is_shutting_down
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return false;
+            }
+            if self.tools_update_long_busy_reason().await.is_some() {
+                return false;
+            }
+            let polling_empty = self.polling_in_flight.lock().await.is_empty();
+            let screenshot_empty = self.screenshot_in_flight.lock().await.is_empty();
+            if polling_empty && screenshot_empty {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        }
+    }
+
+    fn set_tool_auto_update_status(
+        &self,
+        app: &AppHandle,
+        updater: impl FnOnce(&mut ToolAutoUpdateStatus),
+    ) {
+        {
+            let mut lock = self.engine_status.write_unpoisoned();
+            updater(&mut lock.tool_auto_update);
+        }
+        self.emit_state(app);
+    }
+
+    fn persist_last_tools_update_check_at(&self, ts: &str) {
+        let updated = {
+            let mut lock = self.settings.write_unpoisoned();
+            lock.last_tools_update_check_at = Some(ts.to_string());
+            lock.clone()
+        };
+        if let Err(e) = self.db.save_settings(&updated) {
+            crate::logger::warn(&format!(
+                "Failed to persist last_tools_update_check_at: {}",
+                e
+            ));
+        }
+    }
+
+    pub async fn run_tools_auto_update_cycle(
+        &self,
+        app: &AppHandle,
+        force_remote_check: bool,
+        retry_deferred: bool,
+    ) -> ToolAutoUpdateOutcome {
+        if self
+            .is_shutting_down
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return ToolAutoUpdateOutcome::Skipped;
+        }
+
+        let Ok(_guard) = self.tool_update_lock.try_lock() else {
+            return ToolAutoUpdateOutcome::Skipped;
+        };
+
+        let settings = self.settings.read_unpoisoned().clone();
+        if !force_remote_check {
+            if !settings.auto_update_tools {
+                return ToolAutoUpdateOutcome::Skipped;
+            }
+            if !retry_deferred {
+                if let Some(ref raw_ts) = settings.last_tools_update_check_at {
+                    if let Ok(last_dt) = DateTime::parse_from_rfc3339(raw_ts) {
+                        let age = Utc::now().signed_duration_since(last_dt.with_timezone(&Utc));
+                        if age >= Duration::zero() && age < Duration::hours(24) {
+                            return ToolAutoUpdateOutcome::Skipped;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut engine_status = self.engine_status.read_unpoisoned().clone();
+        if !engine_status.ytdlp_available && !engine_status.ffmpeg_available {
+            engine_status = self.refresh_engine_status().await;
+        }
+
+        let ytdlp_eligible = engine_status.ytdlp_available && engine_status.ytdlp_managed;
+        let ffmpeg_eligible = engine_status.ffmpeg_available && engine_status.ffmpeg_managed;
+        let prev_phase = engine_status.tool_auto_update.phase;
+
+        if !ytdlp_eligible && !ffmpeg_eligible {
+            let now = Utc::now().to_rfc3339();
+            self.persist_last_tools_update_check_at(&now);
+            self.set_tool_auto_update_status(app, |st| {
+                st.phase = ToolAutoUpdatePhase::Idle;
+                st.message = if force_remote_check {
+                    Some(
+                        "Chỉ tự kiểm tra bản mới cho công cụ do ứng dụng quản lý (trong thư mục tools)."
+                            .to_string(),
+                    )
+                } else {
+                    None
+                };
+                st.last_checked_at = Some(now);
+            });
+            return ToolAutoUpdateOutcome::UpToDate;
+        }
+
+        let proxy = resolve_effective_proxy(&settings, Platform::Generic);
+        self.set_tool_auto_update_status(app, |st| {
+            st.phase = ToolAutoUpdatePhase::Checking;
+            st.message = Some("Đang kiểm tra phiên bản mới cho yt-dlp và FFmpeg...".to_string());
+        });
+
+        let proxy_ref = proxy.as_deref();
+        let (ytdlp_res, ffmpeg_res) = tokio::join!(
+            async {
+                if ytdlp_eligible {
+                    Some(fetch_latest_ytdlp_version(proxy_ref).await)
+                } else {
+                    None
+                }
+            },
+            async {
+                if ffmpeg_eligible {
+                    Some(fetch_latest_ffmpeg_version(proxy_ref).await)
+                } else {
+                    None
+                }
+            }
+        );
+
+        let mut err_details: Vec<String> = Vec::new();
+        let mut any_success = false;
+        let mut ytdlp_latest: Option<String> = None;
+        let mut ffmpeg_latest: Option<String> = None;
+
+        if let Some(res) = ytdlp_res {
+            match res {
+                Ok(v) => {
+                    any_success = true;
+                    ytdlp_latest = Some(v);
+                }
+                Err(e) => err_details.push(format!("yt-dlp: {}", e)),
+            }
+        }
+        if let Some(res) = ffmpeg_res {
+            match res {
+                Ok(v) => {
+                    any_success = true;
+                    ffmpeg_latest = Some(v);
+                }
+                Err(e) => err_details.push(format!("FFmpeg: {}", e)),
+            }
+        }
+
+        if !any_success {
+            let joined_err = err_details.join("; ");
+            crate::activity_log::record(
+                crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Warn,
+                    crate::activity_log::LogCategory::System,
+                    "tools_auto_update",
+                    "Không kiểm tra được phiên bản mới cho yt-dlp / FFmpeg",
+                )
+                .error_code("TOOLS_CHECK_FAILED")
+                .details(joined_err),
+            );
+            self.set_tool_auto_update_status(app, |st| {
+                if force_remote_check {
+                    st.phase = ToolAutoUpdatePhase::Error;
+                    st.message = Some(
+                        "Không kiểm tra được phiên bản mới (kiểm tra kết nối mạng).".to_string(),
+                    );
+                } else {
+                    st.phase = ToolAutoUpdatePhase::Idle;
+                    st.message = None;
+                }
+            });
+            return ToolAutoUpdateOutcome::NetworkError;
+        }
+
+        if !err_details.is_empty() {
+            crate::activity_log::record(
+                crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Warn,
+                    crate::activity_log::LogCategory::System,
+                    "tools_auto_update",
+                    "Một phần kiểm tra phiên bản công cụ ghi hình thất bại",
+                )
+                .error_code("TOOLS_CHECK_FAILED")
+                .details(err_details.join("; ")),
+            );
+        }
+
+        let now = Utc::now().to_rfc3339();
+        self.persist_last_tools_update_check_at(&now);
+        self.set_tool_auto_update_status(app, |st| {
+            st.last_checked_at = Some(now.clone());
+            if ytdlp_latest.is_some() {
+                st.ytdlp_latest_version = ytdlp_latest.clone();
+            }
+            if ffmpeg_latest.is_some() {
+                st.ffmpeg_latest_version = ffmpeg_latest.clone();
+            }
+        });
+
+        let ytdlp_local = engine_status.ytdlp_version.clone();
+        let ffmpeg_local = engine_status.ffmpeg_short_version.clone();
+
+        let ytdlp_needs_update = match (ytdlp_local.as_deref(), ytdlp_latest.as_deref()) {
+            (Some(local), Some(remote)) => {
+                compare_tool_versions(local, remote) == Some(std::cmp::Ordering::Less)
+            }
+            _ => false,
+        };
+        let ffmpeg_needs_update = match (ffmpeg_local.as_deref(), ffmpeg_latest.as_deref()) {
+            (Some(local), Some(remote)) => {
+                compare_tool_versions(local, remote) == Some(std::cmp::Ordering::Less)
+            }
+            _ => false,
+        };
+
+        if !ytdlp_needs_update && !ffmpeg_needs_update {
+            self.set_tool_auto_update_status(app, |st| {
+                st.phase = ToolAutoUpdatePhase::Idle;
+                st.message = None;
+            });
+            if force_remote_check {
+                crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Info,
+                    crate::activity_log::LogCategory::System,
+                    "tools_auto_update",
+                    "Công cụ ghi hình (yt-dlp & FFmpeg) đã ở phiên bản mới nhất",
+                ));
+            }
+            return ToolAutoUpdateOutcome::UpToDate;
+        }
+
+        let mut available_parts: Vec<String> = Vec::new();
+        if ytdlp_needs_update {
+            if let Some(ref v) = ytdlp_latest {
+                available_parts.push(format!("yt-dlp {}", v));
+            }
+        }
+        if ffmpeg_needs_update {
+            if let Some(ref v) = ffmpeg_latest {
+                available_parts.push(format!("FFmpeg {}", v));
+            }
+        }
+
+        let auto_update_enabled = self.settings.read_unpoisoned().auto_update_tools;
+        if !auto_update_enabled {
+            let msg = format!("Có bản mới: {}", available_parts.join(", "));
+            self.set_tool_auto_update_status(app, |st| {
+                st.phase = ToolAutoUpdatePhase::Idle;
+                st.message = Some(msg);
+            });
+            return ToolAutoUpdateOutcome::UpdateAvailableManual;
+        }
+
+        if let Some(reason) = self.tools_update_long_busy_reason().await {
+            if prev_phase != ToolAutoUpdatePhase::DeferredBusy {
+                crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Info,
+                    crate::activity_log::LogCategory::System,
+                    "tools_auto_update",
+                    format!(
+                        "Có bản mới ({}) — hoãn tự cập nhật do {} và sẽ thử lại khi rảnh",
+                        available_parts.join(", "),
+                        reason
+                    ),
+                ));
+            }
+            let msg = format!("Có bản mới — đang chờ rảnh để cập nhật ({})", reason);
+            self.set_tool_auto_update_status(app, |st| {
+                st.phase = ToolAutoUpdatePhase::DeferredBusy;
+                st.message = Some(msg);
+            });
+            return ToolAutoUpdateOutcome::DeferredBusy;
+        }
+
+        let mut updated_parts: Vec<String> = Vec::new();
+        let mut failed_parts: Vec<String> = Vec::new();
+
+        if ytdlp_needs_update {
+            if !self.wait_for_short_tool_activity(8_000).await {
+                let reason = self
+                    .tools_update_long_busy_reason()
+                    .await
+                    .unwrap_or("đang kiểm tra kênh / chụp ảnh");
+                if prev_phase != ToolAutoUpdatePhase::DeferredBusy {
+                    crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+                        crate::activity_log::LogLevel::Info,
+                        crate::activity_log::LogCategory::System,
+                        "tools_auto_update",
+                        format!(
+                            "Hoãn tự cập nhật yt-dlp do {} — sẽ thử lại khi rảnh",
+                            reason
+                        ),
+                    ));
+                }
+                self.set_tool_auto_update_status(app, |st| {
+                    st.phase = ToolAutoUpdatePhase::DeferredBusy;
+                    st.message = Some(format!(
+                        "Có bản mới — đang chờ rảnh để cập nhật ({})",
+                        reason
+                    ));
+                });
+                return ToolAutoUpdateOutcome::DeferredBusy;
+            }
+
+            let old_ver = ytdlp_local.as_deref().unwrap_or("cũ");
+            let new_ver = ytdlp_latest.as_deref().unwrap_or("mới");
+            self.set_tool_auto_update_status(app, |st| {
+                st.phase = ToolAutoUpdatePhase::UpdatingYtdlp;
+                st.message = Some(format!(
+                    "Đang tự động cập nhật yt-dlp ({} → {})...",
+                    old_ver, new_ver
+                ));
+            });
+
+            self.tools_update_in_progress
+                .store(true, std::sync::atomic::Ordering::Release);
+            let dl_res = download_or_update_ytdlp(&self.app_data_dir, proxy_ref).await;
+            self.tools_update_in_progress
+                .store(false, std::sync::atomic::Ordering::Release);
+            match dl_res {
+                Ok(installed_ver) => {
+                    crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+                        crate::activity_log::LogLevel::Info,
+                        crate::activity_log::LogCategory::System,
+                        "tools_auto_update",
+                        format!(
+                            "Đã tự động cập nhật yt-dlp: {} → {}",
+                            old_ver, installed_ver
+                        ),
+                    ));
+                    updated_parts.push(format!("yt-dlp {}", installed_ver));
+                }
+                Err(err) => {
+                    crate::activity_log::record(
+                        crate::activity_log::ActivityLogInput::new(
+                            crate::activity_log::LogLevel::Warn,
+                            crate::activity_log::LogCategory::System,
+                            "tools_auto_update",
+                            format!("Tự động cập nhật yt-dlp thất bại: {}", err),
+                        )
+                        .error_code("TOOL_UPDATE_YTDLP_FAIL")
+                        .details(err.clone()),
+                    );
+                    failed_parts.push(format!("yt-dlp ({})", err));
+                }
+            }
+        }
+
+        if ffmpeg_needs_update {
+            if !self.wait_for_short_tool_activity(8_000).await {
+                let reason = self
+                    .tools_update_long_busy_reason()
+                    .await
+                    .unwrap_or("đang kiểm tra kênh / chụp ảnh");
+                if !updated_parts.is_empty() {
+                    self.refresh_engine_status().await;
+                }
+                crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Info,
+                    crate::activity_log::LogCategory::System,
+                    "tools_auto_update",
+                    format!(
+                        "Hoãn tự cập nhật FFmpeg do {} — sẽ thử lại khi rảnh",
+                        reason
+                    ),
+                ));
+                self.set_tool_auto_update_status(app, |st| {
+                    st.phase = ToolAutoUpdatePhase::DeferredBusy;
+                    st.message = Some(format!(
+                        "Có bản mới — đang chờ rảnh để cập nhật ({})",
+                        reason
+                    ));
+                    if !updated_parts.is_empty() {
+                        st.last_updated_at = Some(Utc::now().to_rfc3339());
+                    }
+                });
+                return ToolAutoUpdateOutcome::DeferredBusy;
+            }
+
+            let old_ver = ffmpeg_local.as_deref().unwrap_or("cũ");
+            let new_ver = ffmpeg_latest.as_deref().unwrap_or("mới");
+            self.set_tool_auto_update_status(app, |st| {
+                st.phase = ToolAutoUpdatePhase::UpdatingFfmpeg;
+                st.message = Some(format!(
+                    "Đang tự động cập nhật FFmpeg ({} → {})...",
+                    old_ver, new_ver
+                ));
+            });
+
+            self.tools_update_in_progress
+                .store(true, std::sync::atomic::Ordering::Release);
+            let dl_res = download_or_update_ffmpeg(&self.app_data_dir, proxy_ref).await;
+            self.tools_update_in_progress
+                .store(false, std::sync::atomic::Ordering::Release);
+            match dl_res {
+                Ok(raw_ver) => {
+                    let short_ver = crate::tools::parse_ffmpeg_short_version(&raw_ver)
+                        .unwrap_or_else(|| new_ver.to_string());
+                    crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+                        crate::activity_log::LogLevel::Info,
+                        crate::activity_log::LogCategory::System,
+                        "tools_auto_update",
+                        format!("Đã tự động cập nhật FFmpeg: {} → {}", old_ver, short_ver),
+                    ));
+                    updated_parts.push(format!("FFmpeg {}", short_ver));
+                }
+                Err(err) => {
+                    crate::activity_log::record(
+                        crate::activity_log::ActivityLogInput::new(
+                            crate::activity_log::LogLevel::Warn,
+                            crate::activity_log::LogCategory::System,
+                            "tools_auto_update",
+                            format!("Tự động cập nhật FFmpeg thất bại: {}", err),
+                        )
+                        .error_code("TOOL_UPDATE_FFMPEG_FAIL")
+                        .details(err.clone()),
+                    );
+                    failed_parts.push(format!("FFmpeg ({})", err));
+                }
+            }
+        }
+
+        self.refresh_engine_status().await;
+
+        if !updated_parts.is_empty() {
+            let summary = format!("Đã tự cập nhật {}", updated_parts.join(", "));
+            let full_msg = if failed_parts.is_empty() {
+                summary
+            } else {
+                format!("{} (lỗi: {})", summary, failed_parts.join("; "))
+            };
+            self.set_tool_auto_update_status(app, |st| {
+                st.phase = ToolAutoUpdatePhase::Idle;
+                st.last_updated_at = Some(Utc::now().to_rfc3339());
+                st.message = Some(full_msg);
+            });
+            return ToolAutoUpdateOutcome::Updated;
+        }
+
+        if !failed_parts.is_empty() {
+            let err_summary = format!("Cập nhật thất bại: {}", failed_parts.join("; "));
+            self.set_tool_auto_update_status(app, |st| {
+                if force_remote_check {
+                    st.phase = ToolAutoUpdatePhase::Error;
+                    st.message = Some(err_summary);
+                } else {
+                    st.phase = ToolAutoUpdatePhase::Idle;
+                    st.message = None;
+                }
+            });
+            return ToolAutoUpdateOutcome::NetworkError;
+        }
+
+        self.set_tool_auto_update_status(app, |st| {
+            st.phase = ToolAutoUpdatePhase::Idle;
+            st.message = None;
+        });
+        ToolAutoUpdateOutcome::UpToDate
+    }
+
+    pub async fn build_auto_prune_context(&self) -> crate::auto_prune::AutoPruneContext {
+        let settings = self.settings.read_unpoisoned().clone();
+        let current_used_bytes = query_save_dir_video_bytes_async(&settings.save_dir).await;
         {
             let mut eng = self.engine_status.write_unpoisoned();
-            eng.save_dir_used_bytes = used_bytes;
+            eng.save_dir_used_bytes = current_used_bytes;
         }
+        let active_write_paths = self.active_write_paths.read_unpoisoned().clone();
+        let export_locked_paths = self.editor_export_queue.active_source_path_keys().await;
+        let upload_locked_paths = self.cloud_upload_queue.active_upload_path_keys().await;
+        let starred_channel_ids: HashSet<String> = {
+            let map = self.channels.read_unpoisoned();
+            map.values()
+                .filter(|c| c.is_starred)
+                .map(|c| c.id.clone())
+                .collect()
+        };
+        crate::auto_prune::AutoPruneContext::from_settings(
+            &settings,
+            self.app_data_dir.clone(),
+            current_used_bytes,
+            active_write_paths,
+            export_locked_paths,
+            upload_locked_paths,
+            starred_channel_ids,
+        )
+    }
+
+    pub async fn preview_auto_prune(&self) -> AutoPrunePreviewReport {
+        let ctx = self.build_auto_prune_context().await;
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || {
+            let recs = db.list_recordings().unwrap_or_default();
+            crate::auto_prune::compute_preview(&recs, &ctx)
+        })
+        .await
+        .unwrap_or(AutoPrunePreviewReport {
+            eligible_count: 0,
+            eligible_bytes: 0,
+            protected_count: 0,
+            protected_bytes: 0,
+            starred_eligible_count: 0,
+            current_used_bytes: 0,
+            max_bytes: 0,
+            target_bytes: 0,
+        })
+    }
+
+    pub async fn run_auto_prune(
+        &self,
+        app: Option<&AppHandle>,
+        include_quota: bool,
+        include_age: bool,
+    ) -> Result<AutoPruneResult, String> {
+        let ctx = self.build_auto_prune_context().await;
+        let db = Arc::clone(&self.db);
+        let res = tokio::task::spawn_blocking(move || {
+            crate::auto_prune::execute_prune_blocking(&db, &ctx, include_quota, include_age)
+        })
+        .await
+        .map_err(|e| format!("Lỗi tác vụ dọn tự động: {}", e))??;
+
+        if res.deleted_count > 0 {
+            let save_dir = self.settings.read_unpoisoned().save_dir.clone();
+            let used_after = query_save_dir_video_bytes_async(&save_dir).await;
+            {
+                let mut eng = self.engine_status.write_unpoisoned();
+                eng.save_dir_used_bytes = used_after;
+            }
+            if let Some(a) = app {
+                self.emit_recordings(a);
+                self.emit_state(a);
+                if let Some(core_state) = a.try_state::<Arc<AppCore>>() {
+                    dispatch_notification(
+                        core_state.inner().clone(),
+                        NotificationPayload {
+                            kind: NotificationEventKind::AutoPruned,
+                            channel_id: None,
+                            channel_name: String::new(),
+                            platform: None,
+                            is_adult: false,
+                            headline: format!("Auto-Prune đã dọn {} video cũ", res.deleted_count),
+                            body: format!(
+                                "Giải phóng {:.2} GB dung lượng (còn {} video bảo vệ).",
+                                res.freed_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                                res.eligible_remaining_count
+                            ),
+                            stream_title: None,
+                            resolution: None,
+                            duration_secs: None,
+                            file_size_bytes: Some(res.freed_bytes),
+                            snapshot_path: None,
+                            actions: NotificationActionMode::None,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(res)
+    }
+
+    pub async fn try_auto_prune_for_quota(&self, app: Option<&AppHandle>) -> bool {
+        let enabled = self.settings.read_unpoisoned().auto_prune_enabled;
+        if !enabled {
+            return false;
+        }
+        match self.run_auto_prune(app, true, false).await {
+            Ok(res) => res.deleted_count > 0,
+            Err(_) => false,
+        }
+    }
+
+    pub async fn try_auto_prune_by_age(&self, app: Option<&AppHandle>) -> bool {
+        let (enabled, max_age) = {
+            let s = self.settings.read_unpoisoned();
+            (s.auto_prune_enabled, s.auto_prune_max_age_days)
+        };
+        if !enabled || max_age == 0 {
+            return false;
+        }
+        match self.run_auto_prune(app, false, true).await {
+            Ok(res) => res.deleted_count > 0,
+            Err(_) => false,
+        }
+    }
+
+    pub async fn stop_channel_recording_internal(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        id: &str,
+    ) -> Result<(), String> {
+        {
+            let mut lock = self.sessions.lock().await;
+            if let Some(sess) = lock.get_mut(id) {
+                sess.stop_requested_by_user = true;
+            }
+        }
+        {
+            let mut pa = self.pending_approvals.lock().await;
+            pa.remove(id);
+        }
+        {
+            let mut ds = self.declined_offline_streak.lock().await;
+            ds.remove(id);
+        }
+        {
+            let mut cf = self.consecutive_record_failures.lock().await;
+            cf.remove(id);
+        }
+        self.enqueue_finalize_session(
+            Some(app.clone()),
+            id,
+            ChannelStatus::PausedByUser,
+            Some("Đã ngừng quay theo yêu cầu".to_string()),
+        )
+        .await;
+        self.sync_alert_window(app);
+        Ok(())
+    }
+
+    pub async fn decline_channel_recording_internal(
+        &self,
+        app: &AppHandle,
+        id: &str,
+    ) -> Result<(), String> {
+        {
+            let mut pa = self.pending_approvals.lock().await;
+            pa.remove(id);
+        }
+        {
+            let mut ds = self.declined_offline_streak.lock().await;
+            ds.insert(id.to_string(), 0);
+        }
+        self.update_channel_state(id, |c| {
+            c.status = ChannelStatus::DeclinedLive;
+            c.status_detail = Some("Đã bỏ qua buổi live hiện tại".to_string());
+            c.live_detected_at = None;
+            c.resolved_resolution = None;
+        });
+        {
+            let mut np = self.next_poll_at.lock().await;
+            np.insert(id.to_string(), Utc::now() + Duration::seconds(60));
+        }
+        self.emit_state(app);
+        self.sync_alert_window(app);
+        Ok(())
+    }
+
+    pub async fn approve_channel_recording_internal(
+        &self,
+        app: &AppHandle,
+        id: &str,
+    ) -> Result<(), String> {
+        let settings = self.settings.read_unpoisoned().clone();
+        let ch = {
+            let map = self.channels.read_unpoisoned();
+            map.get(id)
+                .cloned()
+                .ok_or_else(|| "Không tìm thấy kênh.".to_string())?
+        };
+        if matches!(ch.status, ChannelStatus::Recording | ChannelStatus::Finalizing) {
+            return Ok(());
+        }
+        {
+            let mut ds = self.declined_offline_streak.lock().await;
+            ds.remove(id);
+        }
+        {
+            let mut cf = self.consecutive_record_failures.lock().await;
+            cf.remove(id);
+        }
+        let cached_opt = {
+            let pa = self.pending_approvals.lock().await;
+            pa.get(id).cloned()
+        };
+        if let Some(cached) = cached_opt {
+            if Utc::now() - cached.last_verified_at <= Duration::seconds(30) {
+                match self
+                    .start_fresh_recording(app, id, &cached.stream, Utc::now().to_rfc3339(), true)
+                    .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(err) => {
+                        if err.contains("song song tối đa")
+                            || err.contains("Ổ cứng")
+                            || err.contains("Quá tải")
+                        {
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
+        let prev_status = if ch.status == ChannelStatus::Checking {
+            ChannelStatus::Monitoring
+        } else {
+            ch.status
+        };
+        let prev_detail = if ch.status == ChannelStatus::Checking {
+            None
+        } else {
+            ch.status_detail.clone()
+        };
+        self.update_channel_state(id, |c| {
+            c.status_detail = Some("Đang lấy luồng để ghi hình...".to_string());
+        });
+        self.emit_state(app);
+
+        let ytdlp_path = resolve_ytdlp_path(&settings, &self.app_data_dir);
+        let streamlink_path = resolve_streamlink_path(&settings, &self.app_data_dir);
+        let ffmpeg_path = resolve_ffmpeg_path(&settings, &self.app_data_dir);
+        let cap = ch
+            .resolution_override
+            .unwrap_or(settings.default_resolution)
+            .max_height();
+        let effective_proxy = resolve_effective_proxy(&settings, ch.platform);
+
+        let probe = self
+            .probe_channel_with_smart_cookies(
+                app,
+                ytdlp_path.as_deref(),
+                streamlink_path.as_deref(),
+                ffmpeg_path.as_deref(),
+                &ch,
+                cap,
+                effective_proxy.as_deref(),
+                settings.force_ipv4,
+            )
+            .await;
+        let probe = if ch.platform == Platform::Stripchat
+            && matches!(probe, ProbeResult::AwayOrPrivate(_))
+        {
+            let fast_status =
+                check_cam_room_status_fast(&ch, effective_proxy.as_deref(), settings.force_ipv4)
+                    .await;
+            reconcile_stripchat_probe_with_fast_status(ch.platform, Some(&fast_status), probe)
+        } else {
+            probe
+        };
+        let now_str = Utc::now().to_rfc3339();
+
+        match probe {
+            ProbeResult::Live(fresh_stream) => {
+                match self
+                    .start_fresh_recording(app, id, &fresh_stream, now_str, true)
+                    .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        if !err.contains("Ổ cứng") && !err.contains("Quá tải") {
+                            self.update_channel_state(id, |c| {
+                                c.status = prev_status;
+                                c.status_detail = prev_detail;
+                            });
+                            self.emit_state(app);
+                        }
+                        Err(err)
+                    }
+                }
+            }
+            ProbeResult::Offline => {
+                {
+                    let mut pa = self.pending_approvals.lock().await;
+                    pa.remove(id);
+                }
+                self.update_channel_state(id, |c| {
+                    c.status = ChannelStatus::Monitoring;
+                    c.status_detail = Some("Buổi live đã kết thúc".to_string());
+                    c.live_detected_at = None;
+                    c.live_title = None;
+                    c.live_viewer_count = None;
+                    c.live_category = None;
+                    c.resolved_resolution = None;
+                    c.last_checked_at = Some(now_str);
+                });
+                self.emit_state(app);
+                self.sync_alert_window(app);
+                Err("Kênh đã tắt livestream.".to_string())
+            }
+            ProbeResult::AwayOrPrivate(reason) => {
+                {
+                    let mut pa = self.pending_approvals.lock().await;
+                    pa.remove(id);
+                }
+                self.update_channel_state(id, |c| {
+                    c.status = ChannelStatus::Private;
+                    c.status_detail = Some(reason.clone());
+                    c.live_detected_at = None;
+                    c.live_title = None;
+                    c.live_viewer_count = None;
+                    c.live_category = None;
+                    c.resolved_resolution = None;
+                    c.last_checked_at = Some(now_str);
+                });
+                self.emit_state(app);
+                self.sync_alert_window(app);
+                Err(reason)
+            }
+            ProbeResult::RateLimited(msg)
+            | ProbeResult::LoginRequired(msg)
+            | ProbeResult::GeoBlocked(msg)
+            | ProbeResult::Error(msg) => {
+                self.update_channel_state(id, |c| {
+                    c.status = prev_status;
+                    c.status_detail = prev_detail;
+                    c.last_checked_at = Some(now_str);
+                });
+                self.emit_state(app);
+                Err(msg)
+            }
+        }
+    }
+
+    pub async fn check_folder_quota_status(&self, settings: &AppSettings) -> Option<(u64, u64)> {
+        let cached = {
+            let guard = self.save_dir_bytes_cache.lock().await;
+            guard.and_then(|(ts, bytes)| {
+                if ts.elapsed() < std::time::Duration::from_secs(30) {
+                    Some(bytes)
+                } else {
+                    None
+                }
+            })
+        };
+        let used_bytes = match cached {
+            Some(b) => b,
+            None => {
+                let b = query_save_dir_video_bytes_async(&settings.save_dir).await;
+                {
+                    let mut guard = self.save_dir_bytes_cache.lock().await;
+                    *guard = Some((std::time::Instant::now(), b));
+                }
+                {
+                    let mut eng = self.engine_status.write_unpoisoned();
+                    eng.save_dir_used_bytes = b;
+                }
+                b
+            }
+        };
         if settings.max_folder_size_gb > 0 {
             let max_bytes = settings
                 .max_folder_size_gb
@@ -177,6 +1090,12 @@ impl AppCore {
             }
         }
         None
+    }
+
+    #[allow(dead_code)]
+    pub async fn invalidate_save_dir_bytes_cache(&self) {
+        let mut guard = self.save_dir_bytes_cache.lock().await;
+        *guard = None;
     }
 
     pub async fn recover_storage_full_channels(&self, app: &AppHandle) {
@@ -231,12 +1150,271 @@ impl AppCore {
         self.wake_notify.notify_one();
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn probe_channel_with_smart_cookies(
+        &self,
+        app: &AppHandle,
+        ytdlp_path: Option<&std::path::Path>,
+        streamlink_path: Option<&std::path::Path>,
+        ffmpeg_path: Option<&std::path::Path>,
+        channel: &Channel,
+        max_height: u32,
+        effective_proxy: Option<&str>,
+        force_ipv4: bool,
+    ) -> ProbeResult {
+        let settings = self.settings.read_unpoisoned().clone();
+        let base_cfg = settings.platforms.get(&channel.platform);
+
+        let candidates = build_cookie_candidates(&settings, &self.app_data_dir, channel.platform);
+
+        if !settings.auto_cookie_on_demand {
+            let eff_cfg = candidates
+                .first()
+                .map(|cand| apply_candidate_to_platform_cfg(base_cfg, channel.platform, cand));
+            let probe_cfg = eff_cfg.as_ref().or(base_cfg);
+            let res = probe_channel_skip_fast_precheck(
+                ytdlp_path,
+                streamlink_path,
+                ffmpeg_path,
+                channel,
+                max_height,
+                probe_cfg,
+                effective_proxy,
+                force_ipv4,
+            )
+            .await;
+            return match res {
+                ProbeResult::Live(mut stream) => {
+                    if let Some(cfg) = probe_cfg {
+                        stream.resolved_cookie_path = cfg.cookies_path.clone();
+                        stream.resolved_cookie_browser = cfg.cookies_from_browser.clone();
+                    }
+                    ProbeResult::Live(stream)
+                }
+                other => other,
+            };
+        }
+
+        let expired_in_app_session = settings
+            .platform_auth_sessions
+            .get(&channel.platform)
+            .map(|s| s.status == AuthSessionStatus::Expired)
+            .unwrap_or(false);
+        let has_explicit_platform_cookie = candidates.iter().any(|c| {
+            matches!(
+                c.kind,
+                CookieSourceKind::PerPlatformOverride | CookieSourceKind::InAppSession
+            )
+        });
+        let known_needs_cookie = platform_always_requires_cookies(channel.platform)
+            || self.channels_needing_cookies.lock().await.contains(&channel.id)
+            || (has_explicit_platform_cookie
+                && crate::auth_sessions::platform_prefers_explicit_cookies(channel.platform));
+
+        let mut last_login_err: Option<String> = None;
+        let mut phase_a_rate_limited: Option<String> = None;
+
+        // Phase A: Probe anonymously first unless platform/channel prefers or requires cookies
+        if !known_needs_cookie || candidates.is_empty() {
+            let anon_cfg = strip_cookies_from_platform_cfg(base_cfg, channel.platform);
+            let res = probe_channel_skip_fast_precheck(
+                ytdlp_path,
+                streamlink_path,
+                ffmpeg_path,
+                channel,
+                max_height,
+                Some(&anon_cfg),
+                effective_proxy,
+                force_ipv4,
+            )
+            .await;
+            match res {
+                ProbeResult::LoginRequired(msg) => {
+                    last_login_err = Some(msg);
+                    if candidates.is_empty() {
+                        let final_msg = if expired_in_app_session {
+                            format!(
+                                "Phiên đăng nhập {} đã hết hạn — bấm Đăng nhập lại để tiếp tục",
+                                platform_display_label(channel.platform)
+                            )
+                        } else {
+                            last_login_err.unwrap_or_else(|| {
+                                "Kênh yêu cầu đăng nhập / Cookie".to_string()
+                            })
+                        };
+                        return ProbeResult::LoginRequired(final_msg);
+                    }
+                }
+                ProbeResult::RateLimited(msg) if !candidates.is_empty() => {
+                    // Retry with saved cookies (e.g. Cloudflare cf_clearance from in-app login).
+                    phase_a_rate_limited = Some(msg);
+                }
+                other => return other,
+            }
+        }
+
+        // Phase B: Try candidates in priority order (PerPlatformOverride -> InAppSession -> GlobalFallback)
+        let mut just_expired = false;
+        let mut last_rate_limit_err: Option<String> = phase_a_rate_limited;
+        for cand in candidates {
+            let eff_cfg = apply_candidate_to_platform_cfg(base_cfg, channel.platform, &cand);
+            let res = probe_channel_skip_fast_precheck(
+                ytdlp_path,
+                streamlink_path,
+                ffmpeg_path,
+                channel,
+                max_height,
+                Some(&eff_cfg),
+                effective_proxy,
+                force_ipv4,
+            )
+            .await;
+            match res {
+                ProbeResult::RateLimited(msg) => {
+                    // Rate-limit / WAF is NOT an authentication failure: do not expire the session.
+                    last_rate_limit_err = Some(msg);
+                }
+                ProbeResult::LoginRequired(msg) => {
+                    let msg_lower = msg.to_ascii_lowercase();
+                    // Per-channel access restrictions (members-only / subscriber-only / age-gated)
+                    // do NOT mean the platform-wide In-App session cookie expired.
+                    let is_channel_scoped = msg_lower.contains("members")
+                        || msg_lower.contains("hội viên")
+                        || msg_lower.contains("subscriber")
+                        || msg_lower.contains("age-restricted")
+                        || msg_lower.contains("age-gated")
+                        || msg_lower.contains("18+")
+                        || msg_lower.contains("19+");
+                    if cand.kind == CookieSourceKind::InAppSession && !is_channel_scoped {
+                        let mut updated_to_save: Option<AppSettings> = None;
+                        let mut transitioned_expired = false;
+                        {
+                            let mut lock = self.settings.write_unpoisoned();
+                            if let Some(sess) = lock.platform_auth_sessions.get_mut(&channel.platform)
+                            {
+                                sess.consecutive_auth_failures =
+                                    sess.consecutive_auth_failures.saturating_add(1);
+                                sess.last_error = Some(msg.clone());
+                                if sess.consecutive_auth_failures >= 2
+                                    && sess.status != AuthSessionStatus::Expired
+                                {
+                                    sess.status = AuthSessionStatus::Expired;
+                                    transitioned_expired = true;
+                                }
+                                updated_to_save = Some(lock.clone());
+                            }
+                        }
+                        if let Some(s) = updated_to_save {
+                            let _ = self.db.save_settings(&s);
+                            if transitioned_expired {
+                                just_expired = true;
+                                crate::activity_log::record(
+                                    crate::activity_log::ActivityLogInput::new(
+                                        crate::activity_log::LogLevel::Warn,
+                                        crate::activity_log::LogCategory::Signal,
+                                        "auth_session_expired",
+                                        format!(
+                                            "Phiên đăng nhập {} đã hết hạn sau 2 lần lỗi xác thực liên tiếp",
+                                            platform_display_label(channel.platform)
+                                        ),
+                                    )
+                                    .channel(
+                                        channel.id.clone(),
+                                        channel.display_name.clone(),
+                                        channel.platform.as_str(),
+                                    ),
+                                );
+                                if let Some(core_state) = app.try_state::<Arc<AppCore>>() {
+                                    dispatch_notification(
+                                        core_state.inner().clone(),
+                                        NotificationPayload {
+                                            kind: NotificationEventKind::AuthExpired,
+                                            channel_id: Some(channel.id.clone()),
+                                            channel_name: channel.display_name.clone(),
+                                            platform: Some(channel.platform),
+                                            is_adult: channel.platform.is_adult(),
+                                            headline: format!(
+                                                "Phiên đăng nhập {} đã hết hạn",
+                                                platform_display_label(channel.platform)
+                                            ),
+                                            body: "Hãy mở StreamVault và đăng nhập lại để tiếp tục theo dõi.".to_string(),
+                                            stream_title: None,
+                                            resolution: None,
+                                            duration_secs: None,
+                                            file_size_bytes: None,
+                                            snapshot_path: None,
+                                            actions: NotificationActionMode::None,
+                                        },
+                                    );
+                                }
+                            }
+                            self.emit_state(app);
+                        }
+                    }
+                    last_login_err = Some(msg);
+                }
+                other => {
+                    {
+                        let mut cache = self.channels_needing_cookies.lock().await;
+                        cache.insert(channel.id.clone());
+                    }
+                    if cand.kind == CookieSourceKind::InAppSession {
+                        let mut updated_to_save: Option<AppSettings> = None;
+                        {
+                            let mut lock = self.settings.write_unpoisoned();
+                            if let Some(sess) = lock.platform_auth_sessions.get_mut(&channel.platform)
+                            {
+                                if sess.consecutive_auth_failures != 0
+                                    || sess.status != AuthSessionStatus::Active
+                                    || sess.last_error.is_some()
+                                {
+                                    sess.consecutive_auth_failures = 0;
+                                    sess.status = AuthSessionStatus::Active;
+                                    sess.last_error = None;
+                                    updated_to_save = Some(lock.clone());
+                                }
+                            }
+                        }
+                        if let Some(s) = updated_to_save {
+                            let _ = self.db.save_settings(&s);
+                            self.emit_state(app);
+                        }
+                    }
+                    return match other {
+                        ProbeResult::Live(mut stream) => {
+                            stream.resolved_cookie_path = cand.cookies_path.clone();
+                            stream.resolved_cookie_browser = cand.cookies_from_browser.clone();
+                            ProbeResult::Live(stream)
+                        }
+                        rest => rest,
+                    };
+                }
+            }
+        }
+
+        if last_login_err.is_none() && !just_expired {
+            if let Some(rl_msg) = last_rate_limit_err {
+                return ProbeResult::RateLimited(rl_msg);
+            }
+        }
+        let final_msg = if just_expired || expired_in_app_session {
+            format!(
+                "Phiên đăng nhập {} đã hết hạn — bấm Đăng nhập lại để tiếp tục",
+                platform_display_label(channel.platform)
+            )
+        } else {
+            last_login_err.unwrap_or_else(|| "Kênh yêu cầu đăng nhập / Cookie".to_string())
+        };
+        ProbeResult::LoginRequired(final_msg)
+    }
+
     pub fn is_channel_refreshable(ch: &Channel) -> bool {
         ch.enabled
             && matches!(
                 ch.status,
                 ChannelStatus::Monitoring
                     | ChannelStatus::Private
+                    | ChannelStatus::FilteredOut
                     | ChannelStatus::Error
                     | ChannelStatus::RateLimited
                     | ChannelStatus::LoginRequired
@@ -331,6 +1509,7 @@ impl AppCore {
         if is_hls {
             if prefer_fallback_pipe
                 && channel.platform.is_adult()
+                && !matches!(channel.platform, Platform::MyFreeCams | Platform::SinParty)
                 && ytdlp_available
                 && stream.audio_url.is_none()
             {
@@ -338,8 +1517,17 @@ impl AppCore {
             }
             return RecordingTransport::HlsRelay;
         }
-        if channel.platform.is_adult() && ytdlp_available && stream.audio_url.is_none() {
+        if channel.platform.is_adult()
+            && !matches!(channel.platform, Platform::MyFreeCams | Platform::SinParty)
+            && ytdlp_available
+            && stream.audio_url.is_none()
+        {
             return RecordingTransport::YtDlpPipe;
+        }
+        if channel.platform == Platform::Facebook
+            && stream.stream_url.to_ascii_lowercase().contains(".mpd")
+        {
+            return RecordingTransport::HlsRelay;
         }
         if stream.is_dash_segments && ytdlp_available && !stream.resolved_by_streamlink {
             return RecordingTransport::YtDlpPipe;
@@ -362,6 +1550,7 @@ impl AppCore {
         stream: &ResolvedStream,
         proxy_url: Option<&str>,
         force_ipv4: bool,
+        max_height: u32,
     ) -> (ResolvedStream, Vec<String>, bool) {
         let is_socks_proxy = proxy_url
             .map(|p| {
@@ -369,22 +1558,59 @@ impl AppCore {
                 l.starts_with("socks")
             })
             .unwrap_or(false);
-        let should_relay_platform = impersonate_browser
-            || is_socks_proxy
+        // For Bigo Live, prefer DirectFfmpeg unless SOCKS proxy requires local relay.
+        let should_relay_platform = is_socks_proxy
             || platform.is_adult()
+            || (impersonate_browser && platform != Platform::Bigo)
             || matches!(
                 platform,
                 Platform::Kick
                     | Platform::TikTok
-                    | Platform::Douyin
                     | Platform::Facebook
-                    | Platform::Instagram
                     | Platform::Bilibili
-                    | Platform::Soop
-                    | Platform::Bigo
-                    | Platform::Rumble
             );
         let is_hls = stream.is_hls || stream.stream_url.contains(".m3u8");
+        let is_dash_mpd = !is_hls && stream.stream_url.to_ascii_lowercase().contains(".mpd");
+        if self.preview_port != 0 && is_dash_mpd && (should_relay_platform || platform == Platform::Facebook) {
+            let proxy_owned = proxy_url.map(|s| s.to_string());
+            let Some(dash_entry) = HlsRelayEntry::from_url(
+                &stream.stream_url,
+                stream.http_headers.clone(),
+                proxy_owned,
+                force_ipv4,
+                false,
+            )
+            .map(|e| e.with_max_height(max_height)) else {
+                return (stream.clone(), Vec::new(), false);
+            };
+            let dash_tok = Uuid::new_v4().to_string();
+            {
+                let mut map = self.hls_relays.write_unpoisoned();
+                map.insert(dash_tok.clone(), dash_entry);
+            }
+            let manifest_url = format!(
+                "http://127.0.0.1:{}/dash-relay/{}/manifest.mpd",
+                self.preview_port, dash_tok
+            );
+            let relayed = ResolvedStream {
+                stream_url: manifest_url,
+                http_headers: HashMap::new(),
+                audio_url: None,
+                audio_headers: HashMap::new(),
+                resolution_label: stream.resolution_label.clone(),
+                height: stream.height,
+                skip_browser_cookies: stream.skip_browser_cookies,
+                is_hls: false,
+                is_dash_segments: true,
+                resolved_by_streamlink: stream.resolved_by_streamlink,
+                resolved_cookie_path: stream.resolved_cookie_path.clone(),
+                resolved_cookie_browser: stream.resolved_cookie_browser.clone(),
+                stream_title: stream.stream_title.clone(),
+                viewer_count: stream.viewer_count,
+                category: stream.category.clone(),
+            };
+            return (relayed, vec![dash_tok], true);
+        }
         if self.preview_port == 0 || !should_relay_platform || !is_hls {
             return (stream.clone(), Vec::new(), false);
         }
@@ -475,6 +1701,11 @@ impl AppCore {
             is_hls: true,
             is_dash_segments: false,
             resolved_by_streamlink: stream.resolved_by_streamlink,
+            resolved_cookie_path: stream.resolved_cookie_path.clone(),
+            resolved_cookie_browser: stream.resolved_cookie_browser.clone(),
+            stream_title: stream.stream_title.clone(),
+            viewer_count: stream.viewer_count,
+            category: stream.category.clone(),
         };
         (relayed, tokens, true)
     }
@@ -501,7 +1732,16 @@ impl AppCore {
         String,
     > {
         let ytdlp_opt = resolve_ytdlp_path(settings, &self.app_data_dir);
-        let platform_cfg = settings.platforms.get(&channel.platform);
+        let mut effective_platform_cfg = settings
+            .platforms
+            .get(&channel.platform)
+            .cloned()
+            .unwrap_or_else(|| PlatformConfig::default_for(channel.platform));
+        if stream.resolved_cookie_path.is_some() || stream.resolved_cookie_browser.is_some() {
+            effective_platform_cfg.cookies_path = stream.resolved_cookie_path.clone();
+            effective_platform_cfg.cookies_from_browser = stream.resolved_cookie_browser.clone();
+        }
+        let platform_cfg = Some(&effective_platform_cfg);
         let effective_proxy = resolve_effective_proxy(settings, channel.platform);
         let proxy_ref = effective_proxy.as_deref();
         let is_socks_proxy = proxy_ref
@@ -523,6 +1763,19 @@ impl AppCore {
 
         if transport == RecordingTransport::YtDlpPipe {
             if let Some(ref ytdlp_path) = ytdlp_opt {
+                // Copy cookie file into the session dir so long-running yt-dlp never race-overwrites
+                // the canonical auth_cookies/<platform>.txt file shared by concurrent probes.
+                if let Some(ref orig_cookie_path) = effective_platform_cfg.cookies_path {
+                    if let Some(local_copy) = crate::auth_sessions::copy_cookie_file_into_dir(
+                        std::path::Path::new(orig_cookie_path),
+                        session_dir,
+                        ".ytdlp_cookies.tmp",
+                    ) {
+                        effective_platform_cfg.cookies_path =
+                            Some(local_copy.to_string_lossy().to_string());
+                    }
+                }
+                let pipe_platform_cfg = Some(&effective_platform_cfg);
                 crate::activity_log::record(
                     crate::activity_log::ActivityLogInput::new(
                         crate::activity_log::LogLevel::Info,
@@ -542,7 +1795,7 @@ impl AppCore {
                     &channel.url,
                     channel.platform,
                     max_height,
-                    platform_cfg,
+                    pipe_platform_cfg,
                     proxy_ref,
                     settings.force_ipv4,
                     stream.skip_browser_cookies,
@@ -569,7 +1822,43 @@ impl AppCore {
             stream,
             proxy_ref,
             settings.force_ipv4,
+            max_height,
         );
+        // Never fall back to DirectFfmpeg when a SOCKS proxy is configured because FFmpeg's
+        // -http_proxy ignores socks*:// and would leak the user's real IP.
+        if is_socks_proxy && !used_relay {
+            if let Some(ref ytdlp_path) = ytdlp_opt {
+                if channel.platform != Platform::DirectStream {
+                    crate::logger::warn(&format!(
+                        "HLS relay unavailable with SOCKS proxy for [{}]; switching to yt-dlp pipe to prevent IP leak",
+                        channel.display_name
+                    ));
+                    let (ff_child, yt_child, ff_err, yt_err) = start_or_resume_ytdlp_pipe_monitored(
+                        ytdlp_path,
+                        ffmpeg_path,
+                        session_dir,
+                        &channel.url,
+                        channel.platform,
+                        max_height,
+                        platform_cfg,
+                        proxy_ref,
+                        settings.force_ipv4,
+                        stream.skip_browser_cookies,
+                    )
+                    .await?;
+                    return Ok((
+                        RecordingTransport::YtDlpPipe,
+                        ff_child,
+                        Some(yt_child),
+                        None,
+                        ff_err,
+                        yt_err,
+                        Vec::new(),
+                    ));
+                }
+            }
+            return Err("Không thể khởi tạo HLS relay qua SOCKS Proxy (đã chặn kết nối trực tiếp để tránh lộ IP thật).".to_string());
+        }
         let actual_transport = if used_relay {
             RecordingTransport::HlsRelay
         } else {
@@ -615,13 +1904,31 @@ impl AppCore {
         }
     }
 
+    pub fn cancel_hls_relays(&self, tokens: &[String]) {
+        if tokens.is_empty() {
+            return;
+        }
+        let map = self.hls_relays.read_unpoisoned();
+        for tok in tokens {
+            if let Some(entry) = map.get(tok) {
+                entry
+                    .cancelled
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
     pub fn release_hls_relays(&self, tokens: &[String]) {
         if tokens.is_empty() {
             return;
         }
         let mut map = self.hls_relays.write_unpoisoned();
         for tok in tokens {
-            map.remove(tok);
+            if let Some(entry) = map.remove(tok) {
+                entry
+                    .cancelled
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
         }
     }
 
@@ -634,12 +1941,28 @@ impl AppCore {
             .iter()
             .filter_map(|tok| map.get(tok))
             .map(|entry| {
-                entry
+                let pl = entry
                     .consecutive_playlist_denied
-                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let seg = entry
+                    .consecutive_segment_denied
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                pl.max(if seg >= 4 { seg } else { 0 })
             })
             .max()
             .unwrap_or(0)
+    }
+
+    pub fn any_relay_mouflon_protected(&self, tokens: &[String]) -> bool {
+        if tokens.is_empty() {
+            return false;
+        }
+        let map = self.hls_relays.read_unpoisoned();
+        tokens.iter().filter_map(|tok| map.get(tok)).any(|entry| {
+            entry
+                .mouflon_protected
+                .load(std::sync::atomic::Ordering::Acquire)
+        })
     }
 
     pub fn reset_relay_playlist_denied(&self, tokens: &[String]) {
@@ -651,6 +1974,9 @@ impl AppCore {
             if let Some(entry) = map.get(tok) {
                 entry
                     .consecutive_playlist_denied
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
+                entry
+                    .consecutive_segment_denied
                     .store(0, std::sync::atomic::Ordering::Relaxed);
             }
         }
@@ -691,7 +2017,10 @@ impl AppCore {
             return Err(msg);
         }
 
-        // Folder quota guard before starting a new recording
+        // Folder quota guard before starting a new recording (try Auto-Prune first if enabled)
+        if self.check_folder_quota_status(&settings).await.is_some() {
+            let _ = self.try_auto_prune_for_quota(Some(app)).await;
+        }
         if let Some((used_bytes, _)) = self.check_folder_quota_status(&settings).await {
             let msg = format!(
                 "Quá tải thư mục lưu ({} / {} GB)",
@@ -711,6 +2040,26 @@ impl AppCore {
             }
             self.emit_state(app);
             self.sync_alert_window(app);
+            if let Some(core_state) = app.try_state::<Arc<AppCore>>() {
+                dispatch_notification(
+                    core_state.inner().clone(),
+                    NotificationPayload {
+                        kind: NotificationEventKind::StorageFull,
+                        channel_id: Some(current_ch.id.clone()),
+                        channel_name: current_ch.display_name.clone(),
+                        platform: Some(current_ch.platform),
+                        is_adult: current_ch.platform.is_adult(),
+                        headline: "Thư mục lưu đã chạm hạn mức".to_string(),
+                        body: msg.clone(),
+                        stream_title: None,
+                        resolution: None,
+                        duration_secs: None,
+                        file_size_bytes: Some(used_bytes),
+                        snapshot_path: None,
+                        actions: NotificationActionMode::None,
+                    },
+                );
+            }
             return Err(msg);
         }
 
@@ -723,14 +2072,20 @@ impl AppCore {
             let sessions = self.sessions.lock().await;
             let mut starting = self.starting_channels.lock().await;
             if sessions.contains_key(channel_id) || starting.contains(channel_id) {
+                let has_live_child = sessions
+                    .get(channel_id)
+                    .and_then(|s| s.child.as_ref())
+                    .is_some();
                 let in_sessions = sessions.contains_key(channel_id);
                 drop(starting);
                 drop(sessions);
-                // Prevent channels from staying stuck in `Checking` when skipped transiently
+                // Prevent channels from staying stuck in `Checking` or zombie `Recording` (child=None)
                 self.update_channel_state(channel_id, |c| {
                     if c.status == ChannelStatus::Checking {
-                        c.status = if in_sessions {
+                        c.status = if has_live_child {
                             ChannelStatus::Recording
+                        } else if in_sessions {
+                            ChannelStatus::GraceWait
                         } else {
                             ChannelStatus::Monitoring
                         };
@@ -833,6 +2188,9 @@ impl AppCore {
                             part_number: provisional_part,
                             started_at: started_at.to_rfc3339(),
                             resolved_resolution: stream.resolution_label.clone(),
+                            stream_title: stream.stream_title.clone(),
+                            peak_viewers: stream.viewer_count,
+                            min_segment_num: 0,
                         };
                         if let Err(err) = write_session_meta(&session_dir, &recovery_meta).await {
                             crate::logger::warn(&format!(
@@ -869,6 +2227,14 @@ impl AppCore {
                             last_screenshot_segment: None,
                             last_relay_verify_at: None,
                             offline_or_private_streak: 0,
+                            pipeline_generation: 0,
+                            split_start_seg: 0,
+                            split_started_at: started_at,
+                            split_in_flight: false,
+                            stop_in_flight: false,
+                            feeder_exited_at: None,
+                            stream_title: stream.stream_title.clone(),
+                            peak_viewers: stream.viewer_count,
                         };
                         {
                             let mut lock = self.sessions.lock().await;
@@ -900,6 +2266,9 @@ impl AppCore {
                             c.last_checked_at = Some(now_str);
                             c.last_screenshot_at = None;
                             c.last_live_at = Some(started_at.to_rfc3339());
+                            c.live_title = stream.stream_title.clone();
+                            c.live_viewer_count = stream.viewer_count;
+                            c.live_category = stream.category.clone();
                         });
                         self.emit_state(app);
                         self.sync_alert_window(app);
@@ -918,6 +2287,28 @@ impl AppCore {
                             .channel(current_ch.id.clone(), current_ch.display_name.clone(), current_ch.platform.as_str())
                             .session(session_id.clone()),
                         );
+                        if let Some(core_state) = app.try_state::<Arc<AppCore>>() {
+                            dispatch_notification(
+                                core_state.inner().clone(),
+                                NotificationPayload {
+                                    kind: NotificationEventKind::RecordingStarted,
+                                    channel_id: Some(current_ch.id.clone()),
+                                    channel_name: current_ch.display_name.clone(),
+                                    platform: Some(current_ch.platform),
+                                    is_adult: current_ch.platform.is_adult(),
+                                    headline: format!("Bắt đầu ghi hình Part #{}", provisional_part),
+                                    body: String::new(),
+                                    stream_title: stream.stream_title.clone(),
+                                    resolution: stream.resolution_label.clone(),
+                                    duration_secs: None,
+                                    file_size_bytes: None,
+                                    snapshot_path: None,
+                                    actions: NotificationActionMode::ActiveRecording {
+                                        channel_id: current_ch.id.clone(),
+                                    },
+                                },
+                            );
+                        }
                         Ok(())
                     }
                 }
@@ -986,14 +2377,20 @@ impl AppCore {
                     ch.status_detail = target_detail.clone();
                     ch.active_session_id = None;
                     ch.recording_started_at = None;
+                    ch.live_detected_at = None;
+                    ch.resolved_resolution = None;
                     ch.recorded_bytes = 0;
                     ch.recorded_duration_secs = 0;
                     ch.grace_until = None;
                     ch.last_screenshot_at = None;
+                    ch.finalize_progress = None;
                 });
                 if let Some(ref a) = app {
                     self.emit_state(a);
                 }
+            } else if target_status == ChannelStatus::PausedByUser {
+                let mut pending = self.pending_post_finalize_status.lock().await;
+                pending.insert(channel_id.to_string(), (target_status, target_detail));
             }
             return;
         };
@@ -1014,6 +2411,7 @@ impl AppCore {
         self.update_channel_state(channel_id, |ch| {
             ch.status = ChannelStatus::Finalizing;
             ch.status_detail = Some("Đang dừng ghi & chờ đóng gói MP4...".to_string());
+            ch.finalize_progress = Some(0);
             ch.active_session_id = None;
             ch.recording_started_at = None;
             ch.grace_until = None;
@@ -1029,6 +2427,9 @@ impl AppCore {
         let core = Arc::clone(self);
         let channel_id_owned = channel_id.to_string();
         tokio::spawn(async move {
+            // Cancel in-flight relay requests BEFORE stopping FFmpeg so FFmpeg unblocks
+            // from HTTP reads and closes the current segment cleanly on stdin 'q'.
+            core.cancel_hls_relays(&session.relay_tokens);
             if let Some(child) = session.child.take() {
                 graceful_stop_session_processes(
                     child,
@@ -1069,7 +2470,8 @@ impl AppCore {
                     let mut updated = false;
                     core.update_channel_state(&channel_id_owned, |c| {
                         if c.status == ChannelStatus::Finalizing {
-                            c.status_detail = Some("Đang đóng gói MP4...".to_string());
+                            c.status_detail = Some("Đang đóng gói MP4... (0%)".to_string());
+                            c.finalize_progress = Some(0);
                             updated = true;
                         }
                     });
@@ -1087,10 +2489,38 @@ impl AppCore {
                     platform: ch.platform,
                     streamer_slug: ch.streamer_slug.clone(),
                     part_number: session.part_number,
-                    started_at: session.started_at.to_rfc3339(),
+                    started_at: session.split_started_at.to_rfc3339(),
                     resolved_resolution: session.resolved_resolution.clone(),
+                    stream_title: session.stream_title.clone(),
+                    peak_viewers: session.peak_viewers,
+                    min_segment_num: session.split_start_seg,
                 };
-                if let Err(err) = core
+                let progress_cb = app.as_ref().cloned().map(|app_handle| {
+                    let core_ref = Arc::clone(&core);
+                    let cid = channel_id_owned.clone();
+                    let last_pct = Arc::new(std::sync::atomic::AtomicU8::new(255));
+                    let cb: crate::recorder::FinalizeProgressCallback = Arc::new(move |pct: u8| {
+                        let clamped = pct.min(99);
+                        if last_pct.swap(clamped, std::sync::atomic::Ordering::Relaxed) == clamped {
+                            return;
+                        }
+                        let mut changed = false;
+                        core_ref.update_channel_state(&cid, |c| {
+                            if c.status == ChannelStatus::Finalizing {
+                                c.finalize_progress = Some(clamped);
+                                c.status_detail =
+                                    Some(format!("Đang đóng gói MP4... ({}%)", clamped));
+                                changed = true;
+                            }
+                        });
+                        if changed {
+                            core_ref.emit_state(&app_handle);
+                        }
+                    });
+                    cb
+                });
+
+                match core
                     .finalize_session_dir_and_record(
                         app.as_ref(),
                         &ffmpeg,
@@ -1100,9 +2530,22 @@ impl AppCore {
                         dur_secs,
                         bytes_before,
                         Utc::now().to_rfc3339(),
+                        progress_cb,
                     )
                     .await
                 {
+                    Ok(created_entries) => {
+                        if let Some(ref a) = app {
+                            for rec in created_entries {
+                                crate::cloud_sync::maybe_trigger_post_recording_pipeline(
+                                    Arc::clone(&core),
+                                    a.clone(),
+                                    rec,
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
                     crate::activity_log::record(
                         crate::activity_log::ActivityLogInput::new(
                             crate::activity_log::LogLevel::Error,
@@ -1122,8 +2565,10 @@ impl AppCore {
                         )),
                     );
                     finalize_err_msg = Some(err);
+                    }
                 }
             } else {
+                let _ = promote_orphaned_tmp_segments(&session.session_dir);
                 let (_, _, seg_count) = get_session_metrics(&session.session_dir);
                 if seg_count == 0 && bytes_before == 0 {
                     let _ = tokio::fs::remove_dir_all(&session.session_dir).await;
@@ -1167,19 +2612,52 @@ impl AppCore {
                 None => target_detail,
             };
 
+            let override_post = {
+                let mut pending = core.pending_post_finalize_status.lock().await;
+                pending.remove(&channel_id_owned)
+            };
+
             let mut transitioned = false;
             core.update_channel_state(&channel_id_owned, |ch| {
                 if ch.status == ChannelStatus::Finalizing {
-                    ch.status = target_status;
-                    ch.status_detail = final_detail;
+                    if !ch.enabled {
+                        ch.status = ChannelStatus::Idle;
+                        ch.status_detail = final_detail;
+                    } else if let Some((ov_status, ov_detail)) = override_post {
+                        ch.status = ov_status;
+                        ch.status_detail = ov_detail.or(final_detail);
+                    } else {
+                        ch.status = target_status;
+                        ch.status_detail = final_detail;
+                    }
                     ch.recorded_bytes = 0;
                     ch.recorded_duration_secs = 0;
                     ch.resolved_resolution = None;
+                    ch.finalize_progress = None;
                     transitioned = true;
                 }
             });
 
             if transitioned {
+                // Wake channels waiting for a free recording slot immediately now that this slot opened.
+                let waiting_ids: Vec<String> = {
+                    let map = core.channels.read_unpoisoned();
+                    map.values()
+                        .filter(|c| {
+                            c.enabled
+                                && c.status == ChannelStatus::Monitoring
+                                && c.status_detail
+                                    .as_deref()
+                                    .is_some_and(|d| d.contains("chờ slot quay trống"))
+                        })
+                        .map(|c| c.id.clone())
+                        .collect()
+                };
+                if !waiting_ids.is_empty() {
+                    core.schedule_immediate_polls(&waiting_ids).await;
+                } else {
+                    core.wake_notify.notify_one();
+                }
                 if let Some(ref a) = app {
                     core.emit_state(a);
                 }
@@ -1187,34 +2665,47 @@ impl AppCore {
         });
     }
 
-    fn build_unique_recording_output_path(
+    fn build_unique_recording_output_path_avoiding(
         save_dir: &str,
+        preset: FolderLayoutPreset,
+        template: &str,
         meta: &SessionRecoveryMeta,
+        active_write_paths: &HashSet<String>,
     ) -> PathBuf {
         let parsed_started = DateTime::parse_from_rfc3339(&meta.started_at)
             .map(|dt| dt.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now());
         let local_started: DateTime<Local> = parsed_started.with_timezone(&Local);
-        let ts = local_started.format("%Y-%m-%d_%H-%M-%S").to_string();
-        let folder_source = if meta.channel_name.trim().is_empty() {
-            &meta.streamer_slug
-        } else {
-            &meta.channel_name
+        let tpl_ctx = crate::filename_template::FilenameTemplateContext {
+            platform: meta.platform,
+            channel_name: &meta.channel_name,
+            streamer_slug: &meta.streamer_slug,
+            title: meta.stream_title.as_deref(),
+            part_number: meta.part_number,
+            resolution: meta.resolved_resolution.as_deref(),
+            started_at_local: local_started,
         };
-        let folder_name = sanitize_filename_segment(folder_source);
-        let out_dir = PathBuf::from(save_dir)
-            .join(meta.platform.as_str())
-            .join(&folder_name);
+        let out_dir = crate::filename_template::build_output_dir(save_dir, preset, &tpl_ctx);
 
-        let base_stem = format!("{}_p{}", ts, meta.part_number);
+        let is_free = |cand: &PathBuf| -> bool {
+            let mkv = cand.with_extension("mkv");
+            !cand.exists()
+                && !mkv.exists()
+                && !active_write_paths
+                    .contains(&crate::library_sync::normalize_path_key(cand))
+                && !active_write_paths
+                    .contains(&crate::library_sync::normalize_path_key(&mkv))
+        };
+
+        let base_stem = crate::filename_template::render_filename_stem(template, &tpl_ctx);
         let candidate = out_dir.join(format!("{}.mp4", base_stem));
-        if !candidate.exists() && !candidate.with_extension("mkv").exists() {
+        if is_free(&candidate) {
             return candidate;
         }
 
         for idx in 2..=999u32 {
             let next_candidate = out_dir.join(format!("{}_r{}.mp4", base_stem, idx));
-            if !next_candidate.exists() && !next_candidate.with_extension("mkv").exists() {
+            if is_free(&next_candidate) {
                 return next_candidate;
             }
         }
@@ -1233,13 +2724,24 @@ impl AppCore {
         dur_secs_hint: u64,
         bytes_hint: u64,
         ended_at_iso: String,
+        on_progress: Option<crate::recorder::FinalizeProgressCallback>,
     ) -> Result<Vec<RecordingEntry>, String> {
         let started_inst = std::time::Instant::now();
-        let out_path = Self::build_unique_recording_output_path(save_dir, meta);
-        let mkv_fallback = out_path.with_extension("mkv");
-        let mut write_guard = ActiveWriteGuard::new(
+        let (preset, template) = {
+            let s = self.settings.read_unpoisoned();
+            (s.folder_layout_preset, s.filename_template.clone())
+        };
+        let (out_path, mut write_guard) = ActiveWriteGuard::reserve_unique(
             Arc::clone(&self.active_write_paths),
-            &[&out_path, &mkv_fallback],
+            |active| {
+                Self::build_unique_recording_output_path_avoiding(
+                    save_dir,
+                    preset,
+                    &template,
+                    meta,
+                    active,
+                )
+            },
         );
 
         crate::activity_log::record(
@@ -1257,9 +2759,15 @@ impl AppCore {
             .session(meta.session_id.clone()),
         );
 
-        let final_items =
-            finalize_session_to_mp4_with_guard(ffmpeg, session_dir, &out_path, Some(&mut write_guard))
-                .await?;
+        let final_items = finalize_session_to_mp4_with_progress_from(
+            ffmpeg,
+            session_dir,
+            &out_path,
+            Some(&mut write_guard),
+            on_progress,
+            Some(meta.min_segment_num),
+        )
+        .await?;
         if final_items.is_empty() {
             crate::activity_log::record(
                 crate::activity_log::ActivityLogInput::new(
@@ -1277,7 +2785,6 @@ impl AppCore {
         }
 
         let mut inserted = Vec::with_capacity(final_items.len());
-        let multi = final_items.len() > 1;
         for (idx, item) in final_items.into_iter().enumerate() {
             let final_path = item.path;
             let final_size = if item.file_size_bytes > 0 {
@@ -1292,12 +2799,10 @@ impl AppCore {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "recording.mp4".to_string());
 
+            // Use ffprobe's real duration directly when available so short 1-3s clips
+            // are not inflated to coarse 4s segment multiples.
             let duration_secs = if item.duration_secs > 0 {
-                if !multi && dur_secs_hint > 0 {
-                    item.duration_secs.max(dur_secs_hint)
-                } else {
-                    item.duration_secs
-                }
+                item.duration_secs
             } else {
                 dur_secs_hint.max(1)
             };
@@ -1321,9 +2826,17 @@ impl AppCore {
                 ended_at: ended_at_iso.clone(),
                 is_edited: false,
                 is_external: false,
+                is_pinned: false,
+                stream_title: meta.stream_title.clone(),
+                peak_viewers: meta.peak_viewers,
+                cloud_synced_at: None,
+                cloud_remote_path: None,
             };
 
             self.db.insert_recording(&entry)?;
+            let _ = self
+                .db
+                .link_session_bookmarks_to_recording(&meta.session_id, &entry.id);
             {
                 let app_data_dir = self.app_data_dir.clone();
                 let ffmpeg_clone = ffmpeg.to_path_buf();
@@ -1383,6 +2896,32 @@ impl AppCore {
             .session(meta.session_id.clone())
             .duration_ms(started_inst.elapsed().as_millis() as i64),
         );
+
+        if meta.channel_id != "recovered" && !inserted.is_empty() {
+            if let Some(a) = app {
+                if let Some(core_state) = a.try_state::<Arc<AppCore>>() {
+                    let total_dur: u64 = inserted.iter().map(|r| r.duration_secs).sum();
+                    dispatch_notification(
+                        core_state.inner().clone(),
+                        NotificationPayload {
+                            kind: NotificationEventKind::RecordingFinished,
+                            channel_id: Some(meta.channel_id.clone()),
+                            channel_name: meta.channel_name.clone(),
+                            platform: Some(meta.platform),
+                            is_adult: meta.platform.is_adult(),
+                            headline: format!("Hoàn tất ghi hình Part #{}", meta.part_number),
+                            body: file_names,
+                            stream_title: meta.stream_title.clone(),
+                            resolution: inserted.first().and_then(|r| r.resolution.clone()),
+                            duration_secs: Some(total_dur),
+                            file_size_bytes: Some(total_out_bytes),
+                            snapshot_path: None,
+                            actions: NotificationActionMode::None,
+                        },
+                    );
+                }
+            }
+        }
 
         Ok(inserted)
     }
@@ -1454,6 +2993,8 @@ impl AppCore {
                 }
             }
 
+            // Rescue any non-empty seg_00000.ts.tmp BEFORE deciding whether the orphan dir is empty.
+            let _ = promote_orphaned_tmp_segments(&session_dir);
             let (bytes_before, est_dur, seg_count) = get_session_metrics(&session_dir);
             if seg_count == 0 || bytes_before == 0 {
                 let _ = tokio::fs::remove_dir_all(&session_dir).await;
@@ -1473,6 +3014,9 @@ impl AppCore {
                 part_number: 1,
                 started_at: earliest_utc.to_rfc3339(),
                 resolved_resolution: None,
+                stream_title: None,
+                peak_viewers: None,
+                min_segment_num: 0,
             });
 
             // Refresh channel display name if channel still exists in DB/memory
@@ -1498,11 +3042,23 @@ impl AppCore {
                     dur_secs,
                     bytes_before,
                     latest_utc.to_rfc3339(),
+                    None,
                 )
                 .await
             {
                 Ok(entries) if !entries.is_empty() => {
                     recovered_count += entries.len();
+                    if let Some(a) = app {
+                        if let Some(core_state) = a.try_state::<Arc<AppCore>>() {
+                            for rec in &entries {
+                                crate::cloud_sync::maybe_trigger_post_recording_pipeline(
+                                    core_state.inner().clone(),
+                                    a.clone(),
+                                    rec.clone(),
+                                );
+                            }
+                        }
+                    }
                     crate::activity_log::record(
                         crate::activity_log::ActivityLogInput::new(
                             crate::activity_log::LogLevel::Info,
@@ -1567,6 +3123,7 @@ impl AppCore {
             active_session_ids.extend(starting.iter().cloned());
         }
         let export_active = self.editor_export_queue.has_active_work().await;
+        let analysis_active = self.editor_analysis_semaphore.available_permits() < 2;
         let mem_channel_ids: HashSet<String> = {
             let map = self.channels.read_unpoisoned();
             map.keys().cloned().collect()
@@ -1580,6 +3137,7 @@ impl AppCore {
             app_data_dir: self.app_data_dir.clone(),
             active_session_ids,
             export_active,
+            analysis_active,
             valid_recording_ids,
             valid_channel_ids,
             locked_thumb_ids,
@@ -1695,6 +3253,8 @@ impl AppCore {
         let count = drained.len();
         if !drained.is_empty() {
             futures_util::future::join_all(drained.into_iter().map(|mut session| async move {
+                // Cancel HLS relays first so FFmpeg stdin 'q' is not blocked on HTTP read timeout.
+                self.cancel_hls_relays(&session.relay_tokens);
                 if let Some(child) = session.child.take() {
                     graceful_stop_session_processes(
                         child,
@@ -1709,8 +3269,8 @@ impl AppCore {
             }))
             .await;
         }
-        // Wait briefly for any in-flight spawns or finalizations to finish cleanly
-        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // Wait for any in-flight spawns or finalizations to finish cleanly (matches exit budget)
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
         while std::time::Instant::now() < wait_deadline {
             let starting_empty = self.starting_channels.lock().await.is_empty();
             let finalizing_empty = self.finalizing_sessions.lock().await.is_empty();
@@ -1727,6 +3287,34 @@ impl AppCore {
         }
     }
 
+    pub async fn shutdown_everything(&self) {
+        self.is_shutting_down
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.editor_export_queue.cancel_all().await;
+        {
+            let map = self.editor_analysis_cancels.lock().await;
+            for (_, tx) in map.values() {
+                let _ = tx.send(true);
+            }
+        }
+        let (_, _) = tokio::join!(
+            self.cloud_upload_queue.cancel_all_and_wait(3_500),
+            self.vod_download_queue.cancel_all_and_wait(3_500),
+        );
+        self.shutdown_all_recordings().await;
+        let export_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < export_deadline {
+            let export_idle = !self.editor_export_queue.has_active_work().await;
+            let analysis_idle = self.editor_analysis_cancels.lock().await.is_empty();
+            if export_idle && analysis_idle {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        crate::activity_log::flush_and_shutdown();
+        self.db.checkpoint_wal();
+    }
+
     pub fn update_channel_state<F>(&self, channel_id: &str, f: F)
     where
         F: FnOnce(&mut Channel),
@@ -1741,7 +3329,9 @@ impl AppCore {
             }
         };
         if let Some(ch) = updated {
-            if let Err(e) = self.db.upsert_channel(&ch) {
+            // Use UPDATE-only so a concurrent background state update can NEVER resurrect
+            // a channel that was just deleted by the user.
+            if let Err(e) = self.db.update_channel_existing(&ch) {
                 crate::logger::error(&format!(
                     "Failed to persist channel state for {}: {}",
                     channel_id, e
@@ -1862,24 +3452,23 @@ impl AppCore {
 
 pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        // Wait briefly for startup orphan recovery so new recordings never race it
+        // Register notified future BEFORE checking flag to prevent lost-wakeup race.
+        let notified = core.recovery_done.notified();
+        tokio::pin!(notified);
         if !core
             .recovery_completed
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(15),
-                core.recovery_done.notified(),
-            )
-            .await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(15), notified).await;
         }
-        let mut tick_counter: u64 = 0;
+        let mut last_disk_check_at = std::time::Instant::now();
+        let mut last_folder_check_at = std::time::Instant::now();
+        let mut last_library_sync_at = std::time::Instant::now();
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
                 _ = core.wake_notify.notified() => {}
             }
-            tick_counter = tick_counter.wrapping_add(1);
 
             // 1. Check active sessions: process exit, stall watchdog, real-time relay 403/404 & live metrics
             const RECORDING_STALL_TIMEOUT_SECS: i64 = 40;
@@ -1895,6 +3484,7 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                 tokio::process::Child,
                 Option<tokio::process::ChildStdin>,
                 Option<tokio::process::Child>,
+                Vec<String>,
                 Option<String>,
             );
             let mut stalled_sessions: Vec<StalledSessionItem> = Vec::new();
@@ -1927,7 +3517,23 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                     .collect()
             };
             let mut due_screenshots: Vec<String> = Vec::new();
+            let mut due_splits: Vec<(String, String, PathBuf, u32, u32, u32, DateTime<Utc>, Option<String>, Option<String>, Option<u64>)> = Vec::new();
             let now = Utc::now();
+
+            let (global_split_mins, global_split_mb) = {
+                let s = core.settings.read_unpoisoned();
+                (s.auto_split_max_minutes, s.auto_split_max_mb)
+            };
+            let channel_split_prefs: HashMap<String, (u64, u64)> = {
+                let map = core.channels.read_unpoisoned();
+                map.iter()
+                    .map(|(id, ch)| {
+                        let mins = ch.auto_split_max_minutes_override.unwrap_or(global_split_mins);
+                        let mb = ch.auto_split_max_mb_override.unwrap_or(global_split_mb);
+                        (id.clone(), (mins, mb))
+                    })
+                    .collect()
+            };
 
             let session_snapshots: Vec<(String, PathBuf, SessionMetricsTracker)> = {
                 let sessions = core.sessions.lock().await;
@@ -1971,9 +3577,11 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                         }
                         None => (sess.last_recorded_bytes, 0, 0, sess.last_progress_bytes),
                     };
-                    if bytes > sess.last_recorded_bytes || progress_bytes > sess.last_progress_bytes
-                    {
-                        sess.last_recorded_bytes = sess.last_recorded_bytes.max(bytes);
+                    // Only reset zero-byte exit counter and grace deadline when an ACTUAL completed
+                    // `.ts` segment grows (`bytes > last_recorded_bytes`). Growth in `.ts.tmp`
+                    // only feeds the stall watchdog so failing <4s loops cannot spin forever.
+                    if bytes > sess.last_recorded_bytes {
+                        sess.last_recorded_bytes = bytes;
                         sess.last_progress_bytes = sess.last_progress_bytes.max(progress_bytes);
                         sess.last_progress_at = now;
                         sess.consecutive_zero_byte_exits = 0;
@@ -1981,7 +3589,25 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                         sess.grace_deadline = None;
                         sess.grace_reason = None;
                         sess.grace_target_status = None;
+                        sess.feeder_exited_at = None;
+                    } else if progress_bytes > sess.last_progress_bytes {
+                        sess.last_progress_bytes = progress_bytes;
+                        sess.last_progress_at = now;
+                        sess.feeder_exited_at = None;
                     }
+                    // Poll yt-dlp feeder exit so grandchild processes holding stdout open cannot stall 40-65s.
+                    let feeder_dead_and_idle = if let Some(ref mut feeder) = sess.feeder_child {
+                        match feeder.try_wait() {
+                            Ok(Some(_)) => {
+                                let exited_at = *sess.feeder_exited_at.get_or_insert(now);
+                                (now - exited_at).num_seconds() >= 6
+                                    && (now - sess.last_progress_at).num_seconds() >= 6
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    };
                     if bytes > 0 && !sess.part_committed {
                         sess.part_committed = true;
                         committed_parts.push((cid.clone(), sess.part_number));
@@ -2028,19 +3654,47 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                                 }
                             }
                             Ok(None) => {
-                                // Still running — check if FFmpeg stalled with zero new bytes
+                                // Still running — check if FFmpeg stalled with zero new bytes,
+                                // or hit an expired HLS decryption key (e.g. HTTP 403 key).
+                                let elapsed_stall = (now - sess.last_progress_at).num_seconds();
+                                let has_key_403 = elapsed_stall >= 10
+                                    && sess
+                                        .recent_stderr
+                                        .lock()
+                                        .ok()
+                                        .map(|lines| {
+                                            lines.iter().rev().take(20).any(|l| {
+                                                let lower = l.to_ascii_lowercase();
+                                                lower.contains("unable to open key file")
+                                                    && (lower.contains("403")
+                                                        || lower.contains("forbidden"))
+                                            })
+                                        })
+                                        .unwrap_or(false);
                                 let stall_limit = if sess.last_progress_bytes == 0 {
                                     RECORDING_INITIAL_STALL_TIMEOUT_SECS
                                 } else {
                                     RECORDING_STALL_TIMEOUT_SECS
                                 };
                                 if !sess.stop_requested_by_user
-                                    && (now - sess.last_progress_at).num_seconds() >= stall_limit
+                                    && (has_key_403 || feeder_dead_and_idle || elapsed_stall >= stall_limit)
                                 {
-                                    let ff_err = summarize_session_stderr(
-                                        &sess.recent_stderr,
-                                        &sess.feeder_stderr,
-                                    );
+                                    let ff_err = if has_key_403 {
+                                        Some(
+                                            "Key mã hóa HLS hết hạn (403) — đang lấy key mới..."
+                                                .to_string(),
+                                        )
+                                    } else if feeder_dead_and_idle {
+                                        Some(
+                                            "Tiến trình yt-dlp pipe đã thoát — đang nối lại..."
+                                                .to_string(),
+                                        )
+                                    } else {
+                                        summarize_session_stderr(
+                                            &sess.recent_stderr,
+                                            &sess.feeder_stderr,
+                                        )
+                                    };
                                     if bytes == 0 {
                                         sess.consecutive_zero_byte_exits =
                                             sess.consecutive_zero_byte_exits.saturating_add(1);
@@ -2057,6 +3711,8 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                                     } else if let Some(hung_child) = sess.child.take() {
                                         let hung_stdin = sess.stdin.take();
                                         let hung_feeder = sess.feeder_child.take();
+                                        let relay_tokens = sess.relay_tokens.clone();
+                                        sess.stop_in_flight = true;
                                         if sess.grace_deadline.is_none() {
                                             sess.grace_deadline =
                                                 Some(now + Duration::seconds(grace_secs as i64));
@@ -2070,11 +3726,41 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                                             hung_child,
                                             hung_stdin,
                                             hung_feeder,
+                                            relay_tokens,
                                             ff_err,
                                         ));
                                     }
                                 } else if !sess.stop_requested_by_user {
-                                    // Real-time HLS relay 403/404 signal -> fast room-status check (~3-4s)
+                                    // Stripchat #EXT-X-MOUFLON detected by HLS relay -> switch to YtDlpPipe promptly
+                                    if sess.transport == RecordingTransport::HlsRelay
+                                        && core.any_relay_mouflon_protected(&sess.relay_tokens)
+                                    {
+                                        if let Some(hung_child) = sess.child.take() {
+                                            let hung_stdin = sess.stdin.take();
+                                            let hung_feeder = sess.feeder_child.take();
+                                            let relay_tokens = sess.relay_tokens.clone();
+                                            sess.stop_in_flight = true;
+                                            if sess.grace_deadline.is_none() {
+                                                sess.grace_deadline = Some(
+                                                    now + Duration::seconds(grace_secs as i64),
+                                                );
+                                            }
+                                            sess.grace_reason = Some(
+                                                "Luồng Stripchat có mã hóa Mouflon — chuyển sang yt-dlp pipe"
+                                                    .to_string(),
+                                            );
+                                            stalled_sessions.push((
+                                                cid.clone(),
+                                                sess.session_id.clone(),
+                                                hung_child,
+                                                hung_stdin,
+                                                hung_feeder,
+                                                relay_tokens,
+                                                Some("EXT-X-MOUFLON".to_string()),
+                                            ));
+                                        }
+                                    } else {
+                                    // Real-time HLS relay 403/404/401/406/451 signal -> fast room-status check (~3-4s)
                                     let denied_count = core.max_relay_playlist_denied(&sess.relay_tokens);
                                     if denied_count >= RELAY_DENIED_TRIGGER_THRESHOLD {
                                         let verify_due = sess
@@ -2086,6 +3772,7 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                                             relay_verify_targets
                                                 .push((cid.clone(), sess.session_id.clone()));
                                         }
+                                    }
                                     }
 
                                     if let Some(&(ss_enabled, ss_interval)) =
@@ -2113,6 +3800,38 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                                             if is_due {
                                                 sess.last_screenshot_attempt_at = Some(now);
                                                 due_screenshots.push(cid.clone());
+                                            }
+                                        }
+                                    }
+
+                                    // Zero-drop Auto-Split rollover check (uses O(1) incremental metrics — zero sync fs inside sessions lock)
+                                    if !sess.split_in_flight {
+                                        if let Some(&(max_mins, max_mb)) = channel_split_prefs.get(cid) {
+                                            if max_mins > 0 || max_mb > 0 {
+                                                let part_dur_secs = (now - sess.split_started_at).num_seconds().max(0) as u64;
+                                                let dur_hit = max_mins > 0 && part_dur_secs >= max_mins.saturating_mul(60);
+                                                let mb_hit = max_mb > 0
+                                                    && sess.metrics_tracker.current_part_bytes
+                                                        >= max_mb.saturating_mul(1024 * 1024);
+                                                if dur_hit || mb_hit {
+                                                    if let Some(highest) = sess.metrics_tracker.highest_seg_num {
+                                                        if highest > sess.split_start_seg.saturating_add(1) {
+                                                            sess.split_in_flight = true;
+                                                            due_splits.push((
+                                                                cid.clone(),
+                                                                sess.session_id.clone(),
+                                                                sess.session_dir.clone(),
+                                                                sess.part_number,
+                                                                sess.split_start_seg,
+                                                                highest,
+                                                                sess.split_started_at,
+                                                                sess.resolved_resolution.clone(),
+                                                                sess.stream_title.clone(),
+                                                                sess.peak_viewers,
+                                                            ));
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -2165,6 +3884,28 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                     let _ = core_cloned
                         .trigger_channel_screenshot(&app_cloned, &cid, false)
                         .await;
+                });
+            }
+
+            for (cid, active_sid, session_dir, part_num, start_seg, cut_end, part_started_at, res_label, stream_title, peak_viewers) in due_splits {
+                let core_cloned = Arc::clone(&core);
+                let app_cloned = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    run_auto_split_rollover(
+                        core_cloned,
+                        app_cloned,
+                        cid,
+                        active_sid,
+                        session_dir,
+                        part_num,
+                        start_seg,
+                        cut_end,
+                        part_started_at,
+                        res_label,
+                        stream_title,
+                        peak_viewers,
+                    )
+                    .await;
                 });
             }
 
@@ -2223,7 +3964,7 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                     (
                         ChannelStatus::RateLimited,
                         format!(
-                            "CDN từ chối 403 (đã thử pipe & relay — kiểm tra Proxy 18+/WARP, thử lại sau {}s)",
+                            "CDN từ chối 403 (đã thử pipe & relay — kiểm tra Proxy/WARP, thử lại sau {}s)",
                             backoff_secs
                         ),
                     )
@@ -2260,12 +4001,39 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                     .exit_code_opt(exit_code)
                     .details_opt(ff_err),
                 );
+                dispatch_notification(
+                    Arc::clone(&core),
+                    NotificationPayload {
+                        kind: NotificationEventKind::Error,
+                        channel_id: Some(cid.clone()),
+                        channel_name: ch_meta
+                            .as_ref()
+                            .map(|m| m.0.clone())
+                            .unwrap_or_else(|| "Kênh".to_string()),
+                        platform: ch_meta.as_ref().map(|m| Platform::from_str_lossy(&m.1)),
+                        is_adult: ch_meta
+                            .as_ref()
+                            .map(|m| Platform::from_str_lossy(&m.1).is_adult())
+                            .unwrap_or(false),
+                        headline: format!("Lỗi ghi hình nghiêm trọng (lần #{})", fail_count),
+                        body: detail.clone(),
+                        stream_title: None,
+                        resolution: None,
+                        duration_secs: None,
+                        file_size_bytes: None,
+                        snapshot_path: None,
+                        actions: NotificationActionMode::None,
+                    },
+                );
+
+                core.maybe_self_heal_channel_engine(&app, &cid, fail_count)
+                    .await;
 
                 core.enqueue_finalize_session(Some(app.clone()), &cid, target_status, Some(detail))
                     .await;
             }
 
-            for (cid, sid, hung_child, hung_stdin, hung_feeder, ff_err) in stalled_sessions {
+            for (cid, sid, hung_child, hung_stdin, hung_feeder, relay_tokens, ff_err) in stalled_sessions {
                 let deadline = now + Duration::seconds(grace_secs as i64);
                 let detail = ff_err
                     .as_ref()
@@ -2288,7 +4056,7 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                         ch_meta.as_ref().map(|m| m.0.clone()),
                         ch_meta.as_ref().map(|m| m.1.clone()),
                     )
-                    .session(sid)
+                    .session(sid.clone())
                     .error_code("RECORD_STALL")
                     .details_opt(ff_err),
                 );
@@ -2306,7 +4074,16 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                 }
                 let core_cloned = Arc::clone(&core);
                 tauri::async_runtime::spawn(async move {
+                    core_cloned.cancel_hls_relays(&relay_tokens);
                     graceful_stop_session_processes(hung_child, hung_stdin, hung_feeder).await;
+                    {
+                        let mut sessions = core_cloned.sessions.lock().await;
+                        if let Some(s) = sessions.get_mut(&cid) {
+                            if s.session_id == sid {
+                                s.stop_in_flight = false;
+                            }
+                        }
+                    }
                     core_cloned.schedule_immediate_poll(&cid).await;
                 });
             }
@@ -2369,10 +4146,14 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                                 let prefix = grace_reason
                                     .as_deref()
                                     .unwrap_or("Tạm gián đoạn");
-                                ch.status_detail = Some(format!(
+                                let new_detail = Some(format!(
                                     "{}, chờ nối lại ({:02}:{:02})",
                                     prefix, mins, secs
                                 ));
+                                if ch.status_detail != new_detail {
+                                    ch.status_detail = new_detail;
+                                    changed = true;
+                                }
                             }
                         }
                     }
@@ -2390,13 +4171,17 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
             }
 
             // 2. Disk space guard (~14s while recording) & folder usage refresh (~28s)
-            if tick_counter.is_multiple_of(7) {
+            if last_disk_check_at.elapsed() >= std::time::Duration::from_secs(14) {
+                last_disk_check_at = std::time::Instant::now();
                 let settings = core.settings.read_unpoisoned().clone();
                 let active_ids: Vec<String> = {
                     let lock = core.sessions.lock().await;
                     lock.keys().cloned().collect()
                 };
-                if !active_ids.is_empty() || tick_counter.is_multiple_of(14) {
+                if !active_ids.is_empty()
+                    || last_folder_check_at.elapsed() >= std::time::Duration::from_secs(28)
+                {
+                    last_folder_check_at = std::time::Instant::now();
                     let (free_bytes, total_bytes) = query_disk_space_async(&settings.save_dir).await;
                     let used_bytes = query_save_dir_video_bytes_async(&settings.save_dir).await;
                     {
@@ -2425,6 +4210,28 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                                 ),
                             )
                             .error_code("DISK_FULL"),
+                        );
+                        dispatch_notification(
+                            Arc::clone(&core),
+                            NotificationPayload {
+                                kind: NotificationEventKind::DiskFull,
+                                channel_id: None,
+                                channel_name: String::new(),
+                                platform: None,
+                                is_adult: false,
+                                headline: "Cảnh báo: Ổ đĩa gần đầy!".to_string(),
+                                body: format!(
+                                    "Ổ đĩa còn dưới {} GB — đã tự động dừng an toàn {} kênh đang quay.",
+                                    settings.min_free_disk_gb,
+                                    active_ids.len()
+                                ),
+                                stream_title: None,
+                                resolution: None,
+                                duration_secs: None,
+                                file_size_bytes: Some(free_bytes),
+                                snapshot_path: None,
+                                actions: NotificationActionMode::None,
+                            },
                         );
                         for cid in active_ids {
                             core.enqueue_finalize_session(
@@ -2484,7 +4291,8 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
             }
 
             // Periodically keep Library synced with files in `save_dir` (~10s) without blocking the 2s monitor loop
-            if tick_counter.is_multiple_of(5) {
+            if last_library_sync_at.elapsed() >= std::time::Duration::from_secs(10) {
+                last_library_sync_at = std::time::Instant::now();
                 if let Ok(_probe_guard) = core.library_sync_lock.try_lock() {
                     drop(_probe_guard);
                     let core_sync = Arc::clone(&core);
@@ -2497,11 +4305,9 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                 }
             }
 
-            // 3. Staggered polling for due channels
+            // 3. Staggered polling for due channels (GraceWait & PendingApproval stay active even when global paused)
             let settings = core.settings.read_unpoisoned().clone();
-            if settings.global_monitoring_paused {
-                continue;
-            }
+            let global_paused = settings.global_monitoring_paused;
 
             let due_channels: Vec<Channel> = {
                 let eligible: Vec<Channel> = {
@@ -2509,20 +4315,29 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                     channels_map
                         .values()
                         .filter(|ch| {
-                            ch.enabled
-                                && matches!(
+                            if !ch.enabled {
+                                return false;
+                            }
+                            if global_paused {
+                                return matches!(
                                     ch.status,
-                                    ChannelStatus::Monitoring
-                                        | ChannelStatus::Private
-                                        | ChannelStatus::PendingApproval
-                                        | ChannelStatus::DeclinedLive
-                                        | ChannelStatus::GraceWait
-                                        | ChannelStatus::RateLimited
-                                        | ChannelStatus::LoginRequired
-                                        | ChannelStatus::GeoBlocked
-                                        | ChannelStatus::StorageFull
-                                        | ChannelStatus::Error
-                                )
+                                    ChannelStatus::GraceWait | ChannelStatus::PendingApproval
+                                );
+                            }
+                            matches!(
+                                ch.status,
+                                ChannelStatus::Monitoring
+                                    | ChannelStatus::Private
+                                    | ChannelStatus::FilteredOut
+                                    | ChannelStatus::PendingApproval
+                                    | ChannelStatus::DeclinedLive
+                                    | ChannelStatus::GraceWait
+                                    | ChannelStatus::RateLimited
+                                    | ChannelStatus::LoginRequired
+                                    | ChannelStatus::GeoBlocked
+                                    | ChannelStatus::StorageFull
+                                    | ChannelStatus::Error
+                            )
                         })
                         .cloned()
                         .collect()
@@ -2537,31 +4352,36 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                     .collect()
             };
 
-            for ch in due_channels {
-                // Pre-schedule next poll with jitter so same channel isn't re-queued on next 2s tick
-                let interval = match ch.status {
-                    ChannelStatus::GraceWait => 12i64,
-                    ChannelStatus::Private => {
-                        let jitter: f64 = rand::thread_rng().gen_range(0.85..1.15);
-                        (17.0 * jitter) as i64
-                    }
-                    ChannelStatus::PendingApproval | ChannelStatus::DeclinedLive => 60i64,
-                    ChannelStatus::RateLimited
-                    | ChannelStatus::LoginRequired
-                    | ChannelStatus::GeoBlocked => 300i64,
-                    ChannelStatus::StorageFull => 180i64,
-                    _ => {
-                        let min_for_platform = ch.platform.min_poll_secs();
-                        let base = settings.poll_interval_secs.max(min_for_platform) as f64;
-                        let jitter: f64 = rand::thread_rng().gen_range(0.85..1.20);
-                        (base * jitter) as i64
-                    }
-                };
-                {
-                    let mut np = core.next_poll_at.lock().await;
-                    np.insert(ch.id.clone(), Utc::now() + Duration::seconds(interval));
+            // Batch-schedule next poll times under a single mutex lock instead of N locks.
+            if !due_channels.is_empty() {
+                let schedule_now = Utc::now();
+                let mut np = core.next_poll_at.lock().await;
+                for ch in &due_channels {
+                    let interval = match ch.status {
+                        ChannelStatus::GraceWait => 12i64,
+                        ChannelStatus::Private => {
+                            let jitter: f64 = rand::thread_rng().gen_range(0.85..1.15);
+                            (17.0 * jitter) as i64
+                        }
+                        ChannelStatus::PendingApproval
+                        | ChannelStatus::DeclinedLive
+                        | ChannelStatus::FilteredOut => 60i64,
+                        ChannelStatus::RateLimited
+                        | ChannelStatus::LoginRequired
+                        | ChannelStatus::GeoBlocked => 300i64,
+                        ChannelStatus::StorageFull => 180i64,
+                        _ => {
+                            let min_for_platform = ch.platform.min_poll_secs();
+                            let base = settings.poll_interval_secs.max(min_for_platform) as f64;
+                            let jitter: f64 = rand::thread_rng().gen_range(0.85..1.20);
+                            (base * jitter) as i64
+                        }
+                    };
+                    np.insert(ch.id.clone(), schedule_now + Duration::seconds(interval));
                 }
+            }
 
+            for ch in due_channels {
                 let core_cloned = Arc::clone(&core);
                 let app_cloned = app.clone();
                 tauri::async_runtime::spawn(async move {
@@ -2570,6 +4390,273 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
             }
         }
     });
+}
+
+async fn run_auto_split_rollover(
+    core: Arc<AppCore>,
+    app: AppHandle,
+    channel_id: String,
+    expected_session_id: String,
+    session_dir: PathBuf,
+    part_number: u32,
+    start_seg: u32,
+    cut_end: u32,
+    part_started_at: DateTime<Utc>,
+    resolved_resolution: Option<String>,
+    stream_title: Option<String>,
+    peak_viewers: Option<u64>,
+) {
+    let settings = core.settings.read_unpoisoned().clone();
+    let Some(ffmpeg) = resolve_ffmpeg_path(&settings, &core.app_data_dir) else {
+        let mut sessions = core.sessions.lock().await;
+        if let Some(s) = sessions.get_mut(&channel_id) {
+            if s.session_id == expected_session_id {
+                s.split_in_flight = false;
+            }
+        }
+        return;
+    };
+
+    let ch_opt = {
+        let map = core.channels.read_unpoisoned();
+        map.get(&channel_id).cloned()
+    };
+    let Some(ch) = ch_opt else {
+        let mut sessions = core.sessions.lock().await;
+        if let Some(s) = sessions.get_mut(&channel_id) {
+            if s.session_id == expected_session_id {
+                s.split_in_flight = false;
+            }
+        }
+        return;
+    };
+
+    let split_sid = format!("{}_split_p{}", expected_session_id, part_number);
+    let staging_dir = PathBuf::from(&settings.save_dir)
+        .join(".tmp_sessions")
+        .join(&split_sid);
+    {
+        let mut fin = core.finalizing_sessions.lock().await;
+        fin.insert(split_sid.clone());
+    }
+
+    let src_dir_clone = session_dir.clone();
+    let staging_clone = staging_dir.clone();
+    let stage_res = tokio::task::spawn_blocking(move || {
+        crate::recorder::stage_segments_for_split(&src_dir_clone, &staging_clone, start_seg, cut_end)
+    })
+    .await;
+
+    let (staged_count, staged_bytes, original_paths) = match stage_res {
+        Ok(Ok(tuple)) if tuple.0 > 0 => tuple,
+        Ok(Ok(_)) => {
+            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            core.finalizing_sessions.lock().await.remove(&split_sid);
+            let mut sessions = core.sessions.lock().await;
+            if let Some(s) = sessions.get_mut(&channel_id) {
+                if s.session_id == expected_session_id {
+                    s.split_in_flight = false;
+                }
+            }
+            return;
+        }
+        Ok(Err(err)) => {
+            crate::logger::warn(&format!("Auto-Split staging failed [{}]: {}", ch.display_name, err));
+            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            core.finalizing_sessions.lock().await.remove(&split_sid);
+            let mut sessions = core.sessions.lock().await;
+            if let Some(s) = sessions.get_mut(&channel_id) {
+                if s.session_id == expected_session_id {
+                    s.split_in_flight = false;
+                }
+            }
+            return;
+        }
+        Err(_) => {
+            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            core.finalizing_sessions.lock().await.remove(&split_sid);
+            let mut sessions = core.sessions.lock().await;
+            if let Some(s) = sessions.get_mut(&channel_id) {
+                if s.session_id == expected_session_id {
+                    s.split_in_flight = false;
+                }
+            }
+            return;
+        }
+    };
+
+    let split_now = Utc::now();
+    let split_meta = SessionRecoveryMeta {
+        session_id: split_sid.clone(),
+        channel_id: ch.id.clone(),
+        channel_name: ch.display_name.clone(),
+        platform: ch.platform,
+        streamer_slug: ch.streamer_slug.clone(),
+        part_number,
+        started_at: part_started_at.to_rfc3339(),
+        resolved_resolution: resolved_resolution.clone(),
+        stream_title: stream_title.clone(),
+        peak_viewers,
+        min_segment_num: start_seg,
+    };
+    let _ = write_session_meta(&staging_dir, &split_meta).await;
+
+    // Advance active session state BEFORE finalizing staging dir so FFmpeg continues uninterrupted.
+    // Abort immediately if the session already stopped/finalized while staging to prevent duplicate MP4s.
+    let next_part_num = part_number.saturating_add(1);
+    let active_meta_opt = {
+        let mut sessions = core.sessions.lock().await;
+        if let Some(sess) = sessions.get_mut(&channel_id) {
+            if sess.session_id == expected_session_id {
+                sess.split_start_seg = cut_end;
+                sess.split_started_at = split_now;
+                sess.part_number = next_part_num;
+                sess.part_committed = true;
+                // Keep monotonic byte totals across Auto-Split so stall watchdog never sees a drop!
+                sess.metrics_tracker.part_start_seg = cut_end;
+                sess.metrics_tracker.current_part_bytes =
+                    sess.metrics_tracker.current_part_bytes.saturating_sub(staged_bytes);
+                sess.metrics_tracker.pruned_bytes =
+                    sess.metrics_tracker.pruned_bytes.saturating_add(staged_bytes);
+                sess.metrics_tracker.settled_bytes =
+                    sess.metrics_tracker.settled_bytes.saturating_sub(staged_bytes);
+                sess.metrics_tracker.settled_count =
+                    sess.metrics_tracker.settled_count.saturating_sub(staged_count as u32);
+                Some(SessionRecoveryMeta {
+                    session_id: sess.session_id.clone(),
+                    channel_id: sess.channel_id.clone(),
+                    channel_name: ch.display_name.clone(),
+                    platform: ch.platform,
+                    streamer_slug: ch.streamer_slug.clone(),
+                    part_number: next_part_num,
+                    started_at: split_now.to_rfc3339(),
+                    resolved_resolution: sess.resolved_resolution.clone(),
+                    stream_title: sess.stream_title.clone(),
+                    peak_viewers: sess.peak_viewers,
+                    min_segment_num: cut_end,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    let Some(updated_active_meta) = active_meta_opt else {
+        // Session ended/changed during staging — abort without finalizing a duplicate MP4.
+        let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+        core.finalizing_sessions.lock().await.remove(&split_sid);
+        return;
+    };
+    // Persist new min_segment_num BEFORE clearing split_in_flight so any subsequent finalize sees it.
+    let _ = write_session_meta(&session_dir, &updated_active_meta).await;
+    {
+        let mut sessions = core.sessions.lock().await;
+        if let Some(sess) = sessions.get_mut(&channel_id) {
+            if sess.session_id == expected_session_id {
+                sess.split_in_flight = false;
+            }
+        }
+    }
+    core.update_channel_state(&channel_id, |c| {
+        if c.active_session_id.as_deref() == Some(expected_session_id.as_str()) {
+            c.current_part = next_part_num;
+            c.status_detail = Some(format!(
+                "Đang ghi hình Part #{} (đã tự chia Part #{})",
+                next_part_num, part_number
+            ));
+        }
+    });
+    core.emit_state(&app);
+
+    let est_dur_secs = (staged_count as u64) * 4;
+    let finalize_res = {
+        let _permit = core.finalize_semaphore.acquire().await;
+        core.finalize_session_dir_and_record(
+            Some(&app),
+            &ffmpeg,
+            &settings.save_dir,
+            &staging_dir,
+            &split_meta,
+            est_dur_secs,
+            staged_bytes,
+            split_now.to_rfc3339(),
+            None,
+        )
+        .await
+    };
+
+    match finalize_res {
+        Ok(entries) => {
+            for rec in &entries {
+                crate::cloud_sync::maybe_trigger_post_recording_pipeline(
+                    Arc::clone(&core),
+                    app.clone(),
+                    rec.clone(),
+                );
+            }
+            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            for orig in original_paths {
+                let _ = tokio::fs::remove_file(orig).await;
+            }
+            crate::activity_log::record(
+                crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Info,
+                    crate::activity_log::LogCategory::Finalize,
+                    "auto_split_part",
+                    format!(
+                        "Tự động chia file Part #{} ({} segment, {:.1} MB) — FFmpeg tiếp tục ghi Part #{}",
+                        part_number,
+                        staged_count,
+                        staged_bytes as f64 / (1024.0 * 1024.0),
+                        next_part_num
+                    ),
+                )
+                .channel(ch.id.clone(), ch.display_name.clone(), ch.platform.as_str())
+                .session(expected_session_id),
+            );
+            dispatch_notification(
+                Arc::clone(&core),
+                NotificationPayload {
+                    kind: NotificationEventKind::AutoSplitPart,
+                    channel_id: Some(ch.id.clone()),
+                    channel_name: ch.display_name.clone(),
+                    platform: Some(ch.platform),
+                    is_adult: ch.platform.is_adult(),
+                    headline: format!("Đã tự chia Part #{} (tiếp tục Part #{})", part_number, next_part_num),
+                    body: format!("Đã cắt liền mạch {} phân đoạn.", staged_count),
+                    stream_title,
+                    resolution: resolved_resolution,
+                    duration_secs: Some(est_dur_secs),
+                    file_size_bytes: Some(staged_bytes),
+                    snapshot_path: None,
+                    actions: NotificationActionMode::None,
+                },
+            );
+            let _ = entries;
+        }
+        Err(err) => {
+            crate::activity_log::record(
+                crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Error,
+                    crate::activity_log::LogCategory::Finalize,
+                    "auto_split_fail",
+                    format!("Đóng gói Auto-Split Part #{} lỗi (đã giữ thư mục tạm để khôi phục): {}", part_number, err),
+                )
+                .channel(ch.id.clone(), ch.display_name.clone(), ch.platform.as_str())
+                .session(split_sid.clone())
+                .error_code("AUTO_SPLIT_FAIL"),
+            );
+        }
+    }
+
+    core.finalizing_sessions.lock().await.remove(&split_sid);
+    let used_after = query_save_dir_video_bytes_async(&settings.save_dir).await;
+    {
+        let mut eng = core.engine_status.write_unpoisoned();
+        eng.save_dir_used_bytes = used_after;
+    }
+    core.emit_state(&app);
 }
 
 async fn verify_active_recording_on_relay_denied(
@@ -2617,6 +4704,8 @@ async fn verify_active_recording_on_relay_denied_inner(
     let effective_proxy = resolve_effective_proxy(&settings, ch.platform);
 
     let check_once = |ch_ref: &Channel| {
+        let core_ref = Arc::clone(core);
+        let app_ref = app.clone();
         let proxy_owned = effective_proxy.clone();
         let force_ipv4 = settings.force_ipv4;
         let ytdlp_path = resolve_ytdlp_path(&settings, &core.app_data_dir);
@@ -2626,31 +4715,36 @@ async fn verify_active_recording_on_relay_denied_inner(
             .resolution_override
             .unwrap_or(settings.default_resolution)
             .max_height();
-        let platform_cfg = settings.platforms.get(&ch_ref.platform).cloned();
         let ch_cloned = ch_ref.clone();
         async move {
             if supports_fast_room_status(ch_cloned.platform) {
-                let fast = check_cam_room_status_fast(
+                if let Ok(_fast_permit) = core_ref.fast_status_semaphore.acquire().await {
+                    let fast = check_cam_room_status_fast(
+                        &ch_cloned,
+                        proxy_owned.as_deref(),
+                        force_ipv4,
+                    )
+                    .await;
+                    if fast != FastRoomStatus::Unknown {
+                        return fast;
+                    }
+                }
+            }
+            let Ok(_probe_permit) = core_ref.probe_semaphore.acquire().await else {
+                return FastRoomStatus::Unknown;
+            };
+            match core_ref
+                .probe_channel_with_smart_cookies(
+                    &app_ref,
+                    ytdlp_path.as_deref(),
+                    streamlink_path.as_deref(),
+                    ffmpeg_path.as_deref(),
                     &ch_cloned,
+                    cap,
                     proxy_owned.as_deref(),
                     force_ipv4,
                 )
-                .await;
-                if fast != FastRoomStatus::Unknown {
-                    return fast;
-                }
-            }
-            match probe_channel_skip_fast_precheck(
-                ytdlp_path.as_deref(),
-                streamlink_path.as_deref(),
-                ffmpeg_path.as_deref(),
-                &ch_cloned,
-                cap,
-                platform_cfg.as_ref(),
-                proxy_owned.as_deref(),
-                force_ipv4,
-            )
-            .await
+                .await
             {
                 ProbeResult::Live(_) => FastRoomStatus::Public,
                 ProbeResult::Offline => FastRoomStatus::Offline,
@@ -2660,11 +4754,15 @@ async fn verify_active_recording_on_relay_denied_inner(
         }
     };
 
-    let bytes_snapshot_1 = {
+    let expected_gen = {
         let sessions = core.sessions.lock().await;
         match sessions.get(channel_id) {
-            Some(s) if s.session_id == expected_session_id && !s.stop_requested_by_user => {
-                s.last_recorded_bytes
+            Some(s)
+                if s.session_id == expected_session_id
+                    && !s.stop_requested_by_user
+                    && s.child.is_some() =>
+            {
+                s.pipeline_generation
             }
             _ => return,
         }
@@ -2679,14 +4777,18 @@ async fn verify_active_recording_on_relay_denied_inner(
             ));
             tokio::time::sleep(std::time::Duration::from_secs(6)).await;
 
-            // Abort if session ended, changed, or resumed writing new bytes during the 6s wait
+            // Abort only if session stopped/changed/reconnected, OR if upstream relay denial counter
+            // reset (meaning live segments genuinely resumed 200 OK). A single final buffered segment
+            // flushing to disk after streamer goes offline must NOT cancel 2/2 confirmation.
             {
                 let sessions = core.sessions.lock().await;
                 match sessions.get(channel_id) {
                     Some(s)
                         if s.session_id == expected_session_id
                             && !s.stop_requested_by_user
-                            && s.last_recorded_bytes == bytes_snapshot_1 => {}
+                            && s.child.is_some()
+                            && s.pipeline_generation == expected_gen
+                            && core.max_relay_playlist_denied(&s.relay_tokens) > 0 => {}
                     _ => return,
                 }
             }
@@ -2710,6 +4812,7 @@ async fn verify_active_recording_on_relay_denied_inner(
                     child: Option<tokio::process::Child>,
                     stdin: Option<tokio::process::ChildStdin>,
                     feeder: Option<tokio::process::Child>,
+                    relay_tokens: Vec<String>,
                 },
             }
 
@@ -2718,7 +4821,9 @@ async fn verify_active_recording_on_relay_denied_inner(
                 match sessions.get_mut(channel_id) {
                     Some(sess)
                         if sess.session_id == expected_session_id
-                            && !sess.stop_requested_by_user =>
+                            && !sess.stop_requested_by_user
+                            && sess.child.is_some()
+                            && sess.pipeline_generation == expected_gen =>
                     {
                         if grace_secs == 0 || sess.last_recorded_bytes == 0 {
                             RelayConfirmAction::FinalizeNow
@@ -2732,11 +4837,14 @@ async fn verify_active_recording_on_relay_denied_inner(
                             let child = sess.child.take();
                             let stdin = sess.stdin.take();
                             let feeder = sess.feeder_child.take();
+                            let relay_tokens = sess.relay_tokens.clone();
+                            sess.stop_in_flight = child.is_some() || feeder.is_some();
                             RelayConfirmAction::EnterGrace {
                                 deadline,
                                 child,
                                 stdin,
                                 feeder,
+                                relay_tokens,
                             }
                         }
                     }
@@ -2768,6 +4876,7 @@ async fn verify_active_recording_on_relay_denied_inner(
                     child,
                     stdin,
                     feeder,
+                    relay_tokens,
                 } => {
                     crate::logger::info(&format!(
                         "Confirmed {:?} [{}] (2/2 checks) — entering GraceWait until {} ({}s)",
@@ -2789,10 +4898,19 @@ async fn verify_active_recording_on_relay_denied_inner(
                     }
                     core.emit_state(app);
 
+                    core.cancel_hls_relays(&relay_tokens);
                     if let Some(child_proc) = child {
                         graceful_stop_session_processes(child_proc, stdin, feeder).await;
                     } else if let Some(mut feeder_proc) = feeder {
                         crate::tools::kill_process_tree(&mut feeder_proc).await;
+                    }
+                    {
+                        let mut sessions = core.sessions.lock().await;
+                        if let Some(s) = sessions.get_mut(channel_id) {
+                            if s.session_id == expected_session_id {
+                                s.stop_in_flight = false;
+                            }
+                        }
                     }
                 }
             }
@@ -2812,12 +4930,14 @@ async fn verify_active_recording_on_relay_denied_inner(
                         let child = sess.child.take();
                         let stdin = sess.stdin.take();
                         let feeder = sess.feeder_child.take();
+                        let relay_tokens = sess.relay_tokens.clone();
+                        sess.stop_in_flight = child.is_some() || feeder.is_some();
                         if sess.grace_deadline.is_none() {
                             sess.grace_deadline =
                                 Some(Utc::now() + Duration::seconds(grace_secs as i64));
                         }
                         sess.grace_reason = Some("CDN hết hạn token — đang làm mới".to_string());
-                        Some((child, stdin, feeder))
+                        Some((child, stdin, feeder, relay_tokens))
                     } else {
                         None
                     }
@@ -2826,7 +4946,7 @@ async fn verify_active_recording_on_relay_denied_inner(
                 }
             };
 
-            if let Some((child_opt, stdin_opt, feeder_opt)) = taken {
+            if let Some((child_opt, stdin_opt, feeder_opt, relay_tokens)) = taken {
                 crate::logger::info(&format!(
                     "HLS relay 403/404 [{}] but room is still Public — refreshing stream URL",
                     ch.display_name
@@ -2845,11 +4965,20 @@ async fn verify_active_recording_on_relay_denied_inner(
                 }
                 core.emit_state(app);
 
-                // Wait for the old FFmpeg/feeder processes to exit cleanly BEFORE starting the new one.
+                // Cancel relays first and wait for old FFmpeg/feeder to exit BEFORE starting the new one.
+                core.cancel_hls_relays(&relay_tokens);
                 if let Some(child) = child_opt {
                     graceful_stop_session_processes(child, stdin_opt, feeder_opt).await;
                 } else if let Some(mut feeder) = feeder_opt {
                     crate::tools::kill_process_tree(&mut feeder).await;
+                }
+                {
+                    let mut sessions = core.sessions.lock().await;
+                    if let Some(s) = sessions.get_mut(channel_id) {
+                        if s.session_id == expected_session_id {
+                            s.stop_in_flight = false;
+                        }
+                    }
                 }
                 core.schedule_immediate_poll(channel_id).await;
             }
@@ -2895,6 +5024,69 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
         channel_id: channel_id.clone(),
     };
 
+    poll_single_channel_inner(Arc::clone(&core), app, channel_id.clone()).await;
+
+    // Prevent zero-cooldown polling storms after slow semaphore/yt-dlp waits:
+    // if next_poll_at already expired while probing, push it forward from NOW.
+    let reschedule_secs = {
+        let map = core.channels.read_unpoisoned();
+        let settings = core.settings.read_unpoisoned();
+        map.get(&channel_id).and_then(|c| {
+            if !c.enabled {
+                return None;
+            }
+            Some(match c.status {
+                ChannelStatus::GraceWait => 12i64,
+                ChannelStatus::Private => {
+                    let jitter: f64 = rand::thread_rng().gen_range(0.85..1.15);
+                    (17.0 * jitter) as i64
+                }
+                                ChannelStatus::PendingApproval
+                | ChannelStatus::DeclinedLive
+                | ChannelStatus::FilteredOut => 60i64,
+                ChannelStatus::RateLimited
+                | ChannelStatus::LoginRequired
+                | ChannelStatus::GeoBlocked => 300i64,
+                ChannelStatus::StorageFull => 180i64,
+                ChannelStatus::Monitoring | ChannelStatus::Error => {
+                    let base = settings
+                        .poll_interval_secs
+                        .max(c.platform.min_poll_secs()) as f64;
+                    let jitter: f64 = rand::thread_rng().gen_range(0.85..1.20);
+                    (base * jitter) as i64
+                }
+                _ => return None,
+            })
+        })
+    };
+    if let Some(secs) = reschedule_secs {
+        let now = Utc::now();
+        let mut np = core.next_poll_at.lock().await;
+        let expired = np.get(&channel_id).map(|t| *t <= now).unwrap_or(true);
+        if expired {
+            np.insert(channel_id, now + Duration::seconds(secs));
+        }
+    }
+}
+
+pub(crate) fn reconcile_stripchat_probe_with_fast_status(
+    platform: Platform,
+    fast_status: Option<&FastRoomStatus>,
+    probe: ProbeResult,
+) -> ProbeResult {
+    if platform == Platform::Stripchat
+        && matches!(fast_status, Some(FastRoomStatus::Public))
+        && matches!(probe, ProbeResult::AwayOrPrivate(_))
+    {
+        return ProbeResult::Error(
+            "Stripchat đang Public nhưng extractor yt-dlp báo nhầm Private (lỗi tương thích yt-dlp / lớp bảo vệ Mouflon của Stripchat)".to_string(),
+        );
+    }
+    probe
+}
+
+async fn poll_single_channel_inner(core: Arc<AppCore>, app: AppHandle, channel_id: String) {
+
     let settings = core.settings.read_unpoisoned().clone();
     let ch = {
         let map = core.channels.read_unpoisoned();
@@ -2913,11 +5105,12 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
         return;
     }
 
-    let was_grace = ch.status == ChannelStatus::GraceWait;
-    let was_private = ch.status == ChannelStatus::Private;
-    let was_pending = ch.status == ChannelStatus::PendingApproval;
-    let was_declined = ch.status == ChannelStatus::DeclinedLive;
-    let was_storage_full = ch.status == ChannelStatus::StorageFull;
+    let orig_status = ch.status;
+    let was_grace = orig_status == ChannelStatus::GraceWait;
+    let was_private = orig_status == ChannelStatus::Private;
+    let was_pending = orig_status == ChannelStatus::PendingApproval;
+    let was_declined = orig_status == ChannelStatus::DeclinedLive;
+    let was_storage_full = orig_status == ChannelStatus::StorageFull;
 
     if was_storage_full {
         if let Some((used_bytes, _)) = core.check_folder_quota_status(&settings).await {
@@ -2947,46 +5140,50 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
     };
 
     if !was_grace && !was_private && !was_pending && !was_declined && !was_storage_full {
-        core.update_channel_state(&channel_id, |c| {
-            c.status = ChannelStatus::Checking;
-            c.status_detail = Some("Đang kiểm tra trạng thái...".to_string());
-        });
-        core.emit_state(&app);
+        // Defer setting `Checking` until after acquiring semaphore permits so queued channels
+        // don't stay stuck showing "Đang kiểm tra..." for minutes on 100-channel sweeps.
     }
 
     let cap = ch
         .resolution_override
         .unwrap_or(settings.default_resolution)
         .max_height();
-    let platform_cfg = settings.platforms.get(&ch.platform).cloned();
     let effective_proxy = resolve_effective_proxy(&settings, ch.platform);
 
     // Fast (~300ms) cam pre-check BEFORE acquiring heavy yt-dlp `probe_semaphore`
     // so 40 offline/private cam rooms resolve quickly without queuing behind yt-dlp processes.
     let pref = ch.engine_override.unwrap_or(EnginePreference::Auto);
+    let mut fast_status: Option<FastRoomStatus> = None;
     let fast_early_result = if matches!(pref, EnginePreference::Auto | EnginePreference::YtDlp)
         && supports_fast_room_status(ch.platform)
     {
         let Ok(_fast_permit) = core.fast_status_semaphore.acquire().await else {
             return;
         };
-        match check_cam_room_status_fast(&ch, effective_proxy.as_deref(), settings.force_ipv4).await
-        {
+        let status =
+            check_cam_room_status_fast(&ch, effective_proxy.as_deref(), settings.force_ipv4).await;
+        let early = match &status {
             FastRoomStatus::Offline => Some(ProbeResult::Offline),
-            FastRoomStatus::Private(reason) => Some(ProbeResult::AwayOrPrivate(reason)),
+            FastRoomStatus::Private(reason) => Some(ProbeResult::AwayOrPrivate(reason.clone())),
             FastRoomStatus::Public | FastRoomStatus::Unknown => None,
-        }
+        };
+        fast_status = Some(status);
+        early
     } else {
         None
     };
 
     let probe = if let Some(early) = fast_early_result {
         early
+    } else if core
+        .tools_update_in_progress
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return;
     } else {
-        let Ok(_global_permit) = core.probe_semaphore.acquire().await else {
-            return;
-        };
-        // Channels in GraceWait get priority (bypass per-platform offline queue) so reconnect is fast
+        // INVERTED lock order: acquire per-platform semaphore FIRST, then global probe semaphore
+        // so 8 slow channels on 1 platform can NEVER starve the other 17 platforms!
+        // GraceWait reconnects bypass per-platform queue and use a dedicated priority semaphore.
         let _plat_permit = if was_grace {
             None
         } else {
@@ -3002,18 +5199,39 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
             };
             Some(permit)
         };
+        let _global_permit = if was_grace {
+            match core.priority_probe_semaphore.acquire().await {
+                Ok(p) => p,
+                Err(_) => return,
+            }
+        } else {
+            match core.probe_semaphore.acquire().await {
+                Ok(p) => p,
+                Err(_) => return,
+            }
+        };
 
-        probe_channel_skip_fast_precheck(
-            ytdlp_path.as_deref(),
-            streamlink_path.as_deref(),
-            Some(&ffmpeg_path),
-            &ch,
-            cap,
-            platform_cfg.as_ref(),
-            effective_proxy.as_deref(),
-            settings.force_ipv4,
-        )
-        .await
+        if !was_grace && !was_private && !was_pending && !was_declined && !was_storage_full {
+            core.update_channel_runtime_only(&channel_id, |c| {
+                c.status = ChannelStatus::Checking;
+                c.status_detail = Some("Đang kiểm tra trạng thái...".to_string());
+            });
+            core.emit_state_throttled();
+        }
+
+        let raw_probe = core
+            .probe_channel_with_smart_cookies(
+                &app,
+                ytdlp_path.as_deref(),
+                streamlink_path.as_deref(),
+                Some(&ffmpeg_path),
+                &ch,
+                cap,
+                effective_proxy.as_deref(),
+                settings.force_ipv4,
+            )
+            .await;
+        reconcile_stripchat_probe_with_fast_status(ch.platform, fast_status.as_ref(), raw_probe)
     };
     let now_str = Utc::now().to_rfc3339();
 
@@ -3034,6 +5252,11 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
         return;
     }
 
+    let is_grace_now = current_ch.status == ChannelStatus::GraceWait;
+    if was_grace != is_grace_now {
+        // Session lifecycle changed while we were awaiting the probe; discard stale result.
+        return;
+    }
     let is_pending_now = current_ch.status == ChannelStatus::PendingApproval;
     let is_declined_now = current_ch.status == ChannelStatus::DeclinedLive;
 
@@ -3054,17 +5277,27 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                     return;
                 }
 
-                // Reconnect into SAME session directory; if 0 bytes recorded so far (or repeated relay failures), switch transport automatically!
+                // Reconnect into SAME session directory; skip while old FFmpeg is still stopping
+                // so two FFmpeg processes never write into the same `session_dir` concurrently.
                 let session_info_opt = {
                     let lock = core.sessions.lock().await;
-                    lock.get(&channel_id).map(|s| {
-                        (
+                    lock.get(&channel_id).and_then(|s| {
+                        if s.stop_in_flight {
+                            return None;
+                        }
+                        let mouflon = core.any_relay_mouflon_protected(&s.relay_tokens)
+                            || s.grace_reason
+                                .as_deref()
+                                .map(|r| r.to_ascii_lowercase().contains("mouflon"))
+                                .unwrap_or(false);
+                        Some((
                             s.session_id.clone(),
                             s.session_dir.clone(),
                             s.transport,
                             s.last_recorded_bytes,
                             s.consecutive_zero_byte_exits,
-                        )
+                            mouflon,
+                        ))
                     })
                 };
                 if let Some((
@@ -3073,9 +5306,23 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                     prev_transport,
                     prev_bytes,
                     zero_byte_exits,
+                    mouflon_flagged,
                 )) = session_info_opt
                 {
-                    let forced_transport = if prev_bytes == 0 || (prev_transport == RecordingTransport::HlsRelay && zero_byte_exits >= 2) {
+                    let forced_transport = if mouflon_flagged
+                        && ytdlp_path.is_some()
+                        && current_ch.platform != Platform::DirectStream
+                        && current_ch.engine_override != Some(EnginePreference::DirectFfmpeg)
+                        && current_ch.engine_override != Some(EnginePreference::Streamlink)
+                    {
+                        crate::logger::warn(&format!(
+                            "Switching transport [{}] {:?} -> YtDlpPipe due to Stripchat #EXT-X-MOUFLON",
+                            current_ch.display_name, prev_transport
+                        ));
+                        Some(RecordingTransport::YtDlpPipe)
+                    } else if prev_bytes == 0
+                        || (prev_transport == RecordingTransport::HlsRelay && zero_byte_exits >= 1)
+                    {
                         match prev_transport {
                             RecordingTransport::YtDlpPipe => {
                                 crate::logger::warn(&format!(
@@ -3092,7 +5339,22 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                                 if ytdlp_path.is_some()
                                     && stream.audio_url.is_none()
                                     && !stream.resolved_by_streamlink
-                                    && current_ch.platform != Platform::DirectStream
+                                    && !matches!(
+                                        current_ch.platform,
+                                        Platform::DirectStream
+                                            | Platform::MyFreeCams
+                                            | Platform::SinParty
+                                    )
+                                    && !(current_ch.platform == Platform::Facebook
+                                        && (current_ch
+                                            .url
+                                            .to_ascii_lowercase()
+                                            .trim_end_matches('/')
+                                            .ends_with("/live")
+                                            || stream
+                                                .stream_url
+                                                .to_ascii_lowercase()
+                                                .contains(".mpd")))
                                     && current_ch.engine_override
                                         != Some(EnginePreference::DirectFfmpeg)
                                     && current_ch.engine_override
@@ -3158,6 +5420,7 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                                         sess.grace_target_status = None;
                                         sess.offline_or_private_streak = 0;
                                         sess.last_relay_verify_at = None;
+                                        sess.pipeline_generation = sess.pipeline_generation.wrapping_add(1);
                                         sess.metrics_tracker.last_full_scan_at = None;
                                         sess.last_recorded_bytes = cur_bytes;
                                         sess.last_progress_bytes = cur_bytes;
@@ -3166,6 +5429,14 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                                             sess.resolved_resolution =
                                                 stream.resolution_label.clone();
                                         }
+                                        if stream.stream_title.is_some() {
+                                            sess.stream_title = stream.stream_title.clone();
+                                        }
+                                        if let Some(vc) = stream.viewer_count {
+                                            sess.peak_viewers = Some(
+                                                sess.peak_viewers.map_or(vc, |prev| prev.max(vc)),
+                                            );
+                                        }
                                         let updated_meta = SessionRecoveryMeta {
                                             session_id: sess.session_id.clone(),
                                             channel_id: sess.channel_id.clone(),
@@ -3173,8 +5444,11 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                                             platform: current_ch.platform,
                                             streamer_slug: current_ch.streamer_slug.clone(),
                                             part_number: sess.part_number,
-                                            started_at: sess.started_at.to_rfc3339(),
+                                            started_at: sess.split_started_at.to_rfc3339(),
                                             resolved_resolution: sess.resolved_resolution.clone(),
+                                            stream_title: sess.stream_title.clone(),
+                                            peak_viewers: sess.peak_viewers,
+                                            min_segment_num: sess.split_start_seg,
                                         };
                                         Ok((prev, sess.session_dir.clone(), updated_meta))
                                     } else {
@@ -3210,6 +5484,15 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                                 c.grace_until = None;
                                 c.last_checked_at = Some(now_str.clone());
                                 c.last_live_at = Some(now_str.clone());
+                                if stream.stream_title.is_some() {
+                                    c.live_title = stream.stream_title.clone();
+                                }
+                                if stream.viewer_count.is_some() {
+                                    c.live_viewer_count = stream.viewer_count;
+                                }
+                                if stream.category.is_some() {
+                                    c.live_category = stream.category.clone();
+                                }
                                 if c.resolved_resolution.is_none() {
                                     c.resolved_resolution = stream.resolution_label.clone();
                                 }
@@ -3218,9 +5501,16 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                             return;
                         }
                         Err(err) => {
+                            let reason = format!("Lỗi nối lại: {}", err);
+                            {
+                                let mut lock = core.sessions.lock().await;
+                                if let Some(sess) = lock.get_mut(&channel_id) {
+                                    sess.grace_reason = Some(reason.clone());
+                                }
+                            }
                             core.update_channel_state(&channel_id, |c| {
                                 c.status = ChannelStatus::GraceWait;
-                                c.status_detail = Some(format!("Lỗi nối lại: {}", err));
+                                c.status_detail = Some(reason);
                                 c.last_checked_at = Some(now_str.clone());
                             });
                             core.emit_state(&app);
@@ -3237,11 +5527,62 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                 }
                 core.update_channel_state(&channel_id, |c| {
                     c.last_checked_at = Some(now_str);
+                    c.live_title = stream.stream_title.clone();
+                    c.live_viewer_count = stream.viewer_count;
+                    c.live_category = stream.category.clone();
                 });
                 core.emit_state(&app);
                 return;
             }
 
+            // Apply per-channel title keyword include/exclude filter before approval or auto-recording
+            let filter_match = crate::filename_template::evaluate_title_filter(
+                stream.stream_title.as_deref(),
+                &current_ch.title_include_keywords,
+                &current_ch.title_exclude_keywords,
+            );
+            if !filter_match.allowed {
+                let reason = filter_match
+                    .reason
+                    .unwrap_or_else(|| "Bỏ qua theo bộ lọc từ khóa tiêu đề".to_string());
+                {
+                    let mut pa = core.pending_approvals.lock().await;
+                    pa.remove(&channel_id);
+                }
+                if current_ch.status != ChannelStatus::FilteredOut {
+                    crate::activity_log::record(
+                        crate::activity_log::ActivityLogInput::new(
+                            crate::activity_log::LogLevel::Info,
+                            crate::activity_log::LogCategory::Signal,
+                            "live_filtered_out",
+                            reason.clone(),
+                        )
+                        .channel(
+                            current_ch.id.clone(),
+                            current_ch.display_name.clone(),
+                            current_ch.platform.as_str(),
+                        ),
+                    );
+                }
+                core.update_channel_state(&channel_id, |c| {
+                    c.status = ChannelStatus::FilteredOut;
+                    c.status_detail = Some(reason);
+                    c.live_detected_at = Some(now_str.clone());
+                    c.last_live_at = Some(now_str.clone());
+                    c.last_checked_at = Some(now_str);
+                    c.resolved_resolution = stream.resolution_label.clone();
+                    c.live_title = stream.stream_title.clone();
+                    c.live_viewer_count = stream.viewer_count;
+                    c.live_category = stream.category.clone();
+                });
+                core.emit_state(&app);
+                core.sync_alert_window(&app);
+                return;
+            }
+
+            if core.check_folder_quota_status(&settings).await.is_some() {
+                let _ = core.try_auto_prune_for_quota(Some(&app)).await;
+            }
             if let Some((used_bytes, _)) = core.check_folder_quota_status(&settings).await {
                 let msg = format!(
                     "Quá tải thư mục lưu ({} / {} GB)",
@@ -3254,13 +5595,31 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                 }
                 core.update_channel_state(&channel_id, |c| {
                     c.status = ChannelStatus::StorageFull;
-                    c.status_detail = Some(msg);
+                    c.status_detail = Some(msg.clone());
                     c.live_detected_at = None;
                     c.resolved_resolution = None;
                     c.last_checked_at = Some(now_str);
                 });
                 core.emit_state(&app);
                 core.sync_alert_window(&app);
+                dispatch_notification(
+                    Arc::clone(&core),
+                    NotificationPayload {
+                        kind: NotificationEventKind::StorageFull,
+                        channel_id: Some(current_ch.id.clone()),
+                        channel_name: current_ch.display_name.clone(),
+                        platform: Some(current_ch.platform),
+                        is_adult: current_ch.platform.is_adult(),
+                        headline: "Thư mục lưu đã chạm hạn mức".to_string(),
+                        body: msg,
+                        stream_title: stream.stream_title.clone(),
+                        resolution: stream.resolution_label.clone(),
+                        duration_secs: None,
+                        file_size_bytes: Some(used_bytes),
+                        snapshot_path: None,
+                        actions: NotificationActionMode::None,
+                    },
+                );
                 return;
             }
 
@@ -3283,6 +5642,9 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                 }
                 core.update_channel_state(&channel_id, |c| {
                     c.resolved_resolution = stream.resolution_label.clone();
+                    c.live_title = stream.stream_title.clone();
+                    c.live_viewer_count = stream.viewer_count;
+                    c.live_category = stream.category.clone();
                     c.last_checked_at = Some(now_str);
                 });
                 core.emit_state(&app);
@@ -3331,6 +5693,9 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                     c.live_detected_at = Some(now_str.clone());
                     c.last_live_at = Some(now_str.clone());
                     c.resolved_resolution = stream.resolution_label.clone();
+                    c.live_title = stream.stream_title.clone();
+                    c.live_viewer_count = stream.viewer_count;
+                    c.live_category = stream.category.clone();
                     c.last_checked_at = Some(now_str);
                 });
                 core.emit_state(&app);
@@ -3340,6 +5705,26 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                     pending_count,
                     Some((channel_id.clone(), settings.alert_sound_enabled)),
                 );
+                dispatch_notification(
+                    Arc::clone(&core),
+                    NotificationPayload {
+                        kind: NotificationEventKind::LiveDetected,
+                        channel_id: Some(current_ch.id.clone()),
+                        channel_name: current_ch.display_name.clone(),
+                        platform: Some(current_ch.platform),
+                        is_adult: current_ch.platform.is_adult(),
+                        headline: "Phát hiện livestream chờ duyệt".to_string(),
+                        body: "Bấm nút bên dưới để bắt đầu ghi hình hoặc bỏ qua.".to_string(),
+                        stream_title: stream.stream_title.clone(),
+                        resolution: stream.resolution_label.clone(),
+                        duration_secs: None,
+                        file_size_bytes: None,
+                        snapshot_path: None,
+                        actions: NotificationActionMode::Approval {
+                            channel_id: current_ch.id.clone(),
+                        },
+                    },
+                );
                 return;
             }
 
@@ -3348,13 +5733,13 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                 .await;
         }
         ProbeResult::Offline => {
-            if !was_grace && !is_pending_now && !is_declined_now && current_ch.status != ChannelStatus::Monitoring {
+            if !was_grace && !is_pending_now && !is_declined_now && orig_status != ChannelStatus::Monitoring {
                 crate::activity_log::record(
                     crate::activity_log::ActivityLogInput::new(
                         crate::activity_log::LogLevel::Info,
                         crate::activity_log::LogCategory::Signal,
                         "status_transition",
-                        format!("Chuyển trạng thái {:?} -> Đang theo dõi (ngoại tuyến)", current_ch.status),
+                        format!("Chuyển trạng thái {:?} -> Đang theo dõi (ngoại tuyến)", orig_status),
                     )
                     .channel(current_ch.id.clone(), current_ch.display_name.clone(), current_ch.platform.as_str()),
                 );
@@ -3376,8 +5761,13 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                     if let Some(sess) = lock.get_mut(&channel_id) {
                         sess.offline_or_private_streak =
                             sess.offline_or_private_streak.saturating_add(1);
-                        sess.grace_target_status = Some(ChannelStatus::Monitoring);
-                        sess.grace_reason = Some(reason_text.clone());
+                        // Require 2 consecutive Offline checks before downgrading a confirmed Private target.
+                        if sess.grace_target_status != Some(ChannelStatus::Private)
+                            || sess.offline_or_private_streak >= 2
+                        {
+                            sess.grace_target_status = Some(ChannelStatus::Monitoring);
+                            sess.grace_reason = Some(reason_text.clone());
+                        }
                         let deadline_expired = sess
                             .grace_deadline
                             .map(|d| Utc::now() >= d)
@@ -3456,6 +5846,9 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                 core.update_channel_state(&channel_id, |c| {
                     c.status = ChannelStatus::Monitoring;
                     c.status_detail = Some("Đang ngoại tuyến".to_string());
+                    c.live_title = None;
+                    c.live_viewer_count = None;
+                    c.live_category = None;
                     c.last_checked_at = Some(now_str);
                 });
             }
@@ -3591,6 +5984,12 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                     c.last_checked_at = Some(now_str);
                 });
             } else if was_grace {
+                {
+                    let mut lock = core.sessions.lock().await;
+                    if let Some(sess) = lock.get_mut(&channel_id) {
+                        sess.grace_reason = Some(msg.clone());
+                    }
+                }
                 core.update_channel_state(&channel_id, |c| {
                     c.status_detail = Some(msg);
                     c.last_checked_at = Some(now_str);
@@ -3626,6 +6025,12 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                     c.last_checked_at = Some(now_str);
                 });
             } else if was_grace {
+                {
+                    let mut lock = core.sessions.lock().await;
+                    if let Some(sess) = lock.get_mut(&channel_id) {
+                        sess.grace_reason = Some(msg.clone());
+                    }
+                }
                 core.update_channel_state(&channel_id, |c| {
                     c.status_detail = Some(msg);
                     c.last_checked_at = Some(now_str);
@@ -3661,6 +6066,12 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                     c.last_checked_at = Some(now_str);
                 });
             } else if was_grace {
+                {
+                    let mut lock = core.sessions.lock().await;
+                    if let Some(sess) = lock.get_mut(&channel_id) {
+                        sess.grace_reason = Some(msg.clone());
+                    }
+                }
                 core.update_channel_state(&channel_id, |c| {
                     c.status_detail = Some(msg);
                     c.last_checked_at = Some(now_str);
@@ -3684,6 +6095,8 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                 .error_code("SIGNAL_PROBE_ERROR")
                 .details(msg.clone()),
             );
+            core.maybe_self_heal_ytdlp_on_probe_error(app.clone(), &msg)
+                .await;
             if !was_grace && !is_pending_now && !is_declined_now {
                 {
                     let mut np = core.next_poll_at.lock().await;
@@ -3694,12 +6107,545 @@ async fn poll_single_channel(core: Arc<AppCore>, app: AppHandle, channel_id: Str
                     c.status_detail = Some(msg);
                     c.last_checked_at = Some(now_str);
                 });
+            } else if was_grace {
+                {
+                    let mut np = core.next_poll_at.lock().await;
+                    np.insert(channel_id.clone(), Utc::now() + Duration::seconds(15));
+                }
+                {
+                    let mut lock = core.sessions.lock().await;
+                    if let Some(sess) = lock.get_mut(&channel_id) {
+                        sess.grace_reason = Some(msg.clone());
+                    }
+                }
+                core.update_channel_state(&channel_id, |c| {
+                    c.status_detail = Some(msg);
+                    c.last_checked_at = Some(now_str);
+                });
             } else {
                 core.update_channel_state(&channel_id, |c| {
                     c.last_checked_at = Some(now_str);
                 });
             }
             core.emit_state(&app);
+        }
+    }
+}
+
+impl AppCore {
+    pub async fn maybe_self_heal_ytdlp_on_probe_error(
+        self: &Arc<Self>,
+        app: AppHandle,
+        err_msg: &str,
+    ) {
+        if !self.settings.read_unpoisoned().auto_self_heal_enabled {
+            return;
+        }
+        // Only self-heal app-managed yt-dlp binaries and never trigger while active work is running.
+        {
+            let eng = self.engine_status.read_unpoisoned();
+            if !eng.ytdlp_available || !eng.ytdlp_managed {
+                return;
+            }
+        }
+        if !self.sessions.lock().await.is_empty()
+            || !self.starting_channels.lock().await.is_empty()
+            || !self.finalizing_sessions.lock().await.is_empty()
+        {
+            return;
+        }
+        let lower = err_msg.to_ascii_lowercase();
+        // Never self-trigger on our own Stripchat Mouflon reconciliation message.
+        if lower.contains("mouflon") || lower.contains("báo nhầm private") {
+            return;
+        }
+        let looks_like_extractor_issue = lower.contains("parse")
+            || lower.contains("extractor")
+            || lower.contains("unsupported")
+            || lower.contains("unable to extract")
+            || lower.contains("json");
+        if !looks_like_extractor_issue {
+            return;
+        }
+
+        let should_update = {
+            let mut streak = self.self_heal_parse_fail_streak.lock().await;
+            *streak = streak.saturating_add(1);
+            if *streak < 3 {
+                false
+            } else {
+                let mut last_at = self.self_heal_last_ytdlp_at.lock().await;
+                let now = Utc::now();
+                let cooldown_ok = last_at
+                    .map(|prev| now.signed_duration_since(prev) >= Duration::hours(6))
+                    .unwrap_or(true);
+                if cooldown_ok {
+                    *streak = 0;
+                    *last_at = Some(now);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+
+        if !should_update {
+            return;
+        }
+
+        let core = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            crate::activity_log::record(
+                crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Info,
+                    crate::activity_log::LogCategory::System,
+                    "self_heal",
+                    "Tự sửa ngầm: Phát hiện lỗi đọc luồng lặp lại, đang tự cập nhật yt-dlp...",
+                )
+                .error_code("SELF_HEAL_YTDLP_UPDATE"),
+            );
+            let _guard = core.tool_update_lock.lock().await;
+            let proxy = {
+                let s = core.settings.read_unpoisoned();
+                resolve_effective_proxy(&s, Platform::Generic)
+            };
+            core.tools_update_in_progress
+                .store(true, std::sync::atomic::Ordering::Release);
+            let dl_res = download_or_update_ytdlp(&core.app_data_dir, proxy.as_deref()).await;
+            core.tools_update_in_progress
+                .store(false, std::sync::atomic::Ordering::Release);
+            match dl_res {
+                Ok(ver) => {
+                    core.refresh_engine_status().await;
+                    core.emit_state(&app);
+                    crate::activity_log::record(
+                        crate::activity_log::ActivityLogInput::new(
+                            crate::activity_log::LogLevel::Info,
+                            crate::activity_log::LogCategory::System,
+                            "self_heal",
+                            format!("Tự sửa ngầm hoàn tất: Đã cập nhật yt-dlp lên bản {}", ver),
+                        )
+                        .error_code("SELF_HEAL_YTDLP_UPDATE"),
+                    );
+                }
+                Err(e) => {
+                    crate::activity_log::record(
+                        crate::activity_log::ActivityLogInput::new(
+                            crate::activity_log::LogLevel::Warn,
+                            crate::activity_log::LogCategory::System,
+                            "self_heal",
+                            format!("Tự sửa ngầm thất bại khi cập nhật yt-dlp: {}", e),
+                        )
+                        .error_code("TOOL_UPDATE_YTDLP_FAIL"),
+                    );
+                }
+            }
+        });
+    }
+
+    pub async fn maybe_self_heal_channel_engine(
+        &self,
+        app: &AppHandle,
+        channel_id: &str,
+        fail_count: u32,
+    ) {
+        if fail_count < 2 || !self.settings.read_unpoisoned().auto_self_heal_enabled {
+            return;
+        }
+        if !self.engine_status.read_unpoisoned().streamlink_available {
+            return;
+        }
+        {
+            let swapped = self.self_heal_engine_swapped_channels.lock().await;
+            if swapped.contains(channel_id) {
+                return;
+            }
+        }
+
+        let updated_ch = {
+            let mut map = self.channels.write_unpoisoned();
+            let Some(ch) = map.get_mut(channel_id) else {
+                return;
+            };
+            if !ch.platform.supports_streamlink() {
+                return;
+            }
+            let current_override = ch.engine_override.unwrap_or(EnginePreference::Auto);
+            if current_override == EnginePreference::Streamlink {
+                return;
+            }
+            ch.engine_override = Some(EnginePreference::Streamlink);
+            ch.clone()
+        };
+
+        {
+            let mut swapped = self.self_heal_engine_swapped_channels.lock().await;
+            swapped.insert(channel_id.to_string());
+        }
+
+        let _ = self.db.update_channel_existing(&updated_ch);
+        crate::activity_log::record(
+            crate::activity_log::ActivityLogInput::new(
+                crate::activity_log::LogLevel::Info,
+                crate::activity_log::LogCategory::Recording,
+                "self_heal",
+                format!(
+                    "Tự sửa ngầm: Đã chuyển kênh '{}' sang Engine dự phòng Streamlink sau {} lỗi liên tiếp",
+                    updated_ch.display_name, fail_count
+                ),
+            )
+            .channel(
+                updated_ch.id.clone(),
+                updated_ch.display_name.clone(),
+                updated_ch.platform.as_str(),
+            )
+            .error_code("SELF_HEAL_ENGINE_FALLBACK"),
+        );
+        self.emit_state(app);
+    }
+
+    pub async fn count_orphaned_sessions(&self) -> usize {
+        let save_dir = self.settings.read_unpoisoned().save_dir.clone();
+        let tmp_root = PathBuf::from(&save_dir).join(".tmp_sessions");
+        if !tmp_root.is_dir() {
+            return 0;
+        }
+        let mut active_ids: HashSet<String> = {
+            let lock = self.sessions.lock().await;
+            lock.values().map(|s| s.session_id.clone()).collect()
+        };
+        {
+            let fin = self.finalizing_sessions.lock().await;
+            active_ids.extend(fin.iter().cloned());
+        }
+        {
+            let starting = self.starting_session_ids.lock().await;
+            active_ids.extend(starting.iter().cloned());
+        }
+        let Ok(entries) = std::fs::read_dir(&tmp_root) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|e| {
+                let p = e.path();
+                if !p.is_dir() {
+                    return false;
+                }
+                let sid = e.file_name().to_string_lossy().to_string();
+                !active_ids.contains(&sid)
+            })
+            .count()
+    }
+
+    pub async fn run_system_health_check(&self, check_network: bool) -> SystemHealthReport {
+        self.refresh_engine_status().await;
+        let settings = self.settings.read_unpoisoned().clone();
+        let eng = self.engine_status.read_unpoisoned().clone();
+        let mut items: Vec<HealthCheckItem> = Vec::new();
+
+        // 1. Tools check
+        if !eng.ffmpeg_available {
+            items.push(HealthCheckItem {
+                id: "tools".to_string(),
+                title: "Công cụ ghi hình (FFmpeg / yt-dlp)".to_string(),
+                status: HealthCheckStatus::Error,
+                summary: "Chưa tìm thấy FFmpeg — không thể ghi hình hoặc đóng gói MP4.".to_string(),
+                detail: None,
+                fix_action_id: Some("install_ffmpeg".to_string()),
+                fix_label: Some("Tải FFmpeg ngay".to_string()),
+                settings_category: Some("engines".to_string()),
+                affected_platform: None,
+                affected_channel_id: None,
+            });
+        } else if !eng.ytdlp_available {
+            items.push(HealthCheckItem {
+                id: "tools".to_string(),
+                title: "Công cụ ghi hình (FFmpeg / yt-dlp)".to_string(),
+                status: HealthCheckStatus::Error,
+                summary: "Chưa tìm thấy yt-dlp — không thể bắt tín hiệu nhiều nền tảng.".to_string(),
+                detail: None,
+                fix_action_id: Some("install_ytdlp".to_string()),
+                fix_label: Some("Tải yt-dlp ngay".to_string()),
+                settings_category: Some("engines".to_string()),
+                affected_platform: None,
+                affected_channel_id: None,
+            });
+        } else {
+            let sl_note = if eng.streamlink_available {
+                "Streamlink: sẵn sàng"
+            } else {
+                "Streamlink: chưa cài (tùy chọn)"
+            };
+            items.push(HealthCheckItem {
+                id: "tools".to_string(),
+                title: "Công cụ ghi hình (FFmpeg / yt-dlp)".to_string(),
+                status: HealthCheckStatus::Ok,
+                summary: format!(
+                    "FFmpeg {} • yt-dlp {} • {}",
+                    eng.ffmpeg_version.as_deref().unwrap_or("OK"),
+                    eng.ytdlp_version.as_deref().unwrap_or("OK"),
+                    sl_note
+                ),
+                detail: None,
+                fix_action_id: None,
+                fix_label: None,
+                settings_category: Some("engines".to_string()),
+                affected_platform: None,
+                affected_channel_id: None,
+            });
+        }
+
+        // 2. Storage check
+        let min_free_bytes = (settings.min_free_disk_gb as u64).saturating_mul(1024 * 1024 * 1024);
+        let max_folder_bytes =
+            (settings.max_folder_size_gb as u64).saturating_mul(1024 * 1024 * 1024);
+        let near_quota = max_folder_bytes > 0
+            && eng.save_dir_used_bytes.saturating_mul(100) >= max_folder_bytes.saturating_mul(90);
+
+        if min_free_bytes > 0 && eng.disk_free_bytes < min_free_bytes {
+            items.push(HealthCheckItem {
+                id: "storage".to_string(),
+                title: "Dung lượng ổ đĩa lưu trữ".to_string(),
+                status: HealthCheckStatus::Error,
+                summary: format!(
+                    "Ổ đĩa chỉ còn trống {} (ngưỡng an toàn {} GB).",
+                    format_bytes_gb(eng.disk_free_bytes),
+                    settings.min_free_disk_gb
+                ),
+                detail: Some(settings.save_dir.clone()),
+                fix_action_id: Some("clean_junk".to_string()),
+                fix_label: Some("Dọn rác hệ thống".to_string()),
+                settings_category: Some("recording".to_string()),
+                affected_platform: None,
+                affected_channel_id: None,
+            });
+        } else if near_quota {
+            items.push(HealthCheckItem {
+                id: "storage".to_string(),
+                title: "Dung lượng ổ đĩa lưu trữ".to_string(),
+                status: HealthCheckStatus::Warn,
+                summary: format!(
+                    "Thư mục đã dùng {} / {} GB (≥ 90% hạn mức).",
+                    format_bytes_gb(eng.save_dir_used_bytes),
+                    settings.max_folder_size_gb
+                ),
+                detail: Some(settings.save_dir.clone()),
+                fix_action_id: Some("run_auto_prune".to_string()),
+                fix_label: Some("Chạy Auto-Prune".to_string()),
+                settings_category: Some("recording".to_string()),
+                affected_platform: None,
+                affected_channel_id: None,
+            });
+        } else {
+            items.push(HealthCheckItem {
+                id: "storage".to_string(),
+                title: "Dung lượng ổ đĩa lưu trữ".to_string(),
+                status: HealthCheckStatus::Ok,
+                summary: format!(
+                    "Còn trống {} • Thư mục đang dùng {}.",
+                    format_bytes_gb(eng.disk_free_bytes),
+                    format_bytes_gb(eng.save_dir_used_bytes)
+                ),
+                detail: Some(settings.save_dir.clone()),
+                fix_action_id: None,
+                fix_label: None,
+                settings_category: Some("recording".to_string()),
+                affected_platform: None,
+                affected_channel_id: None,
+            });
+        }
+
+        // 3. Orphaned sessions check
+        let orphaned_session_count = self.count_orphaned_sessions().await;
+        if orphaned_session_count > 0 {
+            items.push(HealthCheckItem {
+                id: "orphaned_sessions".to_string(),
+                title: "Phiên ghi hình tạm (.ts) chưa đóng gói".to_string(),
+                status: HealthCheckStatus::Warn,
+                summary: format!(
+                    "Phát hiện {} phiên tạm chưa được ghép thành MP4.",
+                    orphaned_session_count
+                ),
+                detail: None,
+                fix_action_id: Some("recover_orphaned_sessions".to_string()),
+                fix_label: Some(format!("Khôi phục {} phiên", orphaned_session_count)),
+                settings_category: None,
+                affected_platform: None,
+                affected_channel_id: None,
+            });
+        } else {
+            items.push(HealthCheckItem {
+                id: "orphaned_sessions".to_string(),
+                title: "Phiên ghi hình tạm (.ts) chưa đóng gói".to_string(),
+                status: HealthCheckStatus::Ok,
+                summary: "Không có phiên tạm nào bị kẹt.".to_string(),
+                detail: None,
+                fix_action_id: None,
+                fix_label: None,
+                settings_category: None,
+                affected_platform: None,
+                affected_channel_id: None,
+            });
+        }
+
+        // 4. Channels health check
+        let (issue_channel_count, login_ch, geo_ch) = {
+            let map = self.channels.read_unpoisoned();
+            let mut issues = 0usize;
+            let mut login_target: Option<(String, String)> = None;
+            let mut geo_target: Option<(String, String)> = None;
+            for ch in map.values() {
+                match ch.status {
+                    ChannelStatus::LoginRequired => {
+                        issues += 1;
+                        if login_target.is_none() {
+                            login_target =
+                                Some((ch.id.clone(), ch.platform.as_str().to_string()));
+                        }
+                    }
+                    ChannelStatus::GeoBlocked => {
+                        issues += 1;
+                        if geo_target.is_none() {
+                            geo_target =
+                                Some((ch.id.clone(), ch.platform.as_str().to_string()));
+                        }
+                    }
+                    ChannelStatus::Error
+                    | ChannelStatus::RateLimited
+                    | ChannelStatus::DiskFull
+                    | ChannelStatus::StorageFull => {
+                        issues += 1;
+                    }
+                    _ => {}
+                }
+            }
+            (issues, login_target, geo_target)
+        };
+
+        if let Some((cid, plat)) = login_ch {
+            items.push(HealthCheckItem {
+                id: "channels_health".to_string(),
+                title: "Trạng thái các kênh theo dõi".to_string(),
+                status: HealthCheckStatus::Warn,
+                summary: format!(
+                    "Có {} kênh cần chú ý, trong đó có kênh cần đăng nhập lại.",
+                    issue_channel_count
+                ),
+                detail: None,
+                fix_action_id: Some("open_platform_login".to_string()),
+                fix_label: Some("Đăng nhập lại nền tảng".to_string()),
+                settings_category: Some("accounts".to_string()),
+                affected_platform: Some(plat),
+                affected_channel_id: Some(cid),
+            });
+        } else if let Some((cid, plat)) = geo_ch {
+            items.push(HealthCheckItem {
+                id: "channels_health".to_string(),
+                title: "Trạng thái các kênh theo dõi".to_string(),
+                status: HealthCheckStatus::Warn,
+                summary: format!(
+                    "Có {} kênh lỗi / bị chặn vùng địa lý.",
+                    issue_channel_count
+                ),
+                detail: None,
+                fix_action_id: Some("open_settings_network".to_string()),
+                fix_label: Some("Mở cài đặt Proxy".to_string()),
+                settings_category: Some("network".to_string()),
+                affected_platform: Some(plat),
+                affected_channel_id: Some(cid),
+            });
+        } else if issue_channel_count > 0 {
+            items.push(HealthCheckItem {
+                id: "channels_health".to_string(),
+                title: "Trạng thái các kênh theo dõi".to_string(),
+                status: HealthCheckStatus::Warn,
+                summary: format!("Có {} kênh đang ở trạng thái lỗi / giới hạn quét.", issue_channel_count),
+                detail: None,
+                fix_action_id: Some("recheck_all_channels".to_string()),
+                fix_label: Some("Quét lại tất cả kênh".to_string()),
+                settings_category: None,
+                affected_platform: None,
+                affected_channel_id: None,
+            });
+        } else {
+            items.push(HealthCheckItem {
+                id: "channels_health".to_string(),
+                title: "Trạng thái các kênh theo dõi".to_string(),
+                status: HealthCheckStatus::Ok,
+                summary: "Tất cả kênh đang hoạt động bình thường.".to_string(),
+                detail: None,
+                fix_action_id: None,
+                fix_label: None,
+                settings_category: None,
+                affected_platform: None,
+                affected_channel_id: None,
+            });
+        }
+
+        // 5. Network diagnostic (optional)
+        if check_network {
+            let report = diagnose_adult_network(&settings).await;
+            let blocked_count = report
+                .results
+                .iter()
+                .filter(|r| !matches!(r.status, SiteDiagnosticStatus::Ok))
+                .count();
+            if blocked_count > 0 {
+                items.push(HealthCheckItem {
+                    id: "network_adult".to_string(),
+                    title: "Kết nối mạng & vượt chặn DNS/SNI".to_string(),
+                    status: HealthCheckStatus::Warn,
+                    summary: report.summary.clone(),
+                    detail: Some(
+                        report
+                            .results
+                            .iter()
+                            .filter(|r| !matches!(r.status, SiteDiagnosticStatus::Ok))
+                            .map(|r| format!("{}: {}", r.label, r.detail))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
+                    fix_action_id: Some("open_settings_network".to_string()),
+                    fix_label: Some("Mở cấu hình Mạng & Proxy".to_string()),
+                    settings_category: Some("network".to_string()),
+                    affected_platform: None,
+                    affected_channel_id: None,
+                });
+            } else {
+                items.push(HealthCheckItem {
+                    id: "network_adult".to_string(),
+                    title: "Kết nối mạng & vượt chặn DNS/SNI".to_string(),
+                    status: HealthCheckStatus::Ok,
+                    summary: report.summary,
+                    detail: None,
+                    fix_action_id: None,
+                    fix_label: None,
+                    settings_category: Some("network".to_string()),
+                    affected_platform: None,
+                    affected_channel_id: None,
+                });
+            }
+        }
+
+        let overall_status = items.iter().fold(HealthCheckStatus::Ok, |acc, item| {
+            match (acc, item.status) {
+                (HealthCheckStatus::Error, _) | (_, HealthCheckStatus::Error) => {
+                    HealthCheckStatus::Error
+                }
+                (HealthCheckStatus::Warn, _) | (_, HealthCheckStatus::Warn) => {
+                    HealthCheckStatus::Warn
+                }
+                _ => HealthCheckStatus::Ok,
+            }
+        });
+
+        SystemHealthReport {
+            checked_at: Utc::now().to_rfc3339(),
+            overall_status,
+            items,
+            orphaned_session_count,
+            issue_channel_count,
         }
     }
 }
@@ -3737,6 +6683,14 @@ mod tests {
             last_screenshot_at: None,
             is_starred: false,
             last_live_at: None,
+            finalize_progress: None,
+            live_title: None,
+            live_viewer_count: None,
+            live_category: None,
+            title_include_keywords: Vec::new(),
+            title_exclude_keywords: Vec::new(),
+            auto_split_max_minutes_override: None,
+            auto_split_max_mb_override: None,
         }
     }
 
@@ -3805,10 +6759,29 @@ mod tests {
             is_hls: false,
             is_dash_segments: true,
             resolved_by_streamlink: false,
+            resolved_cookie_path: None,
+            resolved_cookie_browser: None,
+            stream_title: None,
+            viewer_count: None,
+            category: None,
         };
         assert_eq!(
             AppCore::choose_recording_transport(&ch, &dash_stream, true, false, false),
             RecordingTransport::YtDlpPipe
+        );
+
+        let fb_ch = Channel {
+            platform: Platform::Facebook,
+            url: "https://www.facebook.com/Sparta/live".into(),
+            ..ch.clone()
+        };
+        assert_eq!(
+            AppCore::choose_recording_transport(&fb_ch, &dash_stream, true, false, false),
+            RecordingTransport::HlsRelay
+        );
+        assert_eq!(
+            AppCore::choose_recording_transport(&fb_ch, &dash_stream, true, false, true),
+            RecordingTransport::HlsRelay
         );
 
         let flv_stream = ResolvedStream {
@@ -3822,6 +6795,11 @@ mod tests {
             is_hls: false,
             is_dash_segments: false,
             resolved_by_streamlink: false,
+            resolved_cookie_path: None,
+            resolved_cookie_browser: None,
+            stream_title: None,
+            viewer_count: None,
+            category: None,
         };
         assert_eq!(
             AppCore::choose_recording_transport(&ch, &flv_stream, true, false, true),
@@ -3840,5 +6818,78 @@ mod tests {
             AppCore::choose_recording_transport(&ch, &sl_stream, true, false, true),
             RecordingTransport::DirectFfmpeg
         );
+
+        let mfc_ch = Channel {
+            platform: Platform::MyFreeCams,
+            ..ch
+        };
+        let mfc_hls = ResolvedStream {
+            stream_url: "https://video887.myfreecams.com/NxServer/ngrp:mfc_123456.f4v_cmaf/playlist.m3u8".into(),
+            http_headers: HashMap::new(),
+            audio_url: None,
+            audio_headers: HashMap::new(),
+            resolution_label: Some("720p".into()),
+            height: Some(720),
+            skip_browser_cookies: false,
+            is_hls: true,
+            is_dash_segments: false,
+            resolved_by_streamlink: false,
+            resolved_cookie_path: None,
+            resolved_cookie_browser: None,
+            stream_title: None,
+            viewer_count: None,
+            category: None,
+        };
+        assert_eq!(
+            AppCore::choose_recording_transport(&mfc_ch, &mfc_hls, true, true, false),
+            RecordingTransport::HlsRelay
+        );
+
+        let sp_ch = Channel {
+            platform: Platform::SinParty,
+            ..mfc_ch
+        };
+        assert_eq!(
+            AppCore::choose_recording_transport(&sp_ch, &mfc_hls, true, true, false),
+            RecordingTransport::HlsRelay
+        );
+    }
+
+    #[test]
+    fn stripchat_public_fast_status_reconciles_false_private_probe() {
+        let priv_probe = ProbeResult::AwayOrPrivate("Phòng đang ở chế độ riêng tư (Private)".into());
+
+        // Stripchat Public + AwayOrPrivate -> explicit compatibility Error
+        let reconciled = reconcile_stripchat_probe_with_fast_status(
+            Platform::Stripchat,
+            Some(&FastRoomStatus::Public),
+            priv_probe.clone(),
+        );
+        assert!(matches!(
+            reconciled,
+            ProbeResult::Error(msg) if msg.contains("Stripchat đang Public") && msg.contains("Mouflon")
+        ));
+
+        // Stripchat Unknown / None / Private + AwayOrPrivate -> keep AwayOrPrivate
+        for status in [
+            None,
+            Some(FastRoomStatus::Unknown),
+            Some(FastRoomStatus::Private("Private".into())),
+        ] {
+            let res = reconcile_stripchat_probe_with_fast_status(
+                Platform::Stripchat,
+                status.as_ref(),
+                priv_probe.clone(),
+            );
+            assert!(matches!(res, ProbeResult::AwayOrPrivate(_)));
+        }
+
+        // Non-Stripchat (e.g. Chaturbate) Public + AwayOrPrivate -> keep AwayOrPrivate
+        let cb_res = reconcile_stripchat_probe_with_fast_status(
+            Platform::Chaturbate,
+            Some(&FastRoomStatus::Public),
+            priv_probe,
+        );
+        assert!(matches!(cb_res, ProbeResult::AwayOrPrivate(_)));
     }
 }

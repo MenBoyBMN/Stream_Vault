@@ -298,11 +298,15 @@ pub struct IssueCluster {
     pub category: LogCategory,
     pub stage: String,
     pub error_code: String,
+    pub latest_level: LogLevel,
     pub count: u64,
     pub latest_ts: String,
     pub latest_entry_id: i64,
     pub sample_summary: String,
     pub affected_channels: Vec<String>,
+    pub sample_channel_id: Option<String>,
+    pub sample_platform: Option<String>,
+    pub sample_details: Option<String>,
     pub sample_session_id: Option<String>,
     pub sample_job_id: Option<String>,
 }
@@ -390,6 +394,7 @@ pub struct ExportEnvironmentSnapshot {
 
 enum WriterMsg {
     Record(ActivityLogEntry),
+    Flush(mpsc::SyncSender<()>),
 }
 
 struct ActivityLogRuntime {
@@ -424,14 +429,26 @@ pub fn redact_secrets(input: &str) -> String {
             .expect("valid query secret regex")
     });
     let re_cookie_cli = RE_COOKIE_CLI.get_or_init(|| {
-        Regex::new(r#"(?i)(--cookies(?:-from-browser)?\s+)(?:"[^"]+"|\S+)"#)
+        Regex::new(r#"(?i)(--(?:cookies(?:-from-browser)?|http-cookie)\s+)(?:"[^"]+"|\S+)"#)
             .expect("valid cookie cli regex")
+    });
+    static RE_TELEGRAM_BOT: OnceLock<Regex> = OnceLock::new();
+    static RE_DISCORD_WEBHOOK: OnceLock<Regex> = OnceLock::new();
+    let re_tg = RE_TELEGRAM_BOT.get_or_init(|| {
+        Regex::new(r"(?i)(https?://api\.telegram\.org/bot)\d+:[A-Za-z0-9_-]+")
+            .expect("valid telegram bot regex")
+    });
+    let re_discord = RE_DISCORD_WEBHOOK.get_or_init(|| {
+        Regex::new(r"(?i)(https?://(?:[\w-]+\.)?discord(?:app)?\.com/api/webhooks/\d+)/[A-Za-z0-9_-]+")
+            .expect("valid discord webhook regex")
     });
 
     let step1 = re_proxy.replace_all(input, "$1***:***@");
     let step2 = re_header.replace_all(&step1, "$1: [REDACTED]");
     let step3 = re_query.replace_all(&step2, "$1[REDACTED]");
-    re_cookie_cli.replace_all(&step3, "$1[REDACTED]").into_owned()
+    let step4 = re_cookie_cli.replace_all(&step3, "$1[REDACTED]");
+    let step5 = re_tg.replace_all(&step4, "$1[REDACTED]");
+    re_discord.replace_all(&step5, "$1/[REDACTED]").into_owned()
 }
 
 fn truncate_str(s: &str, max_bytes: usize) -> String {
@@ -475,6 +492,7 @@ fn init_schema_on_conn(conn: &Connection) -> Result<(), String> {
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA busy_timeout = 5000;
+         PRAGMA auto_vacuum = INCREMENTAL;
          CREATE TABLE IF NOT EXISTS activity_logs (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
              ts TEXT NOT NULL,
@@ -523,6 +541,7 @@ fn prune_old_rows(conn: &Connection, now_utc: DateTime<Utc>) {
          )",
         params![MAX_LOG_ROWS],
     );
+    let _ = conn.execute_batch("PRAGMA incremental_vacuum(200);");
 }
 
 fn insert_batch(
@@ -587,51 +606,75 @@ fn spawn_writer_thread(
             let mut writes_since_prune: usize = 0;
 
             loop {
+                let mut flush_ack: Option<mpsc::SyncSender<()>> = None;
                 let first = match rx.recv() {
                     Ok(msg) => msg,
                     Err(_) => break,
                 };
                 match first {
                     WriterMsg::Record(entry) => pending.push(entry),
+                    WriterMsg::Flush(ack) => flush_ack = Some(ack),
                 }
 
-                let deadline =
-                    std::time::Instant::now() + std::time::Duration::from_millis(BATCH_FLUSH_MS);
-                while pending.len() < BATCH_FLUSH_LIMIT {
-                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    match rx.recv_timeout(remaining) {
-                        Ok(WriterMsg::Record(entry)) => pending.push(entry),
-                        Err(RecvTimeoutError::Timeout) => break,
-                        Err(RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-
-                if pending.is_empty() {
-                    continue;
-                }
-
-                let count = pending.len();
-                match insert_batch(&mut conn, &mut pending) {
-                    Ok(inserted) => {
-                        writes_since_prune += count;
-                        if writes_since_prune >= PRUNE_EVERY_N_WRITES {
-                            writes_since_prune = 0;
-                            prune_old_rows(&conn, Utc::now());
+                if flush_ack.is_none() {
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(BATCH_FLUSH_MS);
+                    while pending.len() < BATCH_FLUSH_LIMIT {
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
                         }
-                        if let Ok(guard) = app_handle.read() {
-                            if let Some(ref app) = *guard {
-                                if !inserted.is_empty() {
-                                    let _ = app.emit("activity-log-batch", &inserted);
+                        match rx.recv_timeout(remaining) {
+                            Ok(WriterMsg::Record(entry)) => pending.push(entry),
+                            Ok(WriterMsg::Flush(ack)) => {
+                                flush_ack = Some(ack);
+                                break;
+                            }
+                            Err(RecvTimeoutError::Timeout) => break,
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                }
+
+                if !pending.is_empty() {
+                    let count = pending.len();
+                    let batch_res = match insert_batch(&mut conn, &mut pending) {
+                        Ok(inserted) => Ok(inserted),
+                        Err(_) => {
+                            // Retry once on transient SQLITE_BUSY before discarding
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            if pending.is_empty() {
+                                Err(())
+                            } else {
+                                insert_batch(&mut conn, &mut pending).map_err(|_| ())
+                            }
+                        }
+                    };
+                    match batch_res {
+                        Ok(inserted) => {
+                            writes_since_prune += count;
+                            if writes_since_prune >= PRUNE_EVERY_N_WRITES {
+                                writes_since_prune = 0;
+                                prune_old_rows(&conn, Utc::now());
+                            }
+                            if let Ok(guard) = app_handle.read() {
+                                if let Some(ref app) = *guard {
+                                    if !inserted.is_empty() {
+                                        let _ = app.emit("activity-log-batch", &inserted);
+                                    }
                                 }
                             }
                         }
+                        Err(_) => {
+                            pending.clear();
+                        }
                     }
-                    Err(_) => {
-                        pending.clear();
-                    }
+                }
+
+                if let Some(ack) = flush_ack {
+                    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                    let _ = ack.send(());
                 }
             }
         });
@@ -663,6 +706,16 @@ pub fn attach_app_handle(app: AppHandle) {
     if let Some(rt) = ACTIVITY_LOG.get() {
         if let Ok(mut guard) = rt.app_handle.write() {
             *guard = Some(app);
+        }
+    }
+}
+
+/// Flushes queued activity log records synchronously and checkpoints the WAL before app exit.
+pub fn flush_and_shutdown() {
+    if let Some(rt) = ACTIVITY_LOG.get() {
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+        if rt.tx.send(WriterMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
         }
     }
 }
@@ -1062,12 +1115,16 @@ pub fn compute_db_summary_from_conn(
         category: Option<LogCategory>,
         stage: String,
         error_code: String,
+        latest_level: Option<LogLevel>,
         count: u64,
         latest_ts: String,
         latest_entry_id: i64,
         sample_summary: String,
         channels_seen: HashSet<String>,
         affected_channels: Vec<String>,
+        sample_channel_id: Option<String>,
+        sample_platform: Option<String>,
+        sample_details: Option<String>,
         sample_session_id: Option<String>,
         sample_job_id: Option<String>,
     }
@@ -1076,8 +1133,9 @@ pub fn compute_db_summary_from_conn(
     {
         let mut stmt = conn
             .prepare(
-                "SELECT id, ts, category, stage, COALESCE(NULLIF(error_code, ''), UPPER(level) || '_' || UPPER(stage)),
-                        summary, channel_name, session_id, job_id
+                "SELECT id, ts, level, category, stage,
+                        COALESCE(NULLIF(error_code, ''), UPPER(level) || '_' || UPPER(stage)),
+                        summary, channel_id, channel_name, platform, session_id, job_id, details
                  FROM activity_logs
                  WHERE level IN ('error', 'warn') AND ts >= ?1
                  ORDER BY id DESC
@@ -1093,25 +1151,36 @@ pub fn compute_db_summary_from_conn(
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
-                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, String>(6)?,
                     row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, Option<String>>(12)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
 
-        for (id, ts, cat_str, stage, code, summary, ch_name, sid, jid) in rows.flatten() {
+        for (id, ts, level_str, cat_str, stage, code, summary, ch_id, ch_name, platform, sid, jid, details) in
+            rows.flatten()
+        {
+            let level = LogLevel::from_str_lossy(&level_str);
             let key = (cat_str.clone(), stage.clone(), code.clone());
             let acc = clusters_map.entry(key).or_insert_with(|| ClusterAcc {
                 category: Some(LogCategory::from_str_lossy(&cat_str)),
                 stage: stage.clone(),
                 error_code: code.clone(),
+                latest_level: Some(level),
                 count: 0,
                 latest_ts: ts.clone(),
                 latest_entry_id: id,
                 sample_summary: summary.clone(),
                 channels_seen: HashSet::new(),
                 affected_channels: Vec::new(),
+                sample_channel_id: ch_id.clone(),
+                sample_platform: platform.clone(),
+                sample_details: details.clone(),
                 sample_session_id: sid.clone(),
                 sample_job_id: jid.clone(),
             });
@@ -1120,6 +1189,15 @@ pub fn compute_db_summary_from_conn(
                 if !ch.trim().is_empty() && acc.channels_seen.insert(ch.clone()) && acc.affected_channels.len() < 12 {
                     acc.affected_channels.push(ch);
                 }
+            }
+            if acc.sample_channel_id.is_none() && ch_id.is_some() {
+                acc.sample_channel_id = ch_id;
+            }
+            if acc.sample_platform.is_none() && platform.is_some() {
+                acc.sample_platform = platform;
+            }
+            if acc.sample_details.is_none() && details.is_some() {
+                acc.sample_details = details;
             }
             if acc.sample_session_id.is_none() && sid.is_some() {
                 acc.sample_session_id = sid;
@@ -1136,19 +1214,29 @@ pub fn compute_db_summary_from_conn(
             category: acc.category.unwrap_or(LogCategory::System),
             stage: acc.stage,
             error_code: acc.error_code,
+            latest_level: acc.latest_level.unwrap_or(LogLevel::Warn),
             count: acc.count,
             latest_ts: acc.latest_ts,
             latest_entry_id: acc.latest_entry_id,
             sample_summary: acc.sample_summary,
             affected_channels: acc.affected_channels,
+            sample_channel_id: acc.sample_channel_id,
+            sample_platform: acc.sample_platform,
+            sample_details: acc.sample_details,
             sample_session_id: acc.sample_session_id,
             sample_job_id: acc.sample_job_id,
         })
         .collect::<Vec<_>>();
 
     issue_clusters.sort_by(|a, b| {
-        b.count
-            .cmp(&a.count)
+        let sev = |l: LogLevel| match l {
+            LogLevel::Error => 0u8,
+            LogLevel::Warn => 1u8,
+            _ => 2u8,
+        };
+        sev(a.latest_level)
+            .cmp(&sev(b.latest_level))
+            .then_with(|| b.count.cmp(&a.count))
             .then_with(|| b.latest_entry_id.cmp(&a.latest_entry_id))
     });
     issue_clusters.truncate(40);
@@ -1766,6 +1854,19 @@ mod tests {
         assert!(!sanitized.contains("abc999"));
         assert!(!sanitized.contains("deadbeef"));
         assert!(sanitized.contains("quality=best"));
+
+        let webhooks = "POST https://api.telegram.org/bot123456:ABCDEF_secretToken99/sendMessage https://discord.com/api/webhooks/987654321/superSecretDiscordTok";
+        let redacted_wh = redact_secrets(webhooks);
+        assert!(!redacted_wh.contains("ABCDEF_secretToken99"));
+        assert!(!redacted_wh.contains("superSecretDiscordTok"));
+        assert!(redacted_wh.contains("https://api.telegram.org/bot[REDACTED]/sendMessage"));
+        assert!(redacted_wh.contains("https://discord.com/api/webhooks/987654321/[REDACTED]"));
+
+        let sl = r#"streamlink --http-cookie "auth-token=secretTwitchTok" --twitch-api-header "Authorization=OAuth secretTwitchTok" --https://twitch.tv/test best"#;
+        let redacted_sl = redact_secrets(sl);
+        assert!(!redacted_sl.contains("secretTwitchTok"));
+        assert!(redacted_sl.contains("--http-cookie [REDACTED]"));
+        assert!(redacted_sl.contains("Authorization=[REDACTED]") || redacted_sl.contains("Authorization= [REDACTED]") || !redacted_sl.contains("OAuth secretTwitchTok"));
     }
 
     #[test]

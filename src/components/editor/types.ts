@@ -10,6 +10,8 @@ export interface EditorClipState {
   durationSecs: number;
   width: number;
   height: number;
+  displayWidth?: number;
+  displayHeight?: number;
   fps: number;
   hasAudio: boolean;
   vcodec: string | null;

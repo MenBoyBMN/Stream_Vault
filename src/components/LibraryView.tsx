@@ -3,10 +3,15 @@ import {
   Check,
   CheckSquare,
   Clock,
+  Cloud,
+  Download,
   Film,
   FolderOpen,
   HardDrive,
+  Layers,
   Loader2,
+  Pin,
+  PinOff,
   Play,
   RefreshCw,
   Scissors,
@@ -16,6 +21,7 @@ import {
 } from "lucide-react";
 import { useEscapeKey } from "../hooks/useEscapeKey";
 import { useDateGroupCollapse } from "../hooks/useDateGroupCollapse";
+import { api } from "../lib/api";
 import { groupByRecordingDate } from "../lib/dateGroups";
 import {
   formatBytes,
@@ -23,12 +29,25 @@ import {
   formatDuration,
   platformMeta,
 } from "../lib/format";
+import {
+  DEFAULT_MEDIA_ASPECT,
+  aspectRatioNumber,
+  formatMediaAspect,
+  parseResolutionAspect,
+} from "../lib/mediaAspect";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { ModalPortal } from "./ui/ModalPortal";
 import { DateGroupSection, DateGroupToggleAllButton } from "./DateGroupSection";
 import { VideoThumbnail } from "./VideoThumbnail";
-import type { EditorExportQueueJob, Platform, RecordingEntry } from "../types";
+import type {
+  CloudUploadJob,
+  EditorExportQueueJob,
+  Platform,
+  RecordingEntry,
+  VodDownloadJob,
+} from "../types";
 
-type SourceFilter = "all" | "recorded" | "edited" | "external";
+type SourceFilter = "all" | "pinned" | "recorded" | "edited" | "external";
 
 interface RecordingExportLock {
   status: "running" | "queued";
@@ -59,9 +78,17 @@ interface LibraryViewProps {
   saveDir: string;
   discreetMode: boolean;
   exportQueue?: EditorExportQueueJob[];
+  cloudUploadQueue?: CloudUploadJob[];
+  vodDownloadQueue?: VodDownloadJob[];
   onRefresh: () => Promise<void> | void;
   onOpenFolder: (id: string) => void;
   onEdit: (entry: RecordingEntry) => void;
+  onTogglePin?: (entry: RecordingEntry, pinned: boolean) => Promise<void> | void;
+  onUploadToDrive?: (entry: RecordingEntry) => void;
+  onBulkUploadToDrive?: (entries: RecordingEntry[]) => void;
+  onOpenCloudQueue?: () => void;
+  onOpenQuickMerge?: (entries: RecordingEntry[]) => void;
+  onOpenVodDownloader?: () => void;
   onDelete: (entry: RecordingEntry, deleteFile: boolean) => void;
   onBulkDelete?: (entries: RecordingEntry[], deleteFile: boolean) => Promise<void> | void;
 }
@@ -72,9 +99,17 @@ export function LibraryView({
   saveDir,
   discreetMode,
   exportQueue = [],
+  cloudUploadQueue = [],
+  vodDownloadQueue = [],
   onRefresh,
   onOpenFolder,
   onEdit,
+  onTogglePin,
+  onUploadToDrive,
+  onBulkUploadToDrive,
+  onOpenCloudQueue,
+  onOpenQuickMerge,
+  onOpenVodDownloader,
   onDelete,
   onBulkDelete,
 }: LibraryViewProps) {
@@ -84,6 +119,7 @@ export function LibraryView({
   const [refreshing, setRefreshing] = useState(false);
   const [playingEntry, setPlayingEntry] = useState<RecordingEntry | null>(null);
   const [playbackError, setPlaybackError] = useState(false);
+  const [playbackAspect, setPlaybackAspect] = useState<string>(DEFAULT_MEDIA_ASPECT);
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [bulkConfirmOpen, setBulkConfirmOpen] = useState(false);
@@ -92,7 +128,10 @@ export function LibraryView({
 
   useEffect(() => {
     setPlaybackError(false);
-  }, [playingEntry]);
+    setPlaybackAspect(
+      parseResolutionAspect(playingEntry?.resolution) ?? DEFAULT_MEDIA_ASPECT
+    );
+  }, [playingEntry?.id, playingEntry?.resolution]);
 
   const exportLocksByPath = useMemo(() => {
     const map = new Map<string, RecordingExportLock>();
@@ -160,21 +199,39 @@ export function LibraryView({
   const closePlayer = useCallback(() => setPlayingEntry(null), []);
   useEscapeKey(playingEntry !== null, closePlayer);
 
+  // Close & pause library playback immediately when Boss Key hides the app.
+  useEffect(() => {
+    if (typeof api.onBossKeyTriggered !== "function") return;
+    let mounted = true;
+    const unlisten = api.onBossKeyTriggered((payload) => {
+      if (mounted && payload.hidden) {
+        setPlayingEntry(null);
+      }
+    });
+    return () => {
+      mounted = false;
+      unlisten.then((fn) => fn()).catch(() => {});
+    };
+  }, []);
+
   const sourceCounts = useMemo(() => {
+    let pinned = 0;
     let recorded = 0;
     let edited = 0;
     let external = 0;
     for (const r of recordings) {
+      if (r.isPinned) pinned++;
       if (r.isExternal) external++;
       else if (r.isEdited) edited++;
       else recorded++;
     }
-    return { all: recordings.length, recorded, edited, external };
+    return { all: recordings.length, pinned, recorded, edited, external };
   }, [recordings]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return recordings.filter((r) => {
+      if (sourceFilter === "pinned" && !r.isPinned) return false;
       if (sourceFilter === "external" && !r.isExternal) return false;
       if (sourceFilter === "edited" && (!r.isEdited || r.isExternal)) return false;
       if (sourceFilter === "recorded" && (r.isEdited || r.isExternal)) return false;
@@ -185,6 +242,7 @@ export function LibraryView({
         r.fileName.toLowerCase().includes(q) ||
         r.filePath.toLowerCase().includes(q) ||
         r.streamerSlug.toLowerCase().includes(q) ||
+        (r.streamTitle?.toLowerCase().includes(q) ?? false) ||
         (r.isExternal && "bên ngoài ben ngoai".includes(q))
       );
     });
@@ -224,6 +282,31 @@ export function LibraryView({
       isFiltering,
       filterSignature,
     });
+
+  const activeUploadByRecId = useMemo(() => {
+    const map = new Map<string, CloudUploadJob>();
+    for (const job of cloudUploadQueue) {
+      if (
+        job.status === "queued" ||
+        job.status === "uploading" ||
+        job.status === "verifying"
+      ) {
+        map.set(job.recordingId, job);
+      }
+    }
+    return map;
+  }, [cloudUploadQueue]);
+
+  const activeVodCount = useMemo(
+    () =>
+      vodDownloadQueue.filter(
+        (j) =>
+          j.status === "queued" ||
+          j.status === "downloading" ||
+          j.status === "processing"
+      ).length,
+    [vodDownloadQueue]
+  );
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -296,13 +379,13 @@ export function LibraryView({
       {/* Header */}
       <div className="flex items-start justify-between gap-4 flex-wrap">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight text-zinc-50">
+          <h1 className="text-xl font-semibold tracking-tight text-[var(--sv-ink)]">
             Thư viện video
           </h1>
-          <p className="text-xs text-zinc-400 mt-1">
+          <p className="text-xs text-[var(--sv-ink-3)] mt-1">
             Đồng bộ trực tiếp với thư mục lưu video{" "}
             {saveDir && (
-              <span className="font-mono text-zinc-300">{saveDir}</span>
+              <span className="font-mono text-[var(--sv-ink-2)]">{saveDir}</span>
             )}
             {" "}— gồm video đã quay, đã chỉnh sửa và video bên ngoài.
           </p>
@@ -312,29 +395,54 @@ export function LibraryView({
         <div className="flex items-center gap-2 flex-wrap">
           {recordings.length > 0 && (
             <>
-              <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg sv-card text-xs font-mono tabular-nums text-zinc-200">
-                <Film className="w-3.5 h-3.5 text-teal-400" />
+              <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg sv-card text-xs font-num tabular-nums text-[var(--sv-ink-2)]">
+                <Film className="w-3.5 h-3.5 text-[var(--sv-accent)]" />
                 <span>{filtered.length} video</span>
               </div>
-              <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg sv-card text-xs font-mono tabular-nums text-zinc-200">
-                <Clock className="w-3.5 h-3.5 text-zinc-400" />
+              <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg sv-card text-xs font-num tabular-nums text-[var(--sv-ink-2)]">
+                <Clock className="w-3.5 h-3.5 text-[var(--sv-ink-3)]" />
                 <span>{formatDuration(totals.duration)}</span>
               </div>
-              <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg sv-card text-xs font-mono tabular-nums text-zinc-200">
-                <HardDrive className="w-3.5 h-3.5 text-zinc-400" />
+              <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg sv-card text-xs font-num tabular-nums text-[var(--sv-ink-2)]">
+                <HardDrive className="w-3.5 h-3.5 text-[var(--sv-ink-3)]" />
                 <span>{formatBytes(totals.bytes)}</span>
               </div>
             </>
+          )}
+          {onOpenVodDownloader && (
+            <button
+              type="button"
+              onClick={onOpenVodDownloader}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] text-xs font-medium text-[var(--sv-ink-2)] transition-colors cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5 text-[var(--sv-accent)]" />
+              <span>Tải video lẻ</span>
+              {activeVodCount > 0 && (
+                <span className="px-1.5 rounded-full bg-teal-500/25 text-[var(--sv-accent)] text-[10px] font-mono">
+                  {activeVodCount}
+                </span>
+              )}
+            </button>
+          )}
+          {onOpenCloudQueue && cloudUploadQueue.length > 0 && (
+            <button
+              type="button"
+              onClick={onOpenCloudQueue}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-line)] text-xs font-medium text-[var(--sv-accent)] cursor-pointer"
+            >
+              <Cloud className="w-3.5 h-3.5" />
+              <span>Drive ({cloudUploadQueue.length})</span>
+            </button>
           )}
           <button
             type="button"
             disabled={refreshing}
             onClick={handleRefresh}
             title="Quét lại thư mục lưu video"
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] disabled:opacity-50 text-xs font-medium text-zinc-200 transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] disabled:opacity-50 text-xs font-medium text-[var(--sv-ink-2)] transition-colors cursor-pointer"
           >
             <RefreshCw
-              className={`w-3.5 h-3.5 text-teal-400 ${
+              className={`w-3.5 h-3.5 text-[var(--sv-accent)] ${
                 refreshing ? "animate-spin" : ""
               }`}
             />
@@ -348,11 +456,11 @@ export function LibraryView({
               }
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
                 selectionMode
-                  ? "bg-teal-500/15 border-teal-500/40 text-teal-200"
-                  : "bg-white/[0.05] hover:bg-white/[0.1] border-white/[0.08] text-zinc-200"
+                  ? "bg-[var(--sv-accent-soft)] border-teal-500/40 text-[var(--sv-accent)]"
+                  : "bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border-[var(--sv-border)] text-[var(--sv-ink-2)]"
               }`}
             >
-              <CheckSquare className="w-3.5 h-3.5 text-teal-400" />
+              <CheckSquare className="w-3.5 h-3.5 text-[var(--sv-accent)]" />
               <span>{selectionMode ? "Xong" : "Chọn nhiều"}</span>
             </button>
           )}
@@ -362,10 +470,11 @@ export function LibraryView({
       {/* Filter Toolbar */}
       {recordings.length > 0 && (
         <div className="flex items-center justify-between gap-3 flex-wrap">
-          <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#0D1017] border border-white/[0.07] flex-wrap">
+          <div className="inline-flex items-center gap-1 p-1 rounded-xl sv-glass-float border border-[var(--sv-border)] flex-wrap">
             {(
               [
                 { id: "all", label: "Tất cả", count: sourceCounts.all },
+                { id: "pinned", label: "Đã ghim", count: sourceCounts.pinned },
                 { id: "recorded", label: "App quay", count: sourceCounts.recorded },
                 { id: "edited", label: "Đã chỉnh sửa", count: sourceCounts.edited },
                 { id: "external", label: "Bên Ngoài", count: sourceCounts.external },
@@ -379,18 +488,18 @@ export function LibraryView({
                   onClick={() => setSourceFilter(tab.id)}
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
                     active
-                      ? "bg-white/[0.1] text-zinc-50 shadow-sm"
-                      : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]"
+                      ? "bg-white/[0.1] text-[var(--sv-ink)] shadow-sm"
+                      : "text-[var(--sv-ink-3)] hover:text-[var(--sv-ink-2)] hover:bg-[var(--sv-glass-card)]"
                   }`}
                 >
                   <span>{tab.label}</span>
                   <span
-                    className={`text-[10px] font-mono tabular-nums px-1.5 rounded ${
+                    className={`text-[10px] font-num tabular-nums px-1.5 rounded ${
                       active
-                        ? "bg-teal-500/20 text-teal-300"
+                        ? "bg-teal-500/20 text-[var(--sv-accent)]"
                         : tab.id === "external" && tab.count > 0
-                        ? "bg-amber-500/15 text-amber-300"
-                        : "bg-white/[0.05] text-zinc-500"
+                        ? "bg-amber-500/15 text-[var(--sv-pend)]"
+                        : "bg-[var(--sv-glass-card)] text-[var(--sv-ink-3)]"
                     }`}
                   >
                     {tab.count}
@@ -402,20 +511,20 @@ export function LibraryView({
 
           <div className="flex items-center gap-2.5 flex-wrap flex-1 justify-end min-w-[240px]">
             <div className="relative flex-1 min-w-[200px] max-w-sm">
-              <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Search className="w-3.5 h-3.5 text-[var(--sv-ink-3)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Tìm tên kênh, tên file..."
-                className="w-full pl-8 pr-7 py-1.5 rounded-lg sv-input text-xs placeholder:text-zinc-500"
+                className="w-full pl-8 pr-7 py-1.5 rounded-lg sv-input text-xs placeholder:text-[var(--sv-ink-3)]"
               />
               {query && (
                 <button
                   type="button"
                   onClick={() => setQuery("")}
                   aria-label="Xóa từ khóa tìm kiếm"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-[var(--sv-ink-3)] hover:text-[var(--sv-ink-2)] cursor-pointer"
                 >
                   <X className="w-3 h-3" />
                 </button>
@@ -428,7 +537,7 @@ export function LibraryView({
               onChange={(e) =>
                 setPlatformFilter(e.target.value as Platform | "all")
               }
-              className="px-3 py-1.5 rounded-lg sv-input text-xs text-zinc-200 cursor-pointer"
+              className="rounded-lg sv-input text-xs text-[var(--sv-ink-2)]"
             >
               <option value="all">Tất cả nền tảng</option>
               {Array.from(new Set(recordings.map((r) => r.platform))).map((p) => (
@@ -449,7 +558,7 @@ export function LibraryView({
               <button
                 type="button"
                 onClick={toggleSelectAllFiltered}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.1] text-xs font-medium text-zinc-200 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border-strong)] text-xs font-medium text-[var(--sv-ink-2)] cursor-pointer"
               >
                 <span>
                   {allFilteredSelected
@@ -464,16 +573,16 @@ export function LibraryView({
 
       {/* List / Empty State */}
       {filtered.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-white/[0.1] bg-[#0D1017]/70 p-14 text-center">
-          <div className="w-12 h-12 rounded-2xl bg-white/[0.04] border border-white/[0.08] flex items-center justify-center mx-auto mb-3.5">
-            <Film className="w-6 h-6 text-zinc-500" />
+        <div className="rounded-[16px] border border-dashed border-[var(--sv-border-strong)] sv-glass-float/70 p-14 text-center">
+          <div className="w-12 h-12 rounded-[16px] bg-[var(--sv-glass-card)] border border-[var(--sv-border)] flex items-center justify-center mx-auto mb-3.5">
+            <Film className="w-6 h-6 text-[var(--sv-ink-3)]" />
           </div>
-          <div className="text-base font-semibold text-zinc-200">
+          <div className="text-base font-semibold text-[var(--sv-ink-2)]">
             {recordings.length === 0
               ? "Chưa có video nào trong thư mục lưu"
               : "Không tìm thấy video khớp bộ lọc"}
           </div>
-          <div className="text-xs text-zinc-500 mt-1.5 max-w-md mx-auto">
+          <div className="text-xs text-[var(--sv-ink-3)] mt-1.5 max-w-md mx-auto">
             {recordings.length === 0
               ? "Video quay bởi app, video đã chỉnh sửa hoặc video bạn chép vào thư mục lưu video sẽ tự động xuất hiện tại đây."
               : "Thử thay đổi từ khóa tìm kiếm hoặc chọn bộ lọc khác."}
@@ -502,6 +611,39 @@ export function LibraryView({
                 return next;
               });
             };
+            const multiPartGroups = onOpenQuickMerge
+              ? (() => {
+                  const byCh = new Map<string, RecordingEntry[]>();
+                  for (const item of group.items) {
+                    if (item.isEdited || item.isExternal || getExportLock(item)) continue;
+                    const arr = byCh.get(item.channelId) ?? [];
+                    arr.push(item);
+                    byCh.set(item.channelId, arr);
+                  }
+                  const groups: RecordingEntry[][] = [];
+                  for (const arr of byCh.values()) {
+                    const sorted = [...arr].sort((a, b) => {
+                      const cmpStart = a.startedAt.localeCompare(b.startedAt);
+                      return cmpStart !== 0 ? cmpStart : a.partNumber - b.partNumber;
+                    });
+                    // Split distinct sessions so separate streams on the same day don't merge into one group.
+                    let run: RecordingEntry[] = [];
+                    for (const rec of sorted) {
+                      const prev = run[run.length - 1];
+                      if (!prev) {
+                        run.push(rec);
+                      } else if (rec.partNumber === prev.partNumber + 1) {
+                        run.push(rec);
+                      } else {
+                        if (run.length >= 2) groups.push(run);
+                        run = [rec];
+                      }
+                    }
+                    if (run.length >= 2) groups.push(run);
+                  }
+                  return groups;
+                })()
+              : [];
             return (
             <DateGroupSection
               key={group.key}
@@ -514,24 +656,48 @@ export function LibraryView({
               someSelected={groupSomeSelected}
               onToggleSelectAll={toggleGroupSelection}
             >
-              {group.items.map((entry) => {
+              {multiPartGroups.length > 0 && (
+                <div className="flex items-center gap-2 flex-wrap px-1 pb-1">
+                  {multiPartGroups.map((parts, gIdx) => (
+                    <button
+                      key={`${parts[0].channelId}-${parts[0].id}-${gIdx}`}
+                      type="button"
+                      onClick={() => onOpenQuickMerge!(parts)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--sv-accent-soft)] hover:bg-teal-500/25 border border-[var(--sv-accent-line)] text-[11px] font-medium text-[var(--sv-accent)] cursor-pointer"
+                    >
+                      <Layers className="w-3 h-3" />
+                      <span>
+                        Ghép nhanh {parts.length} phần ({parts[0].channelName})
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              {group.items.map((entry, itemIdx) => {
                 const pMeta = platformMeta(entry.platform);
-                const cornerTag = entry.isExternal ? "NGOÀI" : pMeta.tag;
+                const cornerTag = entry.isExternal ? "NGOÀI" : pMeta.label;
                 const cornerClass = entry.isExternal
-                  ? "bg-amber-500/20 text-amber-300 border-amber-500/35"
+                  ? "bg-amber-500/20 text-[var(--sv-pend)] border-amber-500/35"
                   : pMeta.badgeClass;
                 const exportLock = getExportLock(entry);
                 const isSelected = !exportLock && selectedIds.has(entry.id);
                 return (
                   <article
                     key={entry.id}
+                    style={
+                      itemIdx < 8
+                        ? ({ "--sv-idx": itemIdx } as React.CSSProperties)
+                        : undefined
+                    }
                     onClick={(e) => {
                       if (!selectionMode || exportLock) return;
                       const target = e.target as HTMLElement | null;
                       if (target?.closest("button, a, input")) return;
                       toggleSelectId(entry.id);
                     }}
-                    className={`group rounded-xl sv-card sv-card-interactive p-3.5 flex items-center justify-between gap-4 flex-wrap transition-all ${
+                    className={`group rounded-xl sv-card sv-card-interactive p-3.5 flex flex-col xl:flex-row xl:items-center justify-between gap-3 ${
+                      itemIdx < 8 ? "sv-stagger-item" : ""
+                    } ${
                       selectionMode && !exportLock ? "cursor-pointer" : ""
                     } ${
                       selectionMode && isSelected
@@ -559,10 +725,10 @@ export function LibraryView({
                           }}
                           className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 transition-colors ${
                             exportLock
-                              ? "bg-white/[0.02] border-white/[0.12] opacity-40 cursor-not-allowed"
+                              ? "bg-[var(--sv-bg-well)] border-[var(--sv-border-strong)] opacity-40 cursor-not-allowed"
                               : isSelected
                               ? "bg-teal-500 border-teal-400 text-zinc-950 cursor-pointer"
-                              : "bg-white/[0.04] border-white/[0.25] hover:border-teal-400/70 cursor-pointer"
+                              : "bg-[var(--sv-glass-card)] border-white/[0.25] hover:border-teal-400/70 cursor-pointer"
                           }`}
                         >
                           {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
@@ -573,7 +739,7 @@ export function LibraryView({
                         type="button"
                         onClick={() => setPlayingEntry(entry)}
                         title={`Phát lại ${entry.fileName}`}
-                        className="relative w-36 aspect-video rounded-lg border border-white/[0.08] overflow-hidden shrink-0 cursor-pointer group/thumb"
+                        className="relative w-36 aspect-video rounded-lg border border-[var(--sv-border)] overflow-hidden shrink-0 cursor-pointer group/thumb"
                       >
                         <VideoThumbnail
                           recordingId={entry.id}
@@ -584,22 +750,22 @@ export function LibraryView({
                           {(hasImage) => (
                             <>
                               <span
-                                className={`relative z-10 inline-flex items-center justify-center w-8 h-8 rounded-full transition-all duration-150 shadow-sm ${
+                                className={`relative z-10 inline-flex items-center justify-center w-8 h-8 rounded-full transition-[background-color,color,opacity,transform] duration-150 shadow-sm ${
                                   hasImage
                                     ? "bg-black/50 backdrop-blur-[2px] text-white/90 opacity-80 group-hover/thumb:opacity-100 group-hover/thumb:bg-teal-500"
-                                    : "bg-white/[0.08] group-hover/thumb:bg-teal-500 text-zinc-200 group-hover/thumb:text-white"
+                                    : "bg-[var(--sv-glass-pill)] group-hover/thumb:bg-teal-500 text-[var(--sv-ink-2)] group-hover/thumb:text-white"
                                 }`}
                               >
                                 <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
                               </span>
                               <span
-                                className={`absolute top-1.5 left-1.5 z-10 text-[9px] font-mono font-bold px-1.5 py-0.5 rounded border ${
+                                className={`absolute top-1.5 left-1.5 z-10 max-w-[calc(100%-12px)] truncate text-[9.5px] font-medium px-1.5 py-0.5 rounded border ${
                                   hasImage ? "backdrop-blur-sm bg-black/55 " : ""
                                 }${cornerClass}`}
                               >
                                 {cornerTag}
                               </span>
-                              <span className="absolute bottom-1 right-1.5 z-10 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-mono tabular-nums text-zinc-200">
+                              <span className="absolute bottom-1 right-1.5 z-10 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-num tabular-nums text-white">
                                 {formatDuration(entry.durationSecs)}
                               </span>
                             </>
@@ -610,11 +776,11 @@ export function LibraryView({
                       {/* Metadata */}
                       <div className="min-w-[220px] flex-1 space-y-1">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <span className="text-[15px] font-semibold text-zinc-100 truncate tracking-tight">
+                          <span className="text-[15px] font-semibold text-[var(--sv-ink)] truncate tracking-tight">
                             {entry.channelName}
                           </span>
                           {entry.isExternal ? (
-                            <span className="text-[11px] px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/30 font-medium">
+                            <span className="text-[11px] px-2 py-0.5 rounded-md bg-amber-500/15 text-[var(--sv-pend)] border border-amber-500/30 font-medium">
                               Bên Ngoài
                             </span>
                           ) : entry.isEdited ? (
@@ -622,22 +788,45 @@ export function LibraryView({
                               Đã chỉnh sửa
                             </span>
                           ) : (
-                            <span className="text-[11px] px-2 py-0.5 rounded-md bg-white/[0.05] text-zinc-300 border border-white/[0.07] font-mono">
-                              Part #{entry.partNumber}
+                            <span className="text-[11px] px-2 py-0.5 rounded-md bg-[var(--sv-glass-card)] text-[var(--sv-ink-2)] border border-[var(--sv-border)] font-num">
+                              Phần {entry.partNumber}
+                            </span>
+                          )}
+                          {entry.isPinned && (
+                            <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-md bg-teal-500/15 text-[var(--sv-accent)] border border-teal-500/25 font-medium">
+                              <Pin className="w-3 h-3" />
+                              <span>Đã ghim</span>
+                            </span>
+                          )}
+                          {entry.cloudSyncedAt && (
+                            <span
+                              title={entry.cloudRemotePath ?? "Đã đồng bộ Google Drive"}
+                              className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-md bg-emerald-500/15 text-[var(--sv-ok)] border border-emerald-500/25 font-medium"
+                            >
+                              <Cloud className="w-3 h-3" />
+                              <span>Đã lên Drive</span>
+                            </span>
+                          )}
+                          {activeUploadByRecId.has(entry.id) && (
+                            <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-md bg-sky-500/15 text-sky-300 border border-sky-500/30 font-num tabular-nums">
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                              <span>
+                                Drive {Math.round(activeUploadByRecId.get(entry.id)!.percent)}%
+                              </span>
                             </span>
                           )}
                           {entry.resolution && (
-                            <span className="text-[11px] px-2 py-0.5 rounded-md bg-teal-500/10 text-teal-300 border border-teal-500/20 font-mono">
+                            <span className="text-[11px] px-2 py-0.5 rounded-md bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] border border-teal-500/20 font-num">
                               {entry.resolution}
                             </span>
                           )}
                           {exportLock && (
                             <span
                               title={exportLock.tooltip}
-                              className={`inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-md border font-medium tabular-nums ${
+                              className={`inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-md border font-medium font-num tabular-nums ${
                                 exportLock.status === "running"
                                   ? "bg-sky-500/15 text-sky-300 border-sky-500/30"
-                                  : "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                                  : "bg-amber-500/15 text-[var(--sv-pend)] border-amber-500/30"
                               }`}
                             >
                               {exportLock.status === "running" ? (
@@ -655,28 +844,37 @@ export function LibraryView({
                           )}
                         </div>
 
-                        <div className="flex items-center gap-3 text-xs text-zinc-400 flex-wrap font-mono tabular-nums">
+                        <div className="flex items-center gap-3 text-xs text-[var(--sv-ink-3)] flex-wrap font-num tabular-nums">
                           <span>{formatBytes(entry.fileSizeBytes)}</span>
                           <span className="text-zinc-600">•</span>
                           <span>{formatDateTime(entry.startedAt)}</span>
                           <span className="text-zinc-600">•</span>
-                          <span className="font-sans text-zinc-500">
+                          <span className="font-sans text-[var(--sv-ink-3)]">
                             {entry.isExternal ? "Video bên ngoài" : pMeta.label}
                           </span>
                         </div>
 
-                        <div className="text-[11px] font-mono text-zinc-500 truncate max-w-2xl">
+                        {entry.streamTitle && (
+                          <div
+                            title={entry.streamTitle}
+                            className="text-xs text-[var(--sv-ink-2)] truncate max-w-2xl"
+                          >
+                            {entry.streamTitle}
+                          </div>
+                        )}
+
+                        <div className="text-[11px] font-mono text-[var(--sv-ink-3)] truncate max-w-2xl">
                           {entry.filePath}
                         </div>
                       </div>
                     </div>
 
                     {/* Actions */}
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex items-center gap-1.5 flex-wrap justify-end shrink-0 max-w-full">
                       <button
                         type="button"
                         onClick={() => setPlayingEntry(entry)}
-                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-xs font-medium text-white transition-colors cursor-pointer"
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg sv-btn-primary text-xs font-medium text-white transition-colors cursor-pointer"
                       >
                         <Play className="w-3.5 h-3.5 fill-current" />
                         <span>Phát lại</span>
@@ -685,9 +883,9 @@ export function LibraryView({
                         type="button"
                         onClick={() => onEdit(entry)}
                         title="Đưa vào trình chỉnh sửa để cắt, ghép, xoay, chèn chữ"
-                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-xs font-medium text-zinc-200 transition-colors cursor-pointer"
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] text-xs font-medium text-[var(--sv-ink-2)] transition-colors cursor-pointer"
                       >
-                        <Scissors className="w-3.5 h-3.5 text-teal-400" />
+                        <Scissors className="w-3.5 h-3.5 text-[var(--sv-accent)]" />
                         <span>Chỉnh sửa</span>
                       </button>
                       <button
@@ -695,10 +893,57 @@ export function LibraryView({
                         onClick={() => onOpenFolder(entry.id)}
                         title="Mở thư mục chứa file"
                         aria-label="Mở thư mục chứa file"
-                        className="p-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-zinc-300 transition-colors cursor-pointer"
+                        className="p-1.5 rounded-lg bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] text-[var(--sv-ink-2)] transition-colors cursor-pointer"
                       >
                         <FolderOpen className="w-4 h-4" />
                       </button>
+                      {onUploadToDrive && (
+                        <button
+                          type="button"
+                          disabled={activeUploadByRecId.has(entry.id)}
+                          onClick={() => onUploadToDrive(entry)}
+                          title={
+                            entry.cloudSyncedAt
+                              ? "Đẩy lại lên Google Drive"
+                              : "Đẩy video lên Google Drive"
+                          }
+                          aria-label={`Đẩy lên Drive ${entry.fileName}`}
+                          className={`p-1.5 rounded-lg border transition-colors cursor-pointer disabled:opacity-45 ${
+                            entry.cloudSyncedAt
+                              ? "bg-emerald-500/12 border-emerald-500/30 text-[var(--sv-ok)]"
+                              : "bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border-[var(--sv-border)] text-[var(--sv-ink-2)]"
+                          }`}
+                        >
+                          <Cloud className="w-4 h-4" />
+                        </button>
+                      )}
+                      {onTogglePin && (
+                        <button
+                          type="button"
+                          onClick={() => void onTogglePin(entry, !entry.isPinned)}
+                          title={
+                            entry.isPinned
+                              ? "Bỏ ghim bảo vệ (cho phép Auto-Prune xóa khi đầy đĩa)"
+                              : "Ghim bảo vệ khỏi tự động dọn đĩa (Auto-Prune)"
+                          }
+                          aria-label={
+                            entry.isPinned
+                              ? `Bỏ ghim video ${entry.fileName}`
+                              : `Ghim bảo vệ video ${entry.fileName}`
+                          }
+                          className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
+                            entry.isPinned
+                              ? "bg-[var(--sv-accent-soft)] border-[var(--sv-accent-line)] text-[var(--sv-accent)]"
+                              : "bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border-[var(--sv-border)] text-[var(--sv-ink-2)]"
+                          }`}
+                        >
+                          {entry.isPinned ? (
+                            <PinOff className="w-4 h-4" />
+                          ) : (
+                            <Pin className="w-4 h-4" />
+                          )}
+                        </button>
+                      )}
                       <button
                         type="button"
                         disabled={Boolean(exportLock)}
@@ -718,8 +963,8 @@ export function LibraryView({
                         }
                         className={`p-1.5 rounded-lg border transition-colors ${
                           exportLock
-                            ? "bg-white/[0.02] border-white/[0.06] text-zinc-600 opacity-45 cursor-not-allowed"
-                            : "bg-white/[0.04] border-white/[0.07] hover:bg-rose-500/15 hover:border-rose-500/30 hover:text-rose-300 text-zinc-500 cursor-pointer"
+                            ? "bg-[var(--sv-bg-well)] border-[var(--sv-border)] text-zinc-600 opacity-45 cursor-not-allowed"
+                            : "bg-[var(--sv-glass-card)] border-[var(--sv-border)] hover:bg-rose-500/15 hover:border-rose-500/30 hover:text-[var(--sv-rec)] text-[var(--sv-ink-3)] cursor-pointer"
                         }`}
                       >
                         <Trash2 className="w-4 h-4" />
@@ -735,29 +980,57 @@ export function LibraryView({
       )}
 
       {selectionMode && (
-        <div className="sticky bottom-4 z-30 rounded-2xl bg-[#111520]/95 backdrop-blur-md border border-white/[0.12] shadow-2xl px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
-          <div className="text-xs text-zinc-200 flex items-center gap-2 flex-wrap">
+        <div className="sticky bottom-4 z-30 rounded-[16px] sv-glass-float backdrop-blur-md border border-[var(--sv-border-strong)] shadow-2xl px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
+          <div className="text-xs text-[var(--sv-ink-2)] flex items-center gap-2 flex-wrap">
             <span>
               Đã chọn{" "}
-              <strong className="font-mono text-teal-300">
+              <strong className="font-num text-[var(--sv-accent)]">
                 {selectedEntries.length}
               </strong>{" "}
               video
             </span>
             {selectedEntries.length > 0 && (
-              <span className="text-zinc-400 font-mono">
+              <span className="text-[var(--sv-ink-3)] font-num">
                 ({formatBytes(selectedTotalBytes)})
               </span>
             )}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <button
               type="button"
               onClick={exitSelectionMode}
-              className="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-xs font-medium text-zinc-300 cursor-pointer"
+              className="px-3 py-1.5 rounded-lg bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] text-xs font-medium text-[var(--sv-ink-2)] cursor-pointer"
             >
               Hủy chọn
             </button>
+            {onOpenQuickMerge && (
+              <button
+                type="button"
+                disabled={selectedEntries.length < 2 || bulkBusy}
+                onClick={() => {
+                  onOpenQuickMerge(selectedEntries);
+                  exitSelectionMode();
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border-strong)] disabled:opacity-45 text-xs font-medium text-[var(--sv-ink)] cursor-pointer"
+              >
+                <Layers className="w-3.5 h-3.5 text-[var(--sv-accent)]" />
+                <span>Ghép video ({selectedEntries.length})</span>
+              </button>
+            )}
+            {onBulkUploadToDrive && (
+              <button
+                type="button"
+                disabled={selectedEntries.length === 0 || bulkBusy}
+                onClick={() => {
+                  onBulkUploadToDrive(selectedEntries);
+                  exitSelectionMode();
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--sv-accent-soft)] hover:bg-teal-500/25 border border-[var(--sv-accent-line)] disabled:opacity-45 text-xs font-medium text-[var(--sv-accent)] cursor-pointer"
+              >
+                <Cloud className="w-3.5 h-3.5" />
+                <span>Đẩy Drive ({selectedEntries.length})</span>
+              </button>
+            )}
             <button
               type="button"
               disabled={selectedEntries.length === 0 || bulkBusy}
@@ -781,33 +1054,36 @@ export function LibraryView({
         onCancel={() => setBulkConfirmOpen(false)}
       />
 
-      {/* Playback Modal */}
+      {/* Playback Modal (Full-app Cinema Overlay) */}
       {playingEntry && (
-        <div
-          onClick={() => setPlayingEntry(null)}
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
-        >
+        <ModalPortal>
           <div
+            onClick={() => setPlayingEntry(null)}
             role="dialog"
             aria-modal="true"
             aria-labelledby={playerTitleId}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-4xl rounded-2xl bg-[#111520] border border-white/[0.1] shadow-2xl overflow-hidden"
+            className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex flex-col sv-backdrop-in"
           >
-            <div className="flex items-center justify-between px-5 py-3.5 border-b border-white/[0.07] bg-[#0D1017]">
+            <header
+              onClick={(e) => e.stopPropagation()}
+              className="flex items-center justify-between gap-3 px-4 h-12 border-b border-white/10 bg-black/55 shrink-0"
+            >
               <div className="flex items-center gap-2.5 min-w-0">
                 <span
-                  className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border shrink-0 ${
+                  className={`text-[10px] font-medium px-1.5 py-0.5 rounded border whitespace-nowrap shrink-0 ${
                     playingEntry.isExternal
-                      ? "bg-amber-500/20 text-amber-300 border-amber-500/35"
+                      ? "bg-amber-500/20 text-[var(--sv-pend)] border-amber-500/35"
                       : platformMeta(playingEntry.platform).badgeClass
                   }`}
                 >
                   {playingEntry.isExternal
                     ? "NGOÀI"
-                    : platformMeta(playingEntry.platform).tag}
+                    : platformMeta(playingEntry.platform).label}
                 </span>
-                <h2 id={playerTitleId} className="text-sm font-semibold text-zinc-100 truncate">
+                <h2
+                  id={playerTitleId}
+                  className="text-sm font-semibold text-zinc-100 truncate"
+                >
                   {playingEntry.channelName} — {playingEntry.fileName}
                 </h2>
               </div>
@@ -815,18 +1091,25 @@ export function LibraryView({
                 type="button"
                 onClick={() => setPlayingEntry(null)}
                 aria-label="Đóng trình phát"
-                className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.07] transition-colors cursor-pointer"
+                className="p-1.5 rounded-lg text-zinc-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
-            </div>
-            <div className="relative bg-black aspect-video w-full flex items-center justify-center">
+            </header>
+
+            <div
+              onClick={() => setPlayingEntry(null)}
+              className="sv-cinema-stage relative flex-1 min-h-0 w-full p-3 sm:p-4 flex items-center justify-center overflow-hidden"
+            >
               {playbackError ? (
-                <div className="p-6 text-center space-y-3 max-w-md">
-                  <div className="text-sm font-medium text-zinc-200">
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="p-6 text-center space-y-3 max-w-md max-h-full overflow-y-auto rounded-2xl sv-glass-float border border-white/15"
+                >
+                  <div className="text-sm font-medium text-zinc-100">
                     Trình phát mặc định không hỗ trợ định dạng hoặc codec của file này
                   </div>
-                  <div className="text-xs text-zinc-400">
+                  <div className="text-xs text-zinc-300">
                     Bạn có thể mở video trong trang Chỉnh sửa (có chế độ Proxy mượt) hoặc mở trực tiếp bằng trình phát của Windows.
                   </div>
                   <div className="flex items-center justify-center gap-2 pt-1">
@@ -837,34 +1120,70 @@ export function LibraryView({
                         setPlayingEntry(null);
                         onEdit(target);
                       }}
-                      className="px-3.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-xs font-semibold text-white cursor-pointer"
+                      className="px-3.5 py-1.5 rounded-lg sv-btn-primary text-xs font-semibold text-white cursor-pointer"
                     >
                       Mở trong Chỉnh sửa
                     </button>
                     <button
                       type="button"
                       onClick={() => onOpenFolder(playingEntry.id)}
-                      className="px-3.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-xs text-zinc-200 cursor-pointer"
+                      className="px-3.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs text-zinc-100 cursor-pointer"
                     >
                       Mở thư mục
                     </button>
                   </div>
                 </div>
+              ) : previewPort <= 0 ? (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="p-6 text-center text-xs text-zinc-300 rounded-2xl sv-glass-float border border-white/15"
+                >
+                  Trình phát xem trước chưa sẵn sàng trên trình duyệt này. Mở bằng ứng dụng StreamVault hoặc bấm &ldquo;Mở thư mục&rdquo;.
+                </div>
               ) : (
-                <video
-                  src={`http://127.0.0.1:${previewPort}/recordings/${encodeURIComponent(playingEntry.id)}`}
-                  controls
-                  autoPlay
-                  preload="auto"
-                  playsInline
-                  muted={discreetMode}
-                  onError={() => setPlaybackError(true)}
-                  className="w-full h-full object-contain"
-                />
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  style={
+                    {
+                      aspectRatio: playbackAspect,
+                      "--sv-media-ratio": String(
+                        aspectRatioNumber(playbackAspect)
+                      ),
+                    } as React.CSSProperties
+                  }
+                  className="sv-cinema-media relative max-w-full max-h-full rounded-lg overflow-hidden bg-black"
+                >
+                  <video
+                    src={`http://127.0.0.1:${previewPort}/recordings/${encodeURIComponent(playingEntry.id)}`}
+                    controls
+                    autoPlay
+                    preload="auto"
+                    playsInline
+                    muted={discreetMode}
+                    onLoadedMetadata={(e) => {
+                      const v = e.currentTarget;
+                      if (v.videoWidth > 0 && v.videoHeight > 0) {
+                        setPlaybackAspect(
+                          formatMediaAspect(v.videoWidth, v.videoHeight)
+                        );
+                      }
+                    }}
+                    onResize={(e) => {
+                      const v = e.currentTarget;
+                      if (v.videoWidth > 0 && v.videoHeight > 0) {
+                        setPlaybackAspect(
+                          formatMediaAspect(v.videoWidth, v.videoHeight)
+                        );
+                      }
+                    }}
+                    onError={() => setPlaybackError(true)}
+                    className="absolute inset-0 w-full h-full object-contain"
+                  />
+                </div>
               )}
             </div>
           </div>
-        </div>
+        </ModalPortal>
       )}
     </div>
   );

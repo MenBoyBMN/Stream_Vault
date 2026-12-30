@@ -233,7 +233,7 @@ export function ExportChannelsModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-[var(--sv-overlay)] backdrop-blur-sm flex items-center justify-center p-4 sv-backdrop-in"
       onClick={onClose}
     >
       <div
@@ -241,18 +241,18 @@ export function ExportChannelsModal({
         aria-modal="true"
         aria-labelledby={exportTitleId}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-2xl max-h-[88vh] rounded-2xl bg-[#10141D] border border-white/[0.1] shadow-2xl flex flex-col overflow-hidden"
+        className="w-full max-w-2xl max-h-[88vh] rounded-[16px] sv-glass-float border border-[var(--sv-border-strong)] shadow-2xl flex flex-col overflow-hidden sv-modal-in"
       >
-        <div className="px-5 py-4 border-b border-white/[0.07] flex items-center justify-between">
+        <div className="px-5 py-4 border-b border-[var(--sv-border)] flex items-center justify-between">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-teal-500/15 border border-teal-500/30 flex items-center justify-center text-teal-400">
+            <div className="w-8 h-8 rounded-lg bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-line)] flex items-center justify-center text-[var(--sv-accent)]">
               <Download className="w-4 h-4" />
             </div>
             <div>
-              <h2 id={exportTitleId} className="text-sm font-semibold text-zinc-100">
+              <h2 id={exportTitleId} className="text-sm font-semibold text-[var(--sv-ink)]">
                 Xuất danh sách kênh để chia sẻ
               </h2>
-              <p className="text-[11px] text-zinc-400">
+              <p className="text-[11px] text-[var(--sv-ink-3)]">
                 Xuất URL, tên hiển thị, nhóm kênh và cấu hình riêng từng kênh (không bao gồm cookies hay video).
               </p>
             </div>
@@ -261,16 +261,16 @@ export function ExportChannelsModal({
             type="button"
             onClick={onClose}
             aria-label="Đóng cửa sổ xuất danh sách kênh"
-            className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.07] cursor-pointer"
+            className="p-1.5 rounded-lg text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] hover:bg-[var(--sv-glass-card-hover)] cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="p-4 space-y-3 border-b border-white/[0.06] bg-black/20">
+        <div className="p-4 space-y-3 border-b border-[var(--sv-border)] bg-[var(--sv-bg-well)]">
           <div className="flex items-center gap-2 flex-wrap">
             <div className="relative flex-1 min-w-[200px]">
-              <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
+              <Search className="w-3.5 h-3.5 text-[var(--sv-ink-3)] absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 value={search}
@@ -284,7 +284,7 @@ export function ExportChannelsModal({
               onChange={(e) =>
                 setPlatformFilter(e.target.value as Platform | "all")
               }
-              className="px-2.5 py-1.5 rounded-lg sv-input text-xs cursor-pointer"
+              className="rounded-lg sv-input text-xs"
             >
               <option value="all">Tất cả nền tảng ({channels.length})</option>
               {presentPlatforms.map((p) => (
@@ -296,21 +296,21 @@ export function ExportChannelsModal({
             <button
               type="button"
               onClick={selectVisible}
-              className="px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[11px] text-zinc-200 cursor-pointer"
+              className="px-2.5 py-1.5 rounded-lg bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] text-[11px] text-[var(--sv-ink-2)] cursor-pointer"
             >
               Chọn tất cả
             </button>
             <button
               type="button"
               onClick={deselectVisible}
-              className="px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[11px] text-zinc-400 cursor-pointer"
+              className="px-2.5 py-1.5 rounded-lg bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] text-[11px] text-[var(--sv-ink-3)] cursor-pointer"
             >
               Bỏ chọn
             </button>
           </div>
 
           <div className="space-y-1.5">
-            <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer select-none">
+            <label className="flex items-center gap-2 text-xs text-[var(--sv-ink-2)] cursor-pointer select-none">
               <input
                 type="checkbox"
                 checked={includeGroups}
@@ -318,11 +318,11 @@ export function ExportChannelsModal({
                 className="accent-teal-500 cursor-pointer"
               />
               <span>Kèm cấu trúc nhóm kênh</span>
-              <span className="text-[11px] text-zinc-500">
+              <span className="text-[11px] text-[var(--sv-ink-3)]">
                 ({groups.length > 0 ? `${groups.length} nhóm hiện có` : "Hiện chưa có nhóm nào"})
               </span>
             </label>
-            <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer select-none">
+            <label className="flex items-center gap-2 text-xs text-[var(--sv-ink-2)] cursor-pointer select-none">
               <input
                 type="checkbox"
                 checked={includeAvatars}
@@ -330,7 +330,7 @@ export function ExportChannelsModal({
                 className="accent-teal-500 cursor-pointer"
               />
               <span>Kèm ảnh đại diện kênh</span>
-              <span className="text-[11px] text-zinc-500">
+              <span className="text-[11px] text-[var(--sv-ink-3)]">
                 (Mặc định tắt để file/mã chia sẻ siêu nhẹ chỉ vài KB)
               </span>
             </label>
@@ -339,7 +339,7 @@ export function ExportChannelsModal({
 
         <div className="flex-1 overflow-y-auto p-4 space-y-1.5 min-h-[180px]">
           {visibleChannels.length === 0 ? (
-            <div className="text-center py-8 text-xs text-zinc-500">
+            <div className="text-center py-8 text-xs text-[var(--sv-ink-3)]">
               Không có kênh nào khớp bộ lọc.
             </div>
           ) : (
@@ -352,8 +352,8 @@ export function ExportChannelsModal({
                   key={ch.id}
                   className={`flex items-center gap-3 px-3 py-2 rounded-lg border cursor-pointer transition-colors ${
                     checked
-                      ? "bg-white/[0.04] border-teal-500/35"
-                      : "bg-black/20 border-white/[0.05] opacity-65"
+                      ? "bg-[var(--sv-glass-card)] border-[var(--sv-accent-line)]"
+                      : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] opacity-65"
                   }`}
                 >
                   <input
@@ -363,36 +363,36 @@ export function ExportChannelsModal({
                     className="accent-teal-500 cursor-pointer shrink-0"
                   />
                   <span
-                    className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border shrink-0 ${meta.badgeClass}`}
+                    className={`text-[10px] font-medium px-1.5 py-0.5 rounded border whitespace-nowrap shrink-0 ${meta.badgeClass}`}
                   >
-                    {meta.tag}
+                    {meta.label}
                   </span>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-xs font-medium text-zinc-100 truncate">
+                      <span className="text-xs font-medium text-[var(--sv-ink)] truncate">
                         {ch.displayName}
                       </span>
                       {groupName && includeGroups && (
-                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-teal-500/12 text-teal-300 border border-teal-500/25 truncate max-w-[160px]">
+                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] border border-teal-500/25 truncate max-w-[160px]">
                           {groupName}
                         </span>
                       )}
                       {!ch.enabled && (
-                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-zinc-800 text-zinc-400 border border-zinc-700">
+                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-[var(--sv-bg-well)] text-[var(--sv-ink-3)] border border-zinc-700">
                           Tạm dừng
                         </span>
                       )}
                       {ch.avatarImages.length > 0 && includeAvatars && (
-                        <span className="text-[10px] text-teal-300/80">
+                        <span className="text-[10px] text-[var(--sv-accent)]/80">
                           +{ch.avatarImages.length} ảnh
                         </span>
                       )}
                     </div>
-                    <div className="text-[11px] font-mono text-zinc-500 truncate">
+                    <div className="text-[11px] font-mono text-[var(--sv-ink-3)] truncate">
                       {ch.url}
                     </div>
                   </div>
-                  <div className="text-[10.5px] font-mono text-zinc-500 shrink-0 hidden sm:block">
+                  <div className="text-[10.5px] font-mono text-[var(--sv-ink-3)] shrink-0 hidden sm:block">
                     {ch.resolutionOverride ?? "Mặc định"} •{" "}
                     {engineLabel(ch.engineOverride)}
                   </div>
@@ -402,13 +402,13 @@ export function ExportChannelsModal({
           )}
         </div>
 
-        <div className="px-5 py-3.5 border-t border-white/[0.07] bg-black/25 space-y-2.5">
+        <div className="px-5 py-3.5 border-t border-[var(--sv-border)] bg-[var(--sv-bg-well)] space-y-2.5">
           {feedback && (
             <div
               className={`rounded-lg px-3 py-2 text-xs flex items-center gap-2 border ${
                 feedback.type === "ok"
-                  ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-200"
-                  : "bg-rose-500/10 border-rose-500/30 text-rose-200"
+                  ? "bg-emerald-500/10 border-emerald-500/30 text-[var(--sv-ok)]"
+                  : "bg-rose-500/10 border-rose-500/30 text-[var(--sv-rec)]"
               }`}
             >
               {feedback.type === "ok" ? (
@@ -421,9 +421,9 @@ export function ExportChannelsModal({
           )}
 
           <div className="flex items-center justify-between gap-3 flex-wrap">
-            <span className="text-xs text-zinc-400">
+            <span className="text-xs text-[var(--sv-ink-3)]">
               Đã chọn{" "}
-              <strong className="text-teal-300 font-mono">
+              <strong className="text-[var(--sv-accent)] font-num">
                 {selectedIds.size}
               </strong>{" "}
               / {channels.length} kênh
@@ -433,10 +433,10 @@ export function ExportChannelsModal({
                 type="button"
                 onClick={handleCopyJson}
                 disabled={busy || selectedIds.size === 0}
-                className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.09] disabled:opacity-45 text-xs font-medium text-zinc-200 transition-colors cursor-pointer"
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] disabled:opacity-45 text-xs font-medium text-[var(--sv-ink-2)] transition-colors cursor-pointer"
               >
                 {copied ? (
-                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  <Check className="w-3.5 h-3.5 text-[var(--sv-ok)]" />
                 ) : (
                   <Copy className="w-3.5 h-3.5" />
                 )}
@@ -446,7 +446,7 @@ export function ExportChannelsModal({
                 type="button"
                 onClick={handleSaveFile}
                 disabled={busy || selectedIds.size === 0}
-                className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:opacity-45 text-xs font-semibold text-white transition-colors cursor-pointer"
+                className="flex items-center gap-1.5 px-4 py-2 rounded-lg sv-btn-primary disabled:opacity-45 text-xs font-semibold text-white transition-colors cursor-pointer"
               >
                 <FileJson className="w-3.5 h-3.5" />
                 <span>Lưu thành file .json</span>
@@ -601,7 +601,7 @@ export function ImportChannelsModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-[var(--sv-overlay)] backdrop-blur-sm flex items-center justify-center p-4 sv-backdrop-in"
       onClick={onClose}
     >
       <div
@@ -609,18 +609,18 @@ export function ImportChannelsModal({
         aria-modal="true"
         aria-labelledby={importTitleId}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-2xl max-h-[88vh] rounded-2xl bg-[#10141D] border border-white/[0.1] shadow-2xl flex flex-col overflow-hidden"
+        className="w-full max-w-2xl max-h-[88vh] rounded-[16px] sv-glass-float border border-[var(--sv-border-strong)] shadow-2xl flex flex-col overflow-hidden sv-modal-in"
       >
-        <div className="px-5 py-4 border-b border-white/[0.07] flex items-center justify-between">
+        <div className="px-5 py-4 border-b border-[var(--sv-border)] flex items-center justify-between">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-teal-500/15 border border-teal-500/30 flex items-center justify-center text-teal-400">
+            <div className="w-8 h-8 rounded-lg bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-line)] flex items-center justify-center text-[var(--sv-accent)]">
               <Upload className="w-4 h-4" />
             </div>
             <div>
-              <h2 id={importTitleId} className="text-sm font-semibold text-zinc-100">
+              <h2 id={importTitleId} className="text-sm font-semibold text-[var(--sv-ink)]">
                 Nạp danh sách kênh được chia sẻ
               </h2>
-              <p className="text-[11px] text-zinc-400">
+              <p className="text-[11px] text-[var(--sv-ink-3)]">
                 Chọn file `.json` được xuất từ máy khác hoặc dán trực tiếp mã JSON / danh sách link.
               </p>
             </div>
@@ -629,25 +629,25 @@ export function ImportChannelsModal({
             type="button"
             onClick={onClose}
             aria-label="Đóng cửa sổ nạp danh sách kênh"
-            className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.07] cursor-pointer"
+            className="p-1.5 rounded-lg text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] hover:bg-[var(--sv-glass-card-hover)] cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="p-4 space-y-3 border-b border-white/[0.06] bg-black/20">
+        <div className="p-4 space-y-3 border-b border-[var(--sv-border)] bg-[var(--sv-bg-well)]">
           <div className="flex items-center gap-2.5 flex-wrap">
             <button
               type="button"
               onClick={handlePickFile}
               disabled={loadingPreview || importing}
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-teal-600/20 hover:bg-teal-600/30 border border-teal-500/35 text-xs font-medium text-teal-200 transition-colors cursor-pointer"
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-teal-600/20 hover:bg-teal-600/30 border border-[var(--sv-accent-line)] text-xs font-medium text-[var(--sv-accent)] transition-colors cursor-pointer"
             >
               <FolderOpen className="w-3.5 h-3.5" />
               <span>Chọn file .json từ máy</span>
             </button>
             {sourceLabel && (
-              <span className="text-[11px] font-mono text-zinc-400 truncate max-w-[360px]">
+              <span className="text-[11px] font-mono text-[var(--sv-ink-3)] truncate max-w-[360px]">
                 Nguồn: {sourceLabel}
               </span>
             )}
@@ -668,7 +668,7 @@ export function ImportChannelsModal({
               className="w-full px-3 py-2 rounded-lg sv-input text-xs font-mono resize-y"
             />
             <div className="flex items-center justify-between gap-2">
-              <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer select-none">
+              <label className="flex items-center gap-2 text-xs text-[var(--sv-ink-2)] cursor-pointer select-none">
                 <input
                   type="checkbox"
                   checked={overwriteDuplicates}
@@ -681,7 +681,7 @@ export function ImportChannelsModal({
                 type="button"
                 onClick={() => void handleParseText()}
                 disabled={loadingPreview || importing || !rawText.trim()}
-                className="px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.09] disabled:opacity-45 text-xs font-medium text-zinc-200 cursor-pointer"
+                className="px-3 py-1.5 rounded-lg bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] disabled:opacity-45 text-xs font-medium text-[var(--sv-ink-2)] cursor-pointer"
               >
                 {loadingPreview ? "Đang đọc..." : "Kiểm tra mã dán"}
               </button>
@@ -691,37 +691,37 @@ export function ImportChannelsModal({
 
         <div className="flex-1 overflow-y-auto p-4 space-y-2 min-h-[170px]">
           {!preview ? (
-            <div className="text-center py-8 text-xs text-zinc-500">
+            <div className="text-center py-8 text-xs text-[var(--sv-ink-3)]">
               Chọn file `.json` hoặc dán mã chia sẻ ở trên để xem trước danh sách kênh trước khi nạp.
             </div>
           ) : (
             <>
               <div className="flex items-center justify-between gap-2 text-[11px] pb-1 flex-wrap">
                 <div className="flex items-center gap-2 flex-wrap">
-                  <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono">
+                  <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-[var(--sv-ok)] border border-emerald-500/30 font-num">
                     {preview.newCount} mới
                   </span>
-                  <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-mono">
+                  <span className="px-2 py-0.5 rounded bg-amber-500/15 text-[var(--sv-pend)] border border-amber-500/30 font-num">
                     {preview.duplicateCount} trùng URL
                   </span>
                   {preview.groups.length > 0 && (
-                    <span className="px-2 py-0.5 rounded bg-teal-500/15 text-teal-300 border border-teal-500/30 font-mono">
+                    <span className="px-2 py-0.5 rounded bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] border border-[var(--sv-accent-line)] font-num">
                       {preview.groups.length} nhóm
                     </span>
                   )}
                   {preview.invalidCount > 0 && (
-                    <span className="px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30 font-mono">
+                    <span className="px-2 py-0.5 rounded bg-rose-500/15 text-[var(--sv-rec)] border border-rose-500/30 font-num">
                       {preview.invalidCount} lỗi
                     </span>
                   )}
                 </div>
-                <span className="text-zinc-500 font-mono">
+                <span className="text-[var(--sv-ink-3)] font-num">
                   Tổng: {preview.totalCount} kênh
                 </span>
               </div>
 
               {preview.groups.length > 0 && (
-                <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer select-none px-1 pb-1">
+                <label className="flex items-center gap-2 text-xs text-[var(--sv-ink-2)] cursor-pointer select-none px-1 pb-1">
                   <input
                     type="checkbox"
                     checked={applyGroups}
@@ -744,8 +744,8 @@ export function ImportChannelsModal({
                       !item.valid
                         ? "bg-rose-500/5 border-rose-500/25 opacity-75"
                         : checked
-                        ? "bg-white/[0.04] border-teal-500/35 cursor-pointer"
-                        : "bg-black/20 border-white/[0.05] opacity-65 cursor-pointer"
+                        ? "bg-[var(--sv-glass-card)] border-[var(--sv-accent-line)] cursor-pointer"
+                        : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] opacity-65 cursor-pointer"
                     }`}
                   >
                     <input
@@ -757,45 +757,45 @@ export function ImportChannelsModal({
                     />
                     {meta ? (
                       <span
-                        className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border shrink-0 ${meta.badgeClass}`}
+                        className={`text-[10px] font-medium px-1.5 py-0.5 rounded border whitespace-nowrap shrink-0 ${meta.badgeClass}`}
                       >
-                        {meta.tag}
+                        {meta.label}
                       </span>
                     ) : (
-                      <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border shrink-0 bg-rose-500/15 text-rose-300 border-rose-500/30">
+                      <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border shrink-0 bg-rose-500/15 text-[var(--sv-rec)] border-rose-500/30">
                         ERR
                       </span>
                     )}
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2 flex-wrap">
-                        <span className="text-xs font-medium text-zinc-100 truncate">
+                        <span className="text-xs font-medium text-[var(--sv-ink)] truncate">
                           {item.displayName}
                         </span>
                         {!item.valid ? (
-                          <span className="text-[10px] text-rose-300">
+                          <span className="text-[10px] text-[var(--sv-rec)]">
                             {item.error ?? "Không hợp lệ"}
                           </span>
                         ) : item.isDuplicate ? (
-                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-amber-500/15 text-[var(--sv-pend)] border border-amber-500/30">
                             {overwriteDuplicates ? "Sẽ cập nhật đè" : "Đã có (bỏ qua)"}
                           </span>
                         ) : (
-                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-500/15 text-[var(--sv-ok)] border border-emerald-500/30">
                             Mới
                           </span>
                         )}
                         {item.groupName && applyGroups && (
-                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-teal-500/12 text-teal-300 border border-teal-500/25 truncate max-w-[160px]">
+                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] border border-teal-500/25 truncate max-w-[160px]">
                             {item.groupName}
                           </span>
                         )}
                         {item.avatarsCount > 0 && (
-                          <span className="text-[10px] text-teal-300/80">
+                          <span className="text-[10px] text-[var(--sv-accent)]/80">
                             +{item.avatarsCount} ảnh
                           </span>
                         )}
                       </div>
-                      <div className="text-[11px] font-mono text-zinc-500 truncate">
+                      <div className="text-[11px] font-mono text-[var(--sv-ink-3)] truncate">
                         {item.normalizedUrl ?? item.rawUrl}
                       </div>
                     </div>
@@ -806,16 +806,16 @@ export function ImportChannelsModal({
           )}
         </div>
 
-        <div className="px-5 py-3.5 border-t border-white/[0.07] bg-black/25 space-y-2.5">
+        <div className="px-5 py-3.5 border-t border-[var(--sv-border)] bg-[var(--sv-bg-well)] space-y-2.5">
           {error && (
-            <div className="rounded-lg px-3 py-2 text-xs flex items-center gap-2 border bg-rose-500/10 border-rose-500/30 text-rose-200">
+            <div className="rounded-lg px-3 py-2 text-xs flex items-center gap-2 border bg-rose-500/10 border-rose-500/30 text-[var(--sv-rec)]">
               <AlertCircle className="w-3.5 h-3.5 shrink-0" />
               <span>{error}</span>
             </div>
           )}
 
           {result && (
-            <div className="rounded-lg px-3 py-2 text-xs flex items-center gap-2 border bg-emerald-500/10 border-emerald-500/30 text-emerald-200">
+            <div className="rounded-lg px-3 py-2 text-xs flex items-center gap-2 border bg-emerald-500/10 border-emerald-500/30 text-[var(--sv-ok)]">
               <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
               <span>
                 Hoàn tất: đã thêm mới <strong>{result.addedCount}</strong> kênh
@@ -840,7 +840,7 @@ export function ImportChannelsModal({
             <button
               type="button"
               onClick={onClose}
-              className="px-3.5 py-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.08] text-xs font-medium text-zinc-200 cursor-pointer"
+              className="px-3.5 py-2 rounded-lg bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] text-xs font-medium text-[var(--sv-ink-2)] cursor-pointer"
             >
               {result ? "Đóng" : "Hủy"}
             </button>
@@ -848,7 +848,7 @@ export function ImportChannelsModal({
               type="button"
               onClick={handleConfirmImport}
               disabled={importing || loadingPreview || actionableCount === 0}
-              className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:opacity-45 text-xs font-semibold text-white transition-colors cursor-pointer disabled:cursor-not-allowed"
+              className="flex items-center gap-1.5 px-4 py-2 rounded-lg sv-btn-primary disabled:opacity-45 text-xs font-semibold text-white transition-colors cursor-pointer disabled:cursor-not-allowed"
             >
               <Upload className="w-3.5 h-3.5" />
               <span>

@@ -36,14 +36,14 @@ const TAG_META: {
   {
     id: "idea",
     label: "Ý tưởng",
-    pillClass: "bg-teal-500/12 text-teal-300 border-teal-500/30",
-    activeClass: "bg-teal-500/22 text-teal-200 border-teal-400/50",
+    pillClass: "bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] border-[var(--sv-accent-line)]",
+    activeClass: "bg-teal-500/22 text-[var(--sv-accent)] border-[var(--sv-accent-line)]",
   },
   {
     id: "bugfix",
     label: "Sửa lỗi",
-    pillClass: "bg-rose-500/12 text-rose-300 border-rose-500/30",
-    activeClass: "bg-rose-500/22 text-rose-200 border-rose-400/50",
+    pillClass: "bg-rose-500/12 text-[var(--sv-rec)] border-rose-500/30",
+    activeClass: "bg-rose-500/22 text-[var(--sv-rec)] border-rose-400/50",
   },
   {
     id: "channel",
@@ -54,8 +54,8 @@ const TAG_META: {
   {
     id: "general",
     label: "Chung",
-    pillClass: "bg-zinc-500/12 text-zinc-300 border-zinc-500/30",
-    activeClass: "bg-zinc-500/25 text-zinc-100 border-zinc-400/50",
+    pillClass: "bg-zinc-500/12 text-[var(--sv-ink-2)] border-zinc-500/30",
+    activeClass: "bg-zinc-500/25 text-[var(--sv-ink)] border-zinc-400/50",
   },
 ];
 
@@ -389,34 +389,34 @@ export function NotesDrawer({
   return (
     <div
       onClick={() => void handleClose()}
-      className="fixed inset-0 z-50 bg-black/65 backdrop-blur-xs flex justify-end"
+      className="fixed inset-0 z-50 bg-[var(--sv-overlay)] backdrop-blur-xs flex justify-end sv-backdrop-in"
     >
       <aside
         role="dialog"
         aria-modal="true"
         aria-label="Ghi chú nhanh"
         onClick={(e) => e.stopPropagation()}
-        className={`h-full bg-[#0D1017] border-l border-white/[0.1] shadow-2xl flex flex-col transition-all duration-200 max-w-full ${
+        className={`h-full sv-glass-float border-l border-[var(--sv-border-strong)] shadow-2xl flex flex-col transition-[width] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] max-w-full sv-drawer-in ${
           wide ? "w-[760px]" : "w-[460px]"
         }`}
       >
         {/* Header */}
-        <div className="px-4 py-3 border-b border-white/[0.07] bg-[#0A0D13] flex items-center justify-between gap-2 shrink-0">
+        <div className="px-4 py-3 border-b border-[var(--sv-border)] bg-[var(--sv-bg-well)] flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
-            <StickyNote className="w-4 h-4 text-teal-400 shrink-0" />
-            <h2 className="text-sm font-semibold text-zinc-100 truncate">
+            <StickyNote className="w-4 h-4 text-[var(--sv-accent)] shrink-0" />
+            <h2 className="text-sm font-semibold text-[var(--sv-ink)] truncate">
               Ghi chú & Ý tưởng
             </h2>
-            <span className="text-[10px] font-mono text-zinc-400 px-1.5 py-0.5 rounded bg-white/[0.05] tabular-nums">
+            <span className="text-[10px] font-num text-[var(--sv-ink-3)] px-1.5 py-0.5 rounded bg-[var(--sv-glass-card)] tabular-nums">
               {notes.length}
             </span>
             {saving ? (
-              <span className="inline-flex items-center gap-1 text-[11px] text-zinc-400">
+              <span className="inline-flex items-center gap-1 text-[11px] text-[var(--sv-ink-3)]">
                 <Loader2 className="w-3 h-3 animate-spin" />
                 <span>Đang lưu...</span>
               </span>
             ) : savedNotice ? (
-              <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400">
+              <span className="inline-flex items-center gap-1 text-[11px] text-[var(--sv-ok)]">
                 <Check className="w-3 h-3" />
                 <span>Đã lưu</span>
               </span>
@@ -427,7 +427,7 @@ export function NotesDrawer({
             <button
               type="button"
               onClick={handleCreateNote}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-xs font-semibold text-white cursor-pointer"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg sv-btn-primary text-xs font-semibold text-white cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>Mới</span>
@@ -436,10 +436,10 @@ export function NotesDrawer({
               type="button"
               onClick={handleExportMarkdown}
               title="Copy toàn bộ ghi chú dạng Markdown (.md)"
-              className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.07] cursor-pointer"
+              className="p-1.5 rounded-lg text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] hover:bg-[var(--sv-glass-card-hover)] cursor-pointer"
             >
               {copied ? (
-                <Check className="w-4 h-4 text-emerald-400" />
+                <Check className="w-4 h-4 text-[var(--sv-ok)]" />
               ) : (
                 <Download className="w-4 h-4" />
               )}
@@ -449,7 +449,7 @@ export function NotesDrawer({
               onClick={() => setWide((w) => !w)}
               title={wide ? "Thu gọn ngăn" : "Mở rộng ngăn ghi chú"}
               aria-label={wide ? "Thu gọn ngăn" : "Mở rộng ngăn ghi chú"}
-              className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.07] cursor-pointer"
+              className="p-1.5 rounded-lg text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] hover:bg-[var(--sv-glass-card-hover)] cursor-pointer"
             >
               {wide ? (
                 <Minimize2 className="w-4 h-4" />
@@ -461,7 +461,7 @@ export function NotesDrawer({
               type="button"
               onClick={() => void handleClose()}
               aria-label="Đóng ghi chú"
-              className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.07] cursor-pointer"
+              className="p-1.5 rounded-lg text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] hover:bg-[var(--sv-glass-card-hover)] cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
@@ -469,28 +469,28 @@ export function NotesDrawer({
         </div>
 
         {error && (
-          <div className="mx-3 mt-2.5 rounded-lg bg-rose-500/15 border border-rose-500/30 px-3 py-2 text-xs text-rose-200">
+          <div className="mx-3 mt-2.5 rounded-lg bg-rose-500/15 border border-rose-500/30 px-3 py-2 text-xs text-[var(--sv-rec)]">
             {error}
           </div>
         )}
 
         {/* Search + Tag filter */}
-        <div className="p-3 border-b border-white/[0.07] space-y-2 shrink-0">
+        <div className="p-3 border-b border-[var(--sv-border)] space-y-2 shrink-0">
           <div className="relative">
-            <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Search className="w-3.5 h-3.5 text-[var(--sv-ink-3)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Tìm trong ghi chú..."
-              className="w-full pl-8 pr-7 py-1.5 rounded-lg sv-input text-xs placeholder:text-zinc-500"
+              className="w-full pl-8 pr-7 py-1.5 rounded-lg sv-input text-xs placeholder:text-[var(--sv-ink-3)]"
             />
             {search && (
               <button
                 type="button"
                 onClick={() => setSearch("")}
                 aria-label="Xóa tìm kiếm ghi chú"
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--sv-ink-3)] hover:text-[var(--sv-ink-2)] cursor-pointer"
               >
                 <X className="w-3 h-3" />
               </button>
@@ -503,8 +503,8 @@ export function NotesDrawer({
               onClick={() => setTagFilter("all")}
               className={`px-2 py-0.5 rounded-md text-[11px] font-medium border cursor-pointer ${
                 tagFilter === "all"
-                  ? "bg-white/[0.1] border-white/[0.2] text-zinc-100"
-                  : "bg-transparent border-white/[0.06] text-zinc-400 hover:text-zinc-200"
+                  ? "bg-white/[0.1] border-white/[0.2] text-[var(--sv-ink)]"
+                  : "bg-transparent border-[var(--sv-border)] text-[var(--sv-ink-3)] hover:text-[var(--sv-ink-2)]"
               }`}
             >
               Tất cả
@@ -517,7 +517,7 @@ export function NotesDrawer({
                 className={`px-2 py-0.5 rounded-md text-[11px] font-medium border cursor-pointer ${
                   tagFilter === t.id
                     ? t.activeClass
-                    : "bg-transparent border-white/[0.06] text-zinc-400 hover:text-zinc-200"
+                    : "bg-transparent border-[var(--sv-border)] text-[var(--sv-ink-3)] hover:text-[var(--sv-ink-2)]"
                 }`}
               >
                 {t.label}
@@ -527,13 +527,13 @@ export function NotesDrawer({
         </div>
 
         {/* Notes List Strip */}
-        <div className="max-h-48 overflow-y-auto border-b border-white/[0.07] divide-y divide-white/[0.04] shrink-0">
+        <div className="max-h-48 overflow-y-auto border-b border-[var(--sv-border)] divide-y divide-[var(--sv-border)] shrink-0">
           {loading && notes.length === 0 ? (
-            <div className="py-6 text-center text-xs text-zinc-400">
+            <div className="py-6 text-center text-xs text-[var(--sv-ink-3)]">
               Đang tải ghi chú...
             </div>
           ) : filteredNotes.length === 0 ? (
-            <div className="py-6 px-4 text-center text-xs text-zinc-500">
+            <div className="py-6 px-4 text-center text-xs text-[var(--sv-ink-3)]">
               {notes.length === 0
                 ? "Chưa có ghi chú nào. Gõ thẳng ở khung dưới hoặc bấm '+ Mới' để bắt đầu!"
                 : "Không có ghi chú nào khớp bộ lọc."}
@@ -548,16 +548,16 @@ export function NotesDrawer({
                   onClick={() => void handleSelectNote(n)}
                   className={`px-3.5 py-2 flex items-start justify-between gap-2 cursor-pointer transition-colors ${
                     selected
-                      ? "bg-teal-500/[0.09]"
-                      : "hover:bg-white/[0.03]"
+                      ? "bg-[var(--sv-accent-soft)]"
+                      : "hover:bg-[var(--sv-bg-well)]"
                   }`}
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       {n.pinned && (
-                        <Pin className="w-3 h-3 text-amber-400 shrink-0" />
+                        <Pin className="w-3 h-3 text-[var(--sv-pend)] shrink-0" />
                       )}
-                      <span className="text-xs font-semibold text-zinc-100 truncate">
+                      <span className="text-xs font-semibold text-[var(--sv-ink)] truncate">
                         {n.title || "Ghi chú không tiêu đề"}
                       </span>
                       <span
@@ -566,7 +566,7 @@ export function NotesDrawer({
                         {tm.label}
                       </span>
                     </div>
-                    <div className="text-[11px] text-zinc-400 truncate mt-0.5">
+                    <div className="text-[11px] text-[var(--sv-ink-3)] truncate mt-0.5">
                       {n.content.replace(/\n+/g, " ") || "Chưa có nội dung"}
                     </div>
                   </div>
@@ -577,7 +577,7 @@ export function NotesDrawer({
                       void handleDeleteNote(n.id);
                     }}
                     aria-label={`Xóa ghi chú ${n.title}`}
-                    className="p-1 rounded text-zinc-500 hover:text-rose-300 hover:bg-rose-500/15 shrink-0 cursor-pointer"
+                    className="p-1 rounded text-[var(--sv-ink-3)] hover:text-[var(--sv-rec)] hover:bg-rose-500/15 shrink-0 cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -599,7 +599,7 @@ export function NotesDrawer({
               }}
               placeholder="Tiêu đề ý tưởng / kế hoạch..."
               aria-label="Tiêu đề ghi chú"
-              className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg sv-input text-sm font-semibold text-zinc-100 placeholder:text-zinc-500"
+              className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg sv-input text-sm font-semibold text-[var(--sv-ink)] placeholder:text-[var(--sv-ink-3)]"
             />
             <button
               type="button"
@@ -612,8 +612,8 @@ export function NotesDrawer({
               aria-label={draftPinned ? "Bỏ ghim" : "Ghim lên đầu"}
               className={`p-2 rounded-lg border transition-colors cursor-pointer ${
                 draftPinned
-                  ? "bg-amber-500/15 border-amber-500/40 text-amber-300"
-                  : "bg-white/[0.04] border-white/[0.08] text-zinc-400 hover:text-zinc-200"
+                  ? "bg-amber-500/15 border-amber-500/40 text-[var(--sv-pend)]"
+                  : "bg-[var(--sv-glass-card)] border-[var(--sv-border)] text-[var(--sv-ink-3)] hover:text-[var(--sv-ink-2)]"
               }`}
             >
               {draftPinned ? (
@@ -637,7 +637,7 @@ export function NotesDrawer({
                   className={`px-2 py-0.5 rounded-md text-[11px] font-medium border cursor-pointer ${
                     draftTag === t.id
                       ? t.activeClass
-                      : "bg-white/[0.03] border-white/[0.07] text-zinc-400 hover:text-zinc-200"
+                      : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] text-[var(--sv-ink-3)] hover:text-[var(--sv-ink-2)]"
                   }`}
                 >
                   {t.label}
@@ -649,9 +649,9 @@ export function NotesDrawer({
               <button
                 type="button"
                 onClick={handleInsertTodo}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[11px] text-zinc-200 cursor-pointer"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] text-[11px] text-[var(--sv-ink-2)] cursor-pointer"
               >
-                <CheckSquare className="w-3 h-3 text-teal-400" />
+                <CheckSquare className="w-3 h-3 text-[var(--sv-accent)]" />
                 <span>+ Mục tick</span>
               </button>
               <button
@@ -664,9 +664,9 @@ export function NotesDrawer({
                   });
                 }}
                 title="Copy ghi chú hiện tại"
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[11px] text-zinc-300 cursor-pointer"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] text-[11px] text-[var(--sv-ink-2)] cursor-pointer"
               >
-                <Copy className="w-3 h-3 text-zinc-400" />
+                <Copy className="w-3 h-3 text-[var(--sv-ink-3)]" />
                 <span>Copy</span>
               </button>
             </div>
@@ -681,12 +681,12 @@ export function NotesDrawer({
             }}
             placeholder="Ghi lại ý tưởng, lỗi cần sửa, hoặc các việc cần làm... (Mẹo: dùng '- [ ] nội dung' để tạo mục tick)"
             aria-label="Nội dung ghi chú"
-            className="w-full flex-1 min-h-[190px] rounded-xl bg-[#090B10] border border-white/[0.08] focus:border-teal-500/50 focus:outline-none p-3 text-xs leading-relaxed text-zinc-100 placeholder:text-zinc-500 resize-none font-sans"
+            className="w-full flex-1 min-h-[190px] rounded-xl bg-[var(--sv-bg-well)] border border-[var(--sv-border)] focus:border-teal-500/50 focus:outline-none p-3 text-xs leading-relaxed text-[var(--sv-ink)] placeholder:text-[var(--sv-ink-3)] resize-none font-sans"
           />
 
           {todoLines.length > 0 && (
-            <div className="rounded-xl bg-[#090B10] border border-white/[0.07] p-2.5 space-y-1.5">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+            <div className="rounded-xl bg-[var(--sv-bg-well)] border border-[var(--sv-border)] p-2.5 space-y-1.5">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--sv-ink-3)]">
                 Checklist nhanh ({todoLines.filter((t) => t.checked).length}/{todoLines.length})
               </div>
               <div className="space-y-1 max-h-32 overflow-y-auto">
@@ -702,7 +702,7 @@ export function NotesDrawer({
                       setDraftContent(nextContent);
                       void persistDraft({ content: nextContent });
                     }}
-                    className="w-full text-left flex items-center gap-2 px-1.5 py-1 rounded hover:bg-white/[0.04] cursor-pointer"
+                    className="w-full text-left flex items-center gap-2 px-1.5 py-1 rounded hover:bg-[var(--sv-glass-card)] cursor-pointer"
                   >
                     <span
                       className={`w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0 ${
@@ -716,8 +716,8 @@ export function NotesDrawer({
                     <span
                       className={`text-xs truncate ${
                         todo.checked
-                          ? "line-through text-zinc-500"
-                          : "text-zinc-200"
+                          ? "line-through text-[var(--sv-ink-3)]"
+                          : "text-[var(--sv-ink-2)]"
                       }`}
                     >
                       {todo.text || "(Trống)"}
@@ -729,7 +729,7 @@ export function NotesDrawer({
           )}
 
           {activeNote && (
-            <div className="text-[10px] font-mono text-zinc-500 flex items-center justify-between pt-0.5">
+            <div className="text-[10px] font-mono text-[var(--sv-ink-3)] flex items-center justify-between pt-0.5">
               <span>Cập nhật: {formatDateTime(activeNote.updatedAt)}</span>
               <span>Phím tắt: Ctrl+Shift+N</span>
             </div>

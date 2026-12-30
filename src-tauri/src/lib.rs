@@ -1,21 +1,30 @@
 mod activity_log;
+mod auth_sessions;
+mod auto_prune;
 mod channel_share;
 mod cleaner;
+mod cloud_sync;
 mod commands;
 mod db;
 mod editor;
 mod editor_analysis;
+mod filename_template;
 mod library_sync;
+mod live_clips;
 mod logger;
+mod mfc;
 mod models;
 mod monitor;
+mod notifications;
 mod platform;
 mod preview_server;
 mod recorder;
 mod resolver;
 mod security;
+mod sinparty;
 mod tools;
 mod uninstaller;
+mod vod_tools;
 
 use crate::db::Database;
 use crate::models::{Channel, EngineStatus};
@@ -24,7 +33,7 @@ use crate::preview_server::{
     build_default_relay_client, start_preview_server, PreviewServerState,
 };
 use crate::security::RwLockExt;
-use crate::tools::{check_engine_status, sync_windows_autostart_on_startup};
+use crate::tools::sync_windows_autostart_on_startup;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem};
@@ -107,6 +116,79 @@ pub(crate) fn hide_alert_window(app: &tauri::AppHandle) {
     }
 }
 
+pub(crate) fn toggle_boss_key_windows(app: &tauri::AppHandle, core: &Arc<AppCore>) {
+    let lock_on_boss = {
+        let s = core.settings.read_unpoisoned();
+        s.app_pin_enabled && s.pin_lock_on_boss_key
+    };
+    if let Some(main_win) = app.get_webview_window("main") {
+        let is_visible = main_win.is_visible().unwrap_or(false);
+        if is_visible {
+            let _ = main_win.hide();
+            hide_alert_window(app);
+            let _ = app.emit(
+                "boss-key-triggered",
+                serde_json::json!({
+                    "hidden": true,
+                    "lockPin": lock_on_boss,
+                }),
+            );
+        } else {
+            show_main_window(app);
+            let _ = app.emit(
+                "boss-key-triggered",
+                serde_json::json!({
+                    "hidden": false,
+                    "lockPin": false,
+                }),
+            );
+        }
+    }
+}
+
+pub(crate) fn register_boss_key_shortcut(
+    app: &tauri::AppHandle,
+    core: &Arc<AppCore>,
+) -> Result<(), String> {
+    use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+
+    let (enabled, shortcut_str) = {
+        let s = core.settings.read_unpoisoned();
+        (s.boss_key_enabled, s.boss_key_shortcut.clone())
+    };
+    if !enabled || shortcut_str.trim().is_empty() {
+        return Ok(());
+    }
+
+    let parsed: Shortcut = shortcut_str
+        .trim()
+        .parse()
+        .map_err(|e| format!("Tổ hợp phím Boss Key không hợp lệ '{}': {}", shortcut_str, e))?;
+
+    let app_clone = app.clone();
+    let core_clone = Arc::clone(core);
+    gs.on_shortcut(parsed, move |_app, _shortcut, event| {
+        if event.state() == ShortcutState::Pressed {
+            toggle_boss_key_windows(&app_clone, &core_clone);
+        }
+    })
+    .map_err(|e| {
+        let msg = format!(
+            "Không đăng ký được phím tắt Boss Key '{}' (có thể trùng với ứng dụng khác): {}",
+            shortcut_str, e
+        );
+        activity_log::record(activity_log::ActivityLogInput::new(
+            activity_log::LogLevel::Warn,
+            activity_log::LogCategory::System,
+            "boss_key",
+            msg.clone(),
+        ));
+        msg
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let start_minimized = std::env::args().any(|a| a == "--minimized");
@@ -120,6 +202,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(move |app| {
             let app_data_dir = app
                 .path()
@@ -157,6 +240,41 @@ pub fn run() {
                 .expect("Failed to load settings");
             let _ = std::fs::create_dir_all(&settings.save_dir);
 
+            // Auto-remove legacy channels & auth artifacts for the 8 removed platforms (preserving all MP4 recordings)
+            if let Ok(removed_ids) = db.purge_removed_platform_channels() {
+                if !removed_ids.is_empty() {
+                    let img_root = app_data_dir.join("channel_images");
+                    for cid in &removed_ids {
+                        if let Ok(dir) = crate::security::safe_join_under(&img_root, cid) {
+                            let _ = std::fs::remove_dir_all(dir);
+                        }
+                    }
+                    activity_log::record(activity_log::ActivityLogInput::new(
+                        activity_log::LogLevel::Info,
+                        activity_log::LogCategory::System,
+                        "purge_removed_platforms",
+                        format!(
+                            "Đã tự động dọn {} kênh thuộc các nền tảng ngừng hỗ trợ (video MP4 cũ trong Thư viện vẫn được giữ nguyên).",
+                            removed_ids.len()
+                        ),
+                    ));
+                }
+            }
+            for removed_slug in crate::models::Platform::REMOVED_SLUGS {
+                let cookie_file = app_data_dir
+                    .join(auth_sessions::AUTH_COOKIES_DIR)
+                    .join(format!("{}.txt", removed_slug));
+                if cookie_file.exists() {
+                    let _ = std::fs::remove_file(&cookie_file);
+                }
+                let webview_dir = app_data_dir
+                    .join(auth_sessions::AUTH_WEBVIEWS_DIR)
+                    .join(removed_slug);
+                if webview_dir.exists() {
+                    let _ = std::fs::remove_dir_all(&webview_dir);
+                }
+            }
+
             if settings.ghost_mode && (!settings.auto_start || !settings.minimize_to_tray) {
                 settings.auto_start = true;
                 settings.minimize_to_tray = true;
@@ -166,6 +284,20 @@ pub fn run() {
             let synced_autostart = sync_windows_autostart_on_startup(settings.auto_start);
             if synced_autostart != settings.auto_start {
                 settings.auto_start = synced_autostart;
+                let _ = db.save_settings(&settings);
+            }
+
+            // Prune any saved in-app auth sessions whose cookie file no longer exists on disk
+            let missing_auth_platforms: Vec<crate::models::Platform> = settings
+                .platform_auth_sessions
+                .keys()
+                .copied()
+                .filter(|p| !auth_sessions::auth_cookie_file_path(&app_data_dir, *p).is_file())
+                .collect();
+            if !missing_auth_platforms.is_empty() {
+                for p in missing_auth_platforms {
+                    settings.platform_auth_sessions.remove(&p);
+                }
                 let _ = db.save_settings(&settings);
             }
 
@@ -206,10 +338,6 @@ pub fn run() {
                 }
             });
 
-            let initial_engine = tauri::async_runtime::block_on(async {
-                check_engine_status(&settings, &app_data_dir).await
-            });
-
             let core = Arc::new(AppCore {
                 db,
                 app_data_dir,
@@ -225,17 +353,27 @@ pub fn run() {
                 pending_approvals: Arc::new(Mutex::new(HashMap::new())),
                 declined_offline_streak: Arc::new(Mutex::new(HashMap::new())),
                 next_poll_at: Arc::new(Mutex::new(HashMap::new())),
-                probe_semaphore: Arc::new(Semaphore::new(8)),
+                probe_semaphore: Arc::new(Semaphore::new(
+                    std::thread::available_parallelism()
+                        .map(|n| n.get().saturating_mul(2))
+                        .unwrap_or(12)
+                        .clamp(8, 16),
+                )),
+                priority_probe_semaphore: Arc::new(Semaphore::new(6)),
                 fast_status_semaphore: Arc::new(Semaphore::new(16)),
                 platform_semaphores: Arc::new(Mutex::new(HashMap::new())),
                 preview_port,
-                engine_status: Arc::new(RwLock::new(EngineStatus {
-                    ..initial_engine
-                })),
+                engine_status: Arc::new(RwLock::new(EngineStatus::default())),
                 wake_notify: Arc::new(Notify::new()),
+                state_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                state_emit_notify: Arc::new(Notify::new()),
+                save_dir_bytes_cache: Arc::new(Mutex::new(None)),
                 editor_media,
                 editor_export_queue: Arc::new(editor::EditorExportQueue::new()),
+                cloud_upload_queue: Arc::new(cloud_sync::CloudUploadQueue::new()),
+                vod_download_queue: Arc::new(vod_tools::VodDownloadQueue::new()),
                 editor_analysis_cancels: Arc::new(Mutex::new(HashMap::new())),
+                editor_analysis_semaphore: Arc::new(Semaphore::new(2)),
                 thumb_semaphore,
                 thumb_locks,
                 screenshot_in_flight: Arc::new(Mutex::new(HashSet::new())),
@@ -245,9 +383,22 @@ pub fn run() {
                 consecutive_record_failures: Arc::new(Mutex::new(HashMap::new())),
                 library_sync_lock: Arc::new(Mutex::new(())),
                 recovery_lock: Arc::new(Mutex::new(())),
-                finalize_semaphore: Arc::new(Semaphore::new(2)),
+                finalize_semaphore: Arc::new(Semaphore::new(
+                    std::thread::available_parallelism()
+                        .map(|n| n.get() / 2)
+                        .unwrap_or(2)
+                        .clamp(2, 6),
+                )),
                 finalizing_sessions: Arc::new(Mutex::new(HashSet::new())),
+                pending_post_finalize_status: Arc::new(Mutex::new(HashMap::new())),
                 relay_verify_in_flight: Arc::new(Mutex::new(HashSet::new())),
+                channels_needing_cookies: Arc::new(Mutex::new(HashSet::new())),
+                tool_update_lock: Arc::new(Mutex::new(())),
+                tool_update_wake: Arc::new(Notify::new()),
+                tools_update_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                self_heal_last_ytdlp_at: Arc::new(Mutex::new(None)),
+                self_heal_parse_fail_streak: Arc::new(Mutex::new(0)),
+                self_heal_engine_swapped_channels: Arc::new(Mutex::new(HashSet::new())),
             });
 
             app.manage(Arc::clone(&core));
@@ -333,10 +484,9 @@ pub fn run() {
                         let app_handle = app.clone();
                         let core = app.state::<Arc<AppCore>>().inner().clone();
                         tauri::async_runtime::spawn(async move {
-                            let _ = core.editor_export_queue.cancel_all().await;
                             let _ = tokio::time::timeout(
                                 std::time::Duration::from_secs(20),
-                                core.shutdown_all_recordings(),
+                                core.shutdown_everything(),
                             )
                             .await;
                             app_handle.exit(0);
@@ -365,10 +515,48 @@ pub fn run() {
 
             app.manage(TrayIconHandle(tray_icon));
 
+            // Initialize WebView2 background transparent so native DWM blur can show through cleanly.
+            if let Some(main_win) = app.get_webview_window("main") {
+                let _ = main_win.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
+            }
+
             // Main window starts hidden in tauri.conf.json (`visible: false`);
             // only show it when launched normally without `--minimized`.
             if !start_minimized {
                 show_main_window(app.handle());
+            }
+
+            // Repair legacy Netscape cookie files once at startup (never per-poll) and sweep stale temp cookies.
+            {
+                let _ = auth_sessions::sweep_stale_temp_cookie_files();
+                let auth_dir = core.app_data_dir.join("auth_cookies");
+                if let Ok(rd) = std::fs::read_dir(&auth_dir) {
+                    for entry in rd.flatten() {
+                        let p = entry.path();
+                        if p.extension().and_then(|e| e.to_str()) == Some("txt") {
+                            let _ = auth_sessions::repair_netscape_cookie_file_if_needed(&p);
+                        }
+                    }
+                }
+            }
+
+            // Coalesced state emitter task (~180ms debounce) prevents IPC storms at 100+ channels.
+            {
+                let core_emit = Arc::clone(&core);
+                let app_emit = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        core_emit.state_emit_notify.notified().await;
+                        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                        if core_emit
+                            .state_dirty
+                            .swap(false, std::sync::atomic::Ordering::AcqRel)
+                        {
+                            let snap = core_emit.snapshot();
+                            let _ = app_emit.emit("state-updated", snap);
+                        }
+                    }
+                });
             }
 
             // Recover any interrupted recording sessions left in `.tmp_sessions`,
@@ -385,7 +573,14 @@ pub fn run() {
                         .store(true, std::sync::atomic::Ordering::Release);
                     core_recovery.recovery_done.notify_waiters();
                     core_recovery
+                        .cloud_upload_queue
+                        .restore_pending_jobs(Arc::clone(&core_recovery), app_recovery.clone())
+                        .await;
+                    core_recovery
                         .run_auto_cleanup_if_enabled(Some(&app_recovery))
+                        .await;
+                    let _ = core_recovery
+                        .try_auto_prune_by_age(Some(&app_recovery))
                         .await;
 
                     loop {
@@ -393,11 +588,57 @@ pub fn run() {
                         core_recovery
                             .run_auto_cleanup_if_enabled(Some(&app_recovery))
                             .await;
+                        let _ = core_recovery
+                            .try_auto_prune_by_age(Some(&app_recovery))
+                            .await;
                     }
                 });
             }
 
-            // Spawn background monitor loop
+            // Probe tools (FFmpeg/yt-dlp/Streamlink) and disk usage in the background
+            // so `app.manage(core)` finishes immediately without blocking startup IPC,
+            // then run the periodic background auto-updater for app-managed yt-dlp & FFmpeg.
+            {
+                let core_engine = Arc::clone(&core);
+                let app_engine = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    core_engine.refresh_engine_status().await;
+                    core_engine.emit_state(&app_engine);
+
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(20)) => {},
+                        _ = core_engine.tool_update_wake.notified() => {},
+                    }
+
+                    let mut retry_deferred = false;
+                    loop {
+                        if core_engine
+                            .is_shutting_down
+                            .load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            break;
+                        }
+                        let outcome = core_engine
+                            .run_tools_auto_update_cycle(&app_engine, false, retry_deferred)
+                            .await;
+                        retry_deferred =
+                            matches!(outcome, crate::monitor::ToolAutoUpdateOutcome::DeferredBusy);
+                        let wait_secs = match outcome {
+                            crate::monitor::ToolAutoUpdateOutcome::DeferredBusy => 180,
+                            crate::monitor::ToolAutoUpdateOutcome::NetworkError => 1800,
+                            _ => 3600,
+                        };
+                        tokio::select! {
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(wait_secs)) => {},
+                            _ = core_engine.tool_update_wake.notified() => {},
+                        }
+                    }
+                });
+            }
+
+            // Spawn background monitor loop & optional Telegram 2-way polling loop
+            let _ = register_boss_key_shortcut(app.handle(), &core);
+            notifications::spawn_telegram_polling_loop(Arc::clone(&core), app.handle().clone());
             spawn_monitor_loop(core, app.handle().clone());
 
             Ok(())
@@ -425,6 +666,8 @@ pub fn run() {
             commands::add_channel,
             commands::add_channels_bulk,
             commands::update_channel,
+            commands::update_channel_automation,
+            commands::preview_filename_template,
             commands::set_channel_starred,
             commands::delete_channel,
             commands::add_channel_images,
@@ -440,6 +683,7 @@ pub fn run() {
             commands::dismiss_alert_popup,
             commands::show_main_window_cmd,
             commands::list_recordings,
+            commands::set_recording_pinned,
             commands::delete_recording,
             commands::open_recording_in_folder,
             commands::update_settings,
@@ -449,6 +693,33 @@ pub fn run() {
             commands::download_or_update_ytdlp_cmd,
             commands::download_or_update_ffmpeg_cmd,
             commands::diagnose_adult_network_cmd,
+            commands::run_system_health_check_cmd,
+            commands::recover_orphaned_sessions_cmd,
+            commands::set_auto_self_heal_cmd,
+            commands::get_rclone_status_cmd,
+            commands::download_rclone_cmd,
+            commands::connect_gdrive_rclone_cmd,
+            commands::disconnect_gdrive_rclone_cmd,
+            commands::enqueue_cloud_upload_cmd,
+            commands::enqueue_cloud_upload_bulk_cmd,
+            commands::list_cloud_upload_queue_cmd,
+            commands::cancel_cloud_upload_job_cmd,
+            commands::retry_cloud_upload_job_cmd,
+            commands::clear_finished_cloud_upload_jobs_cmd,
+            commands::merge_recordings_lossless_cmd,
+            commands::enqueue_vod_downloads_cmd,
+            commands::list_vod_download_queue_cmd,
+            commands::cancel_vod_download_job_cmd,
+            commands::clear_finished_vod_download_jobs_cmd,
+            commands::add_live_bookmark_cmd,
+            commands::list_session_bookmarks_cmd,
+            commands::delete_session_bookmark_cmd,
+            commands::create_instant_replay_clip_cmd,
+            commands::update_boss_key_cmd,
+            commands::set_app_pin_cmd,
+            commands::disable_app_pin_cmd,
+            commands::verify_app_pin_cmd,
+            commands::trigger_boss_key_cmd,
             commands::open_logs_folder,
             commands::probe_and_register_editor_media,
             commands::register_editor_image,
@@ -467,6 +738,9 @@ pub fn run() {
             commands::open_path_in_folder,
             commands::scan_system_junk,
             commands::clean_system_junk,
+            commands::preview_auto_prune,
+            commands::run_auto_prune_now,
+            commands::test_notification_channel,
             commands::export_channels_bundle,
             commands::export_channels_to_file,
             commands::preview_channels_import,
@@ -489,6 +763,11 @@ pub fn run() {
             commands::delete_recordings_bulk,
             commands::get_uninstall_preview,
             commands::execute_full_uninstall,
+            commands::set_window_backdrop_effect,
+            commands::open_platform_login_window,
+            commands::complete_platform_login,
+            commands::cancel_platform_login,
+            commands::logout_platform_auth,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -503,20 +782,11 @@ pub fn run() {
                     ));
                     let core = core.inner().clone();
                     tauri::async_runtime::block_on(async move {
-                        let _ = core.editor_export_queue.cancel_all().await;
-                        {
-                            let mut cancels = core.editor_analysis_cancels.lock().await;
-                            for (_, (_, tx)) in cancels.drain() {
-                                let _ = tx.send(true);
-                            }
-                        }
-                        if core.has_active_sessions().await {
-                            let _ = tokio::time::timeout(
-                                std::time::Duration::from_secs(15),
-                                core.shutdown_all_recordings(),
-                            )
-                            .await;
-                        }
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(18),
+                            core.shutdown_everything(),
+                        )
+                        .await;
                     });
                 }
             }

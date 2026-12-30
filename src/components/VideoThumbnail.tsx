@@ -40,7 +40,7 @@ export function VideoThumbnail({
           decoding="async"
           onLoad={() => setLoaded(true)}
           onError={() => setFailed(true)}
-          className={`absolute inset-0 w-full h-full object-cover transition-all duration-200 group-hover/thumb:scale-105 ${
+          className={`absolute inset-0 w-full h-full object-cover transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] group-hover/thumb:scale-105 ${
             loaded ? "opacity-100" : "opacity-0"
           }`}
         />
