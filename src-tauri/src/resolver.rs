@@ -818,6 +818,7 @@ pub async fn check_cam_room_status_fast(
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum ProbeResult {
     Live(ResolvedStream),
@@ -2380,6 +2381,7 @@ async fn run_command_with_tree_kill(
     apply_no_window_tokio(&mut cmd);
 
     let mut child = cmd.spawn()?;
+    crate::tools::assign_child_to_app_job(&child);
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
@@ -3320,7 +3322,7 @@ async fn probe_cam4_native(
         .ok()
         .and_then(|u| {
             u.path_segments()
-                .and_then(|segs| segs.filter(|s| !s.is_empty()).last().map(|s| s.to_string()))
+                .and_then(|mut segs| segs.rfind(|s| !s.is_empty()).map(|s| s.to_string()))
         })
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("u"))
         .unwrap_or_else(|| channel.streamer_slug.clone());
@@ -3500,7 +3502,7 @@ async fn probe_bigo_native(
         .ok()
         .and_then(|u| {
             u.path_segments()
-                .and_then(|segs| segs.filter(|s| !s.is_empty()).last().map(|s| s.to_string()))
+                .and_then(|mut segs| segs.rfind(|s| !s.is_empty()).map(|s| s.to_string()))
         })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| channel.streamer_slug.clone());
@@ -3619,13 +3621,12 @@ fn extract_fb_stream_from_node(
         let l = u.to_ascii_lowercase();
         let hls = l.contains(".m3u8");
         (u, hls, !hls, 2)
-    } else if let Some(u) = get_http_str(resp_result, "manifest_url") {
+    } else {
+        let u = get_http_str(resp_result, "manifest_url")?;
         let l = u.to_ascii_lowercase();
         let hls = l.contains(".m3u8");
         let dash = l.contains(".mpd") || !hls;
         (u, hls, dash, 1)
-    } else {
-        return None;
     };
 
     let stream_title = obj

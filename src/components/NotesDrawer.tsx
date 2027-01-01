@@ -126,13 +126,20 @@ export function NotesDrawer({
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const saveInFlightRef = useRef<Promise<QuickNote | null> | null>(null);
+  const draftVersionRef = useRef(0);
   const activeIdRef = useRef<string | null>(activeId);
   useEffect(() => {
     activeIdRef.current = activeId;
   }, [activeId]);
+  useEffect(() => {
+    draftVersionRef.current += 1;
+  }, [draftTitle, draftContent, draftTag, draftPinned]);
 
   const hydrateDraft = useCallback((note: QuickNote | null) => {
-    setActiveId(note?.id ?? null);
+    const nextId = note?.id ?? null;
+    activeIdRef.current = nextId;
+    setActiveId(nextId);
     setDraftTitle(note?.title ?? "");
     setDraftContent(note?.content ?? "");
     setDraftTag(note?.tag ?? "idea");
@@ -178,7 +185,10 @@ export function NotesDrawer({
         clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
-      const targetId = override?.id !== undefined ? override.id : activeId;
+      if (saveInFlightRef.current) {
+        await saveInFlightRef.current.catch(() => null);
+      }
+      const targetId = override?.id !== undefined ? override.id : activeIdRef.current;
       const title = (override?.title ?? draftTitle).trim();
       const content = override?.content ?? draftContent;
       const tag = override?.tag ?? draftTag;
@@ -189,42 +199,50 @@ export function NotesDrawer({
         return null;
       }
 
+      const versionAtStart = draftVersionRef.current;
       setSaving(true);
       setError(null);
-      try {
-        const saved = await api.saveNote({
-          id: targetId,
-          title: title || "Ghi chú không tiêu đề",
-          content,
-          tag,
-          pinned,
-        });
-        setNotes((prev) => {
-          const exists = prev.some((n) => n.id === saved.id);
-          const next = sortNotes(
-            exists
-              ? prev.map((n) => (n.id === saved.id ? saved : n))
-              : [saved, ...prev]
-          );
-          onNotesCountChange?.(next.length);
-          return next;
-        });
-        if (!targetId) {
-          setActiveId(saved.id);
+      const task = (async () => {
+        try {
+          const saved = await api.saveNote({
+            id: targetId,
+            title: title || "Ghi chú không tiêu đề",
+            content,
+            tag,
+            pinned,
+          });
+          setNotes((prev) => {
+            const exists = prev.some((n) => n.id === saved.id);
+            const next = sortNotes(
+              exists
+                ? prev.map((n) => (n.id === saved.id ? saved : n))
+                : [saved, ...prev]
+            );
+            onNotesCountChange?.(next.length);
+            return next;
+          });
+          if (!targetId) {
+            activeIdRef.current = saved.id;
+            setActiveId(saved.id);
+          }
+          if (draftVersionRef.current === versionAtStart) {
+            setDirty(false);
+          }
+          setSavedNotice(true);
+          setTimeout(() => setSavedNotice(false), 1400);
+          return saved;
+        } catch (err) {
+          setError(formatError(err));
+          return null;
+        } finally {
+          setSaving(false);
+          saveInFlightRef.current = null;
         }
-        setDirty(false);
-        setSavedNotice(true);
-        setTimeout(() => setSavedNotice(false), 1400);
-        return saved;
-      } catch (err) {
-        setError(formatError(err));
-        return null;
-      } finally {
-        setSaving(false);
-      }
+      })();
+      saveInFlightRef.current = task;
+      return task;
     },
     [
-      activeId,
       draftTitle,
       draftContent,
       draftTag,
@@ -292,13 +310,20 @@ export function NotesDrawer({
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
+    if (saveInFlightRef.current) {
+      await saveInFlightRef.current.catch(() => null);
+    }
     try {
       await api.deleteNote(id);
-      const remaining = notes.filter((n) => n.id !== id);
-      setNotes(remaining);
-      onNotesCountChange?.(remaining.length);
-      if (activeId === id) {
-        hydrateDraft(remaining[0] ?? null);
+      let nextActive: QuickNote | null = null;
+      setNotes((prev) => {
+        const remaining = prev.filter((n) => n.id !== id);
+        nextActive = remaining[0] ?? null;
+        onNotesCountChange?.(remaining.length);
+        return remaining;
+      });
+      if (activeIdRef.current === id) {
+        hydrateDraft(nextActive);
       }
     } catch (err) {
       setError(formatError(err));
@@ -354,19 +379,17 @@ export function NotesDrawer({
         defaultPath: `streamvault-notes-${today}.md`,
         filters: [{ name: "Markdown Notes", extensions: ["md"] }],
       });
-      if (chosen && !Array.isArray(chosen)) {
-        await api.exportNotesToFile(chosen, md);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1600);
+      if (!chosen || Array.isArray(chosen)) {
+        // User cancelled save dialog — do not overwrite their clipboard.
         return;
       }
-    } catch {
-      // Fallback to clipboard below
+      await api.exportNotesToFile(chosen, md);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+      return;
+    } catch (err) {
+      setError(formatError(err));
     }
-
-    await navigator.clipboard.writeText(md).catch(() => {});
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1600);
   };
 
   const filteredNotes = useMemo(() => {

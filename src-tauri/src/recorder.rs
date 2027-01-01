@@ -799,13 +799,56 @@ fn detect_ffmpeg_hls_caps_uncached(ffmpeg_path: &Path) -> FfmpegHlsCaps {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     apply_no_window_std(&mut cmd);
-    let Ok(out) = cmd.output() else {
+    let Ok(mut child) = cmd.spawn() else {
         return FfmpegHlsCaps::default();
     };
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let exited = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break true,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    if !exited {
+        return FfmpegHlsCaps::default();
+    }
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
     let combined = format!(
         "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr)
     );
     FfmpegHlsCaps {
         extension_picky: combined.contains("-extension_picky"),
@@ -2100,6 +2143,8 @@ async fn validate_and_group_segments(
         }
     }
 
+    let groups = consolidate_and_drop_blip_groups(groups, &segment_durations);
+
     let out_groups = groups
         .into_iter()
         .map(|(runs, sig)| {
@@ -2141,6 +2186,93 @@ async fn validate_and_group_segments(
         })
         .collect();
     (out_groups, segment_durations)
+}
+
+/// Drops transient short resolution/codec blip groups (e.g. <60s ad/BRB slates inside a
+/// multi-minute/multi-hour stream) and re-merges newly adjacent video-compatible groups
+/// so one brief quality switch does not split a recording into multiple MP4 files.
+fn consolidate_and_drop_blip_groups(
+    groups: Vec<(Vec<ValidatedRun>, Option<SegmentSignature>)>,
+    segment_durations: &std::collections::HashMap<String, f64>,
+) -> Vec<(Vec<ValidatedRun>, Option<SegmentSignature>)> {
+    if groups.len() <= 1 {
+        return groups;
+    }
+
+    let estimate_group_dur = |runs: &[ValidatedRun]| -> f64 {
+        runs.iter()
+            .flat_map(|r| r.files.iter())
+            .map(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| segment_durations.get(n).copied())
+                    .filter(|d| d.is_finite() && *d > 0.0)
+                    .map(|d| d.min(15.0))
+                    .unwrap_or(4.0)
+            })
+            .sum()
+    };
+
+    let durations: Vec<f64> = groups
+        .iter()
+        .map(|(runs, _)| estimate_group_dur(runs))
+        .collect();
+    let max_group_dur = durations.iter().copied().fold(0.0_f64, f64::max);
+
+    let filtered: Vec<(Vec<ValidatedRun>, Option<SegmentSignature>)> = if max_group_dur >= 120.0 {
+        groups
+            .into_iter()
+            .zip(durations)
+            .filter_map(|(grp, dur)| {
+                let is_blip = dur < 60.0 && dur < max_group_dur * 0.25;
+                if is_blip {
+                    let seg_count: usize = grp.0.iter().map(|r| r.files.len()).sum();
+                    crate::logger::warn(&format!(
+                        "Dropping transient blip group ({:.1}s, {} segments) inside {:.1}s session",
+                        dur, seg_count, max_group_dur
+                    ));
+                    None
+                } else {
+                    Some(grp)
+                }
+            })
+            .collect()
+    } else {
+        groups
+    };
+
+    if filtered.len() <= 1 {
+        return filtered;
+    }
+
+    let mut merged: Vec<(Vec<ValidatedRun>, Option<SegmentSignature>)> =
+        Vec::with_capacity(filtered.len());
+    for (runs, run_sig) in filtered {
+        let should_merge = match (merged.last(), &run_sig) {
+            (Some((_, Some(prev_sig))), Some(cur_sig)) => prev_sig.video_compatible_with(cur_sig),
+            (Some((_, None)), _) | (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if should_merge {
+            if let Some((prev_runs, prev_sig)) = merged.last_mut() {
+                prev_runs.extend(runs);
+                match (prev_sig.as_mut(), run_sig.as_ref()) {
+                    (Some(ps), Some(cs)) => {
+                        if !ps.has_complete_audio() {
+                            ps.merge_audio_from(cs);
+                        }
+                    }
+                    (None, Some(_)) => {
+                        *prev_sig = run_sig;
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            merged.push((runs, run_sig));
+        }
+    }
+    merged
 }
 
 const FASTSTART_MAX_INPUT_BYTES: u64 = 1536 * 1024 * 1024;
@@ -2735,13 +2867,9 @@ async fn run_ffmpeg_remux_input(
                         false
                     }
                 }),
-                "progress" => {
-                    if v_str == "end" {
-                        progress_end_flag.store(true, std::sync::atomic::Ordering::Release);
-                        true
-                    } else {
-                        false
-                    }
+                "progress" if v_str == "end" => {
+                    progress_end_flag.store(true, std::sync::atomic::Ordering::Release);
+                    true
                 }
                 _ => false,
             };
@@ -5302,5 +5430,49 @@ seg_00004.ts
         assert_eq!(compute_adaptive_audio_bitrate_kbps(2, None), 192);
         assert_eq!(compute_adaptive_audio_bitrate_kbps(2, Some(256_000)), 256);
         assert_eq!(compute_adaptive_audio_bitrate_kbps(6, None), 384);
+    }
+
+    #[test]
+    fn consolidate_drops_short_blip_and_remerges_adjacent_compatible_groups() {
+        let make_sig = |w: u32, h: u32| SegmentSignature {
+            vcodec: "h264".to_string(),
+            width: w,
+            height: h,
+            pix_fmt: Some("yuv420p".to_string()),
+            profile: Some("High".to_string()),
+            level: Some(40),
+            color_primaries: None,
+            color_transfer: None,
+            color_space: None,
+            sar: Some("1:1".to_string()),
+            acodec: Some("aac".to_string()),
+            sample_rate: Some(48000),
+            audio_channels: Some(2),
+            audio_bitrate_bps: Some(192_000),
+            video_start_time: None,
+            audio_start_time: None,
+        };
+        let make_run = |prefix: &str, count: usize| ValidatedRun {
+            files: (0..count)
+                .map(|i| PathBuf::from(format!("{}_{:03}.ts", prefix, i)))
+                .collect(),
+            has_audio: true,
+            leading_video_delay_secs: None,
+        };
+        let durs = std::collections::HashMap::new(); // fallback 4s/segment
+        // Group A: 40 segs = 160s (1080p)
+        // Group B: 5 segs = 20s (480p blip)
+        // Group C: 35 segs = 140s (1080p)
+        let groups = vec![
+            (vec![make_run("a", 40)], Some(make_sig(1920, 1080))),
+            (vec![make_run("b", 5)], Some(make_sig(854, 480))),
+            (vec![make_run("c", 35)], Some(make_sig(1920, 1080))),
+        ];
+
+        let out = consolidate_and_drop_blip_groups(groups, &durs);
+        assert_eq!(out.len(), 1, "adjacent 1080p groups should re-merge after dropping 20s blip");
+        assert_eq!(out[0].0.len(), 2);
+        let total_segs: usize = out[0].0.iter().map(|r| r.files.len()).sum();
+        assert_eq!(total_segs, 75);
     }
 }

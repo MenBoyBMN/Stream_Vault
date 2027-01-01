@@ -67,6 +67,12 @@ export function UpdateModal({
   if (activeWorkWarning?.activeEditorExport) {
     activeWorkSummaryParts.push("1 tác vụ xuất video đang chạy");
   }
+  if (activeWorkWarning?.activeCloudUploads) {
+    activeWorkSummaryParts.push("tác vụ tải lên Cloud đang chạy");
+  }
+  if (activeWorkWarning?.activeVodDownloads) {
+    activeWorkSummaryParts.push("tác vụ tải VOD / ghép video đang chạy");
+  }
 
   return (
     <div

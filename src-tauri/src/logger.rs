@@ -105,8 +105,6 @@ fn infer_category(msg: &str) -> crate::activity_log::LogCategory {
         crate::activity_log::LogCategory::Editor
     } else if lower.contains("library") || lower.contains("sync") || lower.contains("clean") {
         crate::activity_log::LogCategory::Library
-    } else if lower.contains("yt-dlp") {
-        crate::activity_log::LogCategory::System
     } else {
         crate::activity_log::LogCategory::System
     }

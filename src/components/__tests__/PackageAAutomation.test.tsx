@@ -175,8 +175,38 @@ describe("Package A UI automation components", () => {
     await waitFor(() => {
       expect(testSpy).toHaveBeenCalledWith("telegram", DEFAULT_NOTIFICATION_SETTINGS);
       expect(
-        screen.getByText("Đã gửi tin nhắn kiểm tra tới Telegram.")
+        screen.getByText(/Đã gửi tin nhắn kiểm tra tới Telegram\./i)
       ).toBeTruthy();
+      expect(screen.getByText(/nhớ bật công tắc/i)).toBeTruthy();
     });
+  });
+
+  it("shows amber notice when masking blocks preview photos and hides it when set to never", () => {
+    const maskedSettings = makeSettings();
+    maskedSettings.alertMaskDetails = true;
+    const { rerender } = render(
+      <NotificationSettingsSection
+        draft={maskedSettings}
+        onUpdateDraft={vi.fn()}
+      />
+    );
+    expect(screen.getByRole("note").textContent).toContain("Che tên kênh");
+
+    const unmaskedSettings = makeSettings();
+    unmaskedSettings.alertMaskDetails = true;
+    unmaskedSettings.notifications = {
+      ...DEFAULT_NOTIFICATION_SETTINGS,
+      privacy: {
+        ...DEFAULT_NOTIFICATION_SETTINGS.privacy,
+        maskDetails: false,
+      },
+    };
+    rerender(
+      <NotificationSettingsSection
+        draft={unmaskedSettings}
+        onUpdateDraft={vi.fn()}
+      />
+    );
+    expect(screen.queryByRole("note")).toBeNull();
   });
 });

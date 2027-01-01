@@ -392,8 +392,10 @@ pub struct ExportEnvironmentSnapshot {
     pub masked_identity: bool,
 }
 
+type ActivitySummaryTuple = (u64, u64, u64, i64, Vec<CategoryCounts>, Vec<IssueCluster>);
+
 enum WriterMsg {
-    Record(ActivityLogEntry),
+    Record(Box<ActivityLogEntry>),
     Flush(mpsc::SyncSender<()>),
 }
 
@@ -421,19 +423,29 @@ pub fn redact_secrets(input: &str) -> String {
             .expect("valid proxy auth regex")
     });
     let re_header = RE_HEADER_SECRET.get_or_init(|| {
-        Regex::new(r#"(?i)\b(Cookie|Set-Cookie|Authorization|Proxy-Authorization|X-Auth-Token)\s*[:=]\s*[^\r\n"']+"#)
+        Regex::new(r#"(?i)\b(Cookie|Set-Cookie|Authorization|Proxy-Authorization|X-Auth-Token|X-Api-Key|X-CSRF-Token)\s*[:=]\s*[^\r\n"']+"#)
             .expect("valid header secret regex")
     });
     let re_query = RE_QUERY_SECRET.get_or_init(|| {
-        Regex::new(r"(?i)([?&](?:token|sig|signature|auth|key|apikey|api_key|pass|password|cookie|session|jwt|access_token|hdnts|wmsAuthSign)=)[^&\s'\x22\]]+")
+        Regex::new(r"(?i)([?&](?:token|sig|sv_sig|signature|auth|key|apikey|api_key|pass|password|cookie|session|jwt|access_token|refresh_token|client_secret|id_token|x-amz-signature|x-amz-security-token|hdnts|wmsAuthSign)=)[^&\s'\x22\]]+")
             .expect("valid query secret regex")
     });
     let re_cookie_cli = RE_COOKIE_CLI.get_or_init(|| {
-        Regex::new(r#"(?i)(--(?:cookies(?:-from-browser)?|http-cookie)\s+)(?:"[^"]+"|\S+)"#)
+        Regex::new(r#"(?i)(--(?:cookies(?:-from-browser)?|http-cookie)(?:\s+|=))(?:"[^"]+"|\S+)"#)
             .expect("valid cookie cli regex")
     });
+    static RE_BEARER: OnceLock<Regex> = OnceLock::new();
+    static RE_JSON_TOKEN: OnceLock<Regex> = OnceLock::new();
     static RE_TELEGRAM_BOT: OnceLock<Regex> = OnceLock::new();
     static RE_DISCORD_WEBHOOK: OnceLock<Regex> = OnceLock::new();
+    let re_bearer = RE_BEARER.get_or_init(|| {
+        Regex::new(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+            .expect("valid bearer regex")
+    });
+    let re_json_token = RE_JSON_TOKEN.get_or_init(|| {
+        Regex::new(r#"(?i)("(?:access_token|refresh_token|client_secret|id_token|bot_token)"\s*:\s*")[^"]+(")"#)
+            .expect("valid json token regex")
+    });
     let re_tg = RE_TELEGRAM_BOT.get_or_init(|| {
         Regex::new(r"(?i)(https?://api\.telegram\.org/bot)\d+:[A-Za-z0-9_-]+")
             .expect("valid telegram bot regex")
@@ -447,7 +459,9 @@ pub fn redact_secrets(input: &str) -> String {
     let step2 = re_header.replace_all(&step1, "$1: [REDACTED]");
     let step3 = re_query.replace_all(&step2, "$1[REDACTED]");
     let step4 = re_cookie_cli.replace_all(&step3, "$1[REDACTED]");
-    let step5 = re_tg.replace_all(&step4, "$1[REDACTED]");
+    let step4b = re_bearer.replace_all(&step4, "$1[REDACTED]");
+    let step4c = re_json_token.replace_all(&step4b, "$1[REDACTED]$2");
+    let step5 = re_tg.replace_all(&step4c, "$1[REDACTED]");
     re_discord.replace_all(&step5, "$1/[REDACTED]").into_owned()
 }
 
@@ -561,7 +575,7 @@ fn insert_batch(
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )
             .map_err(|e| e.to_string())?;
-        for mut entry in batch.drain(..) {
+        for entry in batch.iter() {
             stmt.execute(params![
                 entry.ts,
                 entry.level.as_str(),
@@ -580,11 +594,13 @@ fn insert_batch(
                 entry.details,
             ])
             .map_err(|e| e.to_string())?;
-            entry.id = tx.last_insert_rowid();
-            inserted.push(entry);
+            let mut copy = entry.clone();
+            copy.id = tx.last_insert_rowid();
+            inserted.push(copy);
         }
     }
     tx.commit().map_err(|e| e.to_string())?;
+    batch.clear();
     Ok(inserted)
 }
 
@@ -612,7 +628,7 @@ fn spawn_writer_thread(
                     Err(_) => break,
                 };
                 match first {
-                    WriterMsg::Record(entry) => pending.push(entry),
+                    WriterMsg::Record(entry) => pending.push(*entry),
                     WriterMsg::Flush(ack) => flush_ack = Some(ack),
                 }
 
@@ -626,7 +642,7 @@ fn spawn_writer_thread(
                             break;
                         }
                         match rx.recv_timeout(remaining) {
-                            Ok(WriterMsg::Record(entry)) => pending.push(entry),
+                            Ok(WriterMsg::Record(entry)) => pending.push(*entry),
                             Ok(WriterMsg::Flush(ack)) => {
                                 flush_ack = Some(ack);
                                 break;
@@ -785,7 +801,7 @@ pub fn record(input: ActivityLogInput) {
     };
 
     // Never block caller thread if writer queue is saturated.
-    let _ = rt.tx.try_send(WriterMsg::Record(entry));
+    let _ = rt.tx.try_send(WriterMsg::Record(Box::new(entry)));
 }
 
 fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<ActivityLogEntry> {
@@ -1026,7 +1042,7 @@ pub fn get_trace(
 pub fn compute_db_summary_from_conn(
     conn: &Connection,
     since_hours: u32,
-) -> Result<(u64, u64, u64, i64, Vec<CategoryCounts>, Vec<IssueCluster>), String> {
+) -> Result<ActivitySummaryTuple, String> {
     let since_ts = (Utc::now() - Duration::hours(since_hours.max(1) as i64)).to_rfc3339();
 
     let total_entries: u64 = conn
@@ -1251,9 +1267,7 @@ pub fn compute_db_summary_from_conn(
     ))
 }
 
-pub fn get_db_summary(
-    since_hours: u32,
-) -> Result<(u64, u64, u64, i64, Vec<CategoryCounts>, Vec<IssueCluster>), String> {
+pub fn get_db_summary(since_hours: u32) -> Result<ActivitySummaryTuple, String> {
     let Some(rt) = ACTIVITY_LOG.get() else {
         let empty_cats = LogCategory::ALL
             .iter()
@@ -1434,10 +1448,22 @@ fn prepare_export_payload(
                 }
             }
             cl.sample_summary = masker.mask_text(&cl.sample_summary, None, None);
+            if let Some(ref det) = cl.sample_details {
+                let mut masked_det = masker.mask_text(det, cl.sample_channel_id.as_deref(), None);
+                for ch in &cl.affected_channels {
+                    if let Some(a) = masker.channel_aliases.get(ch) {
+                        masked_det = masked_det.replace(ch, a);
+                    }
+                }
+                cl.sample_details = Some(masked_det);
+            }
             for ch in &cl.affected_channels {
                 if let Some(a) = masker.channel_aliases.get(ch) {
                     cl.sample_summary = cl.sample_summary.replace(ch, a);
                 }
+            }
+            if let Some(ref cid) = cl.sample_channel_id {
+                cl.sample_channel_id = masker.alias_for(Some(cid), None);
             }
             cl.affected_channels = masked_channels;
             cl

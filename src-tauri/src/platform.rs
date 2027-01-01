@@ -63,7 +63,8 @@ pub fn sanitize_filename_segment(s: &str) -> String {
     if result.is_empty() {
         return "stream".to_string();
     }
-    let upper = result.to_ascii_uppercase();
+    let base_device = result.split('.').next().unwrap_or(&result);
+    let upper = base_device.trim().to_ascii_uppercase();
     if matches!(
         upper.as_str(),
         "CON"
@@ -89,7 +90,7 @@ pub fn sanitize_filename_segment(s: &str) -> String {
             | "LPT8"
             | "LPT9"
     ) {
-        format!("{}_", result)
+        format!("_{}", result)
     } else {
         result
     }
@@ -1753,7 +1754,7 @@ mod tests {
         let cb_con = parse_channel_url("https://chaturbate.com/embed/con").unwrap();
         assert_eq!(cb_con.platform, Platform::Chaturbate);
         assert_eq!(cb_con.normalized_url, "https://chaturbate.com/con/");
-        assert_eq!(cb_con.streamer_slug, "con_");
+        assert_eq!(cb_con.streamer_slug, "_con");
 
         let tt_short = parse_channel_url("https://www.tiktok.com/t/ZT8AbCdEf/").unwrap();
         assert_eq!(tt_short.platform, Platform::TikTok);

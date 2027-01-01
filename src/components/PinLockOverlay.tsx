@@ -14,14 +14,36 @@ export function PinLockOverlay({ open, onUnlocked }: PinLockOverlayProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
-  // Trap focus inside the PIN overlay while locked so underlying UI cannot be operated via keyboard.
+  // Reset PIN input and error when overlay opens/closes and block keyboard shortcuts behind it.
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setPin("");
+      setError(null);
+      setBusy(false);
+      return;
+    }
+    setPin("");
+    setError(null);
     inputRef.current?.focus();
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Tab") return;
       const root = dialogRef.current;
       if (!root) return;
+      if (e.key !== "Tab") {
+        // Allow typing digits / submitting inside the PIN input, but never let keys leak behind the lock screen.
+        const inInput = e.target === inputRef.current;
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        if (!inInput) {
+          e.preventDefault();
+          e.stopPropagation();
+        } else {
+          e.stopPropagation();
+        }
+        return;
+      }
       const focusables = Array.from(
         root.querySelectorAll<HTMLElement>(
           'input:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])'

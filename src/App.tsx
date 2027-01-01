@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Eye,
+  Loader2,
   Pause,
   Play,
   RefreshCw,
@@ -85,6 +86,8 @@ import type {
   EnginePreference,
   Platform,
   PlatformSpec,
+  QuickMergeJob,
+  QuickMergeQueueSnapshot,
   RecordMode,
   RecordingEntry,
   ResolutionCap,
@@ -219,19 +222,36 @@ export function App() {
   const [vodDownloadQueue, setVodDownloadQueue] = useState<VodDownloadJob[]>([]);
   const [vodDownloaderOpen, setVodDownloaderOpen] = useState(false);
   const [quickMergeEntries, setQuickMergeEntries] = useState<RecordingEntry[] | null>(null);
+  const [quickMergeJob, setQuickMergeJob] = useState<QuickMergeJob | null>(null);
+  const [quickMergeQueue, setQuickMergeQueue] =
+    useState<QuickMergeQueueSnapshot | null>(null);
+  const [quickMergeModalOpen, setQuickMergeModalOpen] = useState(false);
   const [multiViewOpen, setMultiViewOpen] = useState(false);
   const [appLocked, setAppLocked] = useState(false);
   const pinInitializedRef = useRef(false);
+
+  const handleRefreshRecordings = useCallback(async () => {
+    const list = await api.listRecordings();
+    setRecordings(list);
+  }, []);
+
+  const lockAppNow = useCallback(() => {
+    setMultiViewOpen(false);
+    setPreviewChannelId(null);
+    setScreenshotLightboxChannelId(null);
+    setImageLightbox(null);
+    setAppLocked(true);
+  }, []);
 
   useEffect(() => {
     if (!state) return;
     if (!pinInitializedRef.current) {
       pinInitializedRef.current = true;
       if (state.settings.appPinEnabled) {
-        setAppLocked(true);
+        lockAppNow();
       }
     }
-  }, [state]);
+  }, [state, lockAppNow]);
 
   useEffect(() => {
     let active = true;
@@ -253,19 +273,49 @@ export function App() {
     const unlistenVod = api.onVodDownloadQueueUpdated((jobs) => {
       if (active) setVodDownloadQueue(jobs);
     });
+    api
+      .getQuickMergeQueue()
+      .then((snap) => {
+        if (!active) return;
+        setQuickMergeQueue(snap);
+        setQuickMergeJob(snap.activeJob);
+      })
+      .catch(() => {});
+    const unlistenMerge = api.onQuickMergeUpdated((job) => {
+      if (!active) return;
+      setQuickMergeJob(job);
+      if (job?.status === "done") {
+        void handleRefreshRecordings().catch(() => {});
+      }
+    });
+    const unlistenMergeQueue = api.onQuickMergeQueueUpdated((snap) => {
+      if (!active) return;
+      setQuickMergeQueue(snap);
+      setQuickMergeJob(snap.activeJob);
+      if (snap.activeJob?.status === "done") {
+        void handleRefreshRecordings().catch(() => {});
+      }
+    });
     const unlistenBoss = api.onBossKeyTriggered(({ hidden, lockPin }) => {
       if (!active || !hidden) return;
-      setMultiViewOpen(false);
-      setPreviewChannelId(null);
-      if (lockPin) setAppLocked(true);
+      if (lockPin) {
+        lockAppNow();
+      } else {
+        setMultiViewOpen(false);
+        setPreviewChannelId(null);
+        setScreenshotLightboxChannelId(null);
+        setImageLightbox(null);
+      }
     });
     return () => {
       active = false;
       unlistenCloud.then((u) => u()).catch(() => {});
       unlistenVod.then((u) => u()).catch(() => {});
+      unlistenMerge.then((u) => u()).catch(() => {});
+      unlistenMergeQueue.then((u) => u()).catch(() => {});
       unlistenBoss.then((u) => u()).catch(() => {});
     };
-  }, []);
+  }, [handleRefreshRecordings, lockAppNow]);
 
   useEffect(() => {
     const mins = state?.settings.pinIdleLockMinutes ?? 0;
@@ -273,7 +323,7 @@ export function App() {
     let timer: number | null = null;
     const reset = () => {
       if (timer !== null) window.clearTimeout(timer);
-      timer = window.setTimeout(() => setAppLocked(true), mins * 60 * 1000);
+      timer = window.setTimeout(() => lockAppNow(), mins * 60 * 1000);
     };
     reset();
     const events = ["pointerdown", "keydown", "wheel"];
@@ -282,7 +332,7 @@ export function App() {
       if (timer !== null) window.clearTimeout(timer);
       for (const ev of events) window.removeEventListener(ev, reset);
     };
-  }, [state?.settings.appPinEnabled, state?.settings.pinIdleLockMinutes, appLocked]);
+  }, [state?.settings.appPinEnabled, state?.settings.pinIdleLockMinutes, appLocked, lockAppNow]);
 
   const updateChannelGroups = useCallback(
     (updater: (prev: ChannelGroup[]) => ChannelGroup[]) => {
@@ -552,11 +602,6 @@ export function App() {
       );
     });
   }, [state, searchQuery, platformFilter, statusFilter]);
-
-  const handleRefreshRecordings = useCallback(async () => {
-    const list = await api.listRecordings();
-    setRecordings(list);
-  }, []);
 
   const handleConsumeEditorHandoff = useCallback(() => {
     setEditorHandoff(null);
@@ -894,6 +939,30 @@ export function App() {
         seq: (prev?.seq ?? 0) + 1,
       }));
       setActiveTab("logs");
+    },
+    []
+  );
+
+  const handleSelectChannel = useCallback((selectedCh: Channel) => {
+    setInspectedChannelId((prev) =>
+      prev === selectedCh.id ? null : selectedCh.id
+    );
+  }, []);
+
+  const handleChannelViewLogs = useCallback(
+    (channel: Channel) => {
+      handleOpenLogsFor({
+        channelId: channel.id,
+        sessionId: channel.activeSessionId,
+        level: "all",
+      });
+    },
+    [handleOpenLogsFor]
+  );
+
+  const handleChannelLoginPlatform = useCallback(
+    (platform: Platform, channelId: string, isRelogin: boolean) => {
+      setLoginModalState({ platform, channelId, isRelogin });
     },
     []
   );
@@ -1313,7 +1382,7 @@ export function App() {
         recordingCount={recordingCount}
         pendingApprovalCount={pendingChannels.length}
         pinEnabled={Boolean(state.settings.appPinEnabled)}
-        onLockApp={() => setAppLocked(true)}
+        onLockApp={lockAppNow}
       />
 
       <div className="relative z-10 flex flex-1 min-w-0 min-h-0 px-2 pb-2 gap-2 overflow-hidden">
@@ -1357,6 +1426,7 @@ export function App() {
         engineStatus={state.engineStatus}
         maxFolderSizeGb={state.settings.maxFolderSizeGb}
         minFreeDiskGb={state.settings.minFreeDiskGb}
+        scratchMinFreeGb={state.settings.scratchMinFreeGb ?? 15}
         onOpenStorageSettings={() => {
           setSettingsInitialCategory("recording");
           setSettingsCategoryKey((k) => k + 1);
@@ -2125,7 +2195,6 @@ export function App() {
                         channel={ch}
                         previewPort={state.previewPort}
                         defaultResolution={state.settings.defaultResolution}
-                        defaultRecordMode={state.settings.defaultRecordMode}
                         defaultScreenshotEnabled={
                           state.settings.liveScreenshotEnabled
                         }
@@ -2134,13 +2203,7 @@ export function App() {
                         }
                         approvalBusy={Boolean(approvalBusyIds[ch.id])}
                         isSelected={inspectedChannelId === ch.id}
-                        onSelectChannel={(selectedCh) =>
-                          setInspectedChannelId((prev) =>
-                            prev === selectedCh.id ? null : selectedCh.id
-                          )
-                        }
-                        inGroup={options.inGroup}
-                        onRemoveFromGroup={options.onRemoveFromGroup}
+                        onSelectChannel={handleSelectChannel}
                         onDragStartChannel={options.onDragStartChannel}
                         onDragEndChannel={options.onDragEndChannel}
                         onWatch={handleWatchChannel}
@@ -2149,29 +2212,11 @@ export function App() {
                         onApprove={handleApproveChannel}
                         onDecline={handleDeclineChannel}
                         onCheckNow={handleCheckChannelNow}
-                        onToggleEnabled={handleToggleEnabled}
                         onToggleStar={handleToggleStar}
-                        onChangeResolution={handleChangeResolution}
-                        onChangeEngine={handleChangeEngine}
-                        onChangeRecordMode={handleChangeRecordMode}
-                        onChangeScreenshotConfig={handleChangeScreenshotConfig}
-                        onCaptureScreenshotNow={handleCaptureScreenshotNow}
                         onPreviewScreenshot={handlePreviewScreenshot}
-                        onRename={handleRenameChannel}
-                        onDelete={handleDeleteChannel}
-                        onAddImages={handleAddChannelImages}
-                        onRemoveImage={handleRemoveChannelImage}
                         onPreviewImage={handlePreviewImage}
-                        onViewLogs={(channel) =>
-                          handleOpenLogsFor({
-                            channelId: channel.id,
-                            sessionId: channel.activeSessionId,
-                            level: "all",
-                          })
-                        }
-                        onLoginPlatform={(platform, channelId, isRelogin) =>
-                          setLoginModalState({ platform, channelId, isRelogin })
-                        }
+                        onViewLogs={handleChannelViewLogs}
+                        onLoginPlatform={handleChannelLoginPlatform}
                         platformAuthSessions={state.settings.platformAuthSessions}
                         selectionMode={channelSelectionMode}
                         selected={selectedChannelIds.has(ch.id)}
@@ -2229,6 +2274,12 @@ export function App() {
                     }
                     approvalBusy={Boolean(approvalBusyIds[inspectedChannel.id])}
                     inGroup={inspectedInGroup}
+            escapeDisabled={Boolean(
+              imageLightbox ||
+                screenshotLightboxChannelId ||
+                multiViewOpen ||
+                previewChannelId
+            )}
                     onClose={() => setInspectedChannelId(null)}
                     onWatch={handleWatchChannel}
                     onStop={handleStopChannel}
@@ -2315,7 +2366,10 @@ export function App() {
                   .catch((err) => setBannerError(formatError(err)));
               }}
               onOpenCloudQueue={() => setCloudQueueOpen(true)}
-              onOpenQuickMerge={(entries) => setQuickMergeEntries(entries)}
+              onOpenQuickMerge={(entries) => {
+                setQuickMergeEntries(entries);
+                setQuickMergeModalOpen(true);
+              }}
               onOpenVodDownloader={() => setVodDownloaderOpen(true)}
               onDelete={handleDeleteRecording}
               onBulkDelete={handleBulkDeleteRecordings}
@@ -2359,7 +2413,7 @@ export function App() {
                     ]);
                   })
                   .catch((err) => {
-                    window.alert(formatError(err));
+                    setBannerError(formatError(err));
                   });
               }}
               onViewJobLogs={(jobId) =>
@@ -2422,7 +2476,7 @@ export function App() {
               onSettingsUpdated={(updated) =>
                 setState((prev) => (prev ? { ...prev, settings: updated } : prev))
               }
-              onLockApp={() => setAppLocked(true)}
+              onLockApp={lockAppNow}
               updater={updater}
               designStyle={style}
               colorMode={colorMode}
@@ -2440,6 +2494,7 @@ export function App() {
                   await api.setAutoStart(enabled);
                 } catch (err) {
                   setBannerError(formatError(err));
+                  throw err;
                 }
               }}
               onRefreshEngine={async (checkRemoteUpdates = false) => {
@@ -2553,7 +2608,10 @@ export function App() {
         jobs={cloudUploadQueue}
         onClose={() => setCloudQueueOpen(false)}
         onCancelJob={(jobId) =>
-          void api.cancelCloudUploadJob(jobId).then(setCloudUploadQueue)
+          void api
+            .cancelCloudUploadJob(jobId)
+            .then(setCloudUploadQueue)
+            .catch((err) => setBannerError(formatError(err)))
         }
         onRetryJob={(jobId) =>
           void api
@@ -2561,18 +2619,77 @@ export function App() {
             .catch((err) => setBannerError(formatError(err)))
         }
         onClearFinished={() =>
-          void api.clearFinishedCloudUploadJobs().then(setCloudUploadQueue)
+          void api
+            .clearFinishedCloudUploadJobs()
+            .then(setCloudUploadQueue)
+            .catch((err) => setBannerError(formatError(err)))
         }
       />
 
       <QuickMergeModal
-        open={quickMergeEntries !== null}
+        open={quickMergeModalOpen}
         initialEntries={quickMergeEntries ?? []}
-        onClose={() => setQuickMergeEntries(null)}
+        activeJob={quickMergeJob}
+        queueSnapshot={quickMergeQueue}
+        onJobUpdated={setQuickMergeJob}
+        onQueueUpdated={setQuickMergeQueue}
+        onClose={() => {
+          setQuickMergeModalOpen(false);
+          setQuickMergeEntries(null);
+        }}
         onMerged={() => {
-          void handleRefreshRecordings();
+          void handleRefreshRecordings().catch(() => {});
         }}
       />
+
+      {!quickMergeModalOpen &&
+        quickMergeJob &&
+        (quickMergeJob.status === "running" ||
+          quickMergeJob.status === "verifying" ||
+          (quickMergeQueue?.queuedCount ?? 0) > 0) && (
+          <button
+            type="button"
+            onClick={() => {
+              setQuickMergeEntries([]);
+              setQuickMergeModalOpen(true);
+            }}
+            className="fixed bottom-4 right-4 z-40 inline-flex items-center gap-2 px-3.5 py-2 rounded-full sv-glass-float border border-[var(--sv-accent-line)] shadow-xl text-xs font-medium text-[var(--sv-ink)] hover:border-[var(--sv-accent)] cursor-pointer transition-colors"
+            title="Mở lại hộp thoại ghép video đang chạy nền"
+          >
+            <Loader2 className="w-3.5 h-3.5 text-[var(--sv-accent)] animate-spin shrink-0" />
+            <span>Ghép video</span>
+            <span className="font-num tabular-nums font-semibold text-[var(--sv-accent)]">
+              {Math.round(quickMergeJob.percent)}%
+            </span>
+            {(quickMergeQueue?.queuedCount ?? 0) > 0 && (
+              <span className="text-[10.5px] text-[var(--sv-ink-3)] font-num tabular-nums">
+                (+{quickMergeQueue?.queuedCount} chờ)
+              </span>
+            )}
+          </button>
+        )}
+
+      {!quickMergeModalOpen &&
+        (!quickMergeJob ||
+          (quickMergeJob.status !== "running" &&
+            quickMergeJob.status !== "verifying")) &&
+        (quickMergeQueue?.queuedCount ?? 0) === 0 &&
+        (quickMergeQueue?.pausedCount ?? 0) > 0 && (
+          <button
+            type="button"
+            onClick={() => {
+              setQuickMergeEntries([]);
+              setQuickMergeModalOpen(true);
+            }}
+            className="fixed bottom-4 right-4 z-40 inline-flex items-center gap-2 px-3.5 py-2 rounded-full sv-glass-float border border-amber-500/40 shadow-xl text-xs font-medium text-[var(--sv-ink)] hover:border-amber-400 cursor-pointer transition-colors"
+            title="Mở lại hàng đợi ghép bị gián đoạn để tiếp tục"
+          >
+            <span className="w-2 h-2 rounded-full bg-[var(--sv-pend)] shrink-0" />
+            <span>
+              Có {quickMergeQueue?.pausedCount} đợt ghép bị gián đoạn · Tiếp tục
+            </span>
+          </button>
+        )}
 
       <VodDownloaderModal
         open={vodDownloaderOpen}

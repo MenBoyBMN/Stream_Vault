@@ -89,6 +89,7 @@ import type {
   DeadRegion,
   EditorExportQueueJob,
   EditorImageInfo,
+  EditorProxyProgress,
   ExportEncoder,
   ExportQuality,
   OverlayPosition,
@@ -222,6 +223,9 @@ export const VideoEditorView = memo(function VideoEditorView({
   const [generatingProxyUid, setGeneratingProxyUid] = useState<string | null>(
     null
   );
+  const [proxyProgress, setProxyProgress] =
+    useState<EditorProxyProgress | null>(null);
+  const [scrubSpriteTime, setScrubSpriteTime] = useState<number | null>(null);
   const [videoPlaybackError, setVideoPlaybackError] = useState(false);
   const [libraryPickerOpen, setLibraryPickerOpen] = useState(false);
   const [librarySearch, setLibrarySearch] = useState("");
@@ -246,6 +250,8 @@ export const VideoEditorView = memo(function VideoEditorView({
 
   const currentTimeRef = useRef<number>(0);
   const pendingSeekRef = useRef<number | null>(null);
+  const lastSeekDispatchAtRef = useRef<number>(0);
+  const seekThrottleTimerRef = useRef<number | null>(null);
   const scrubbingRef = useRef(false);
   const lastTimecodeRef = useRef("");
   const autoProxyTriedRef = useRef(new Set<string>());
@@ -265,6 +271,10 @@ export const VideoEditorView = memo(function VideoEditorView({
     const timers = timersRef.current;
     return () => {
       activeDragCleanupRef.current?.();
+      if (seekThrottleTimerRef.current !== null) {
+        window.clearTimeout(seekThrottleTimerRef.current);
+        seekThrottleTimerRef.current = null;
+      }
       for (const id of timers) {
         window.clearTimeout(id);
       }
@@ -827,9 +837,67 @@ export const VideoEditorView = memo(function VideoEditorView({
     };
   }, [contextMenu]);
 
-  const requestSmoothSeek = useCallback((t: number) => {
+  useEffect(() => {
+    let mounted = true;
+    const unlistenProxy = api.onEditorProxyProgress((prog) => {
+      if (!mounted) return;
+      if (prog.percent >= 100) {
+        setProxyProgress(null);
+      } else {
+        setProxyProgress(prog);
+      }
+    });
+    return () => {
+      mounted = false;
+      unlistenProxy.then((u) => u()).catch(() => {});
+    };
+  }, []);
+
+  const requestSmoothSeek = useCallback((t: number, preferFast = false) => {
     const el = videoRef.current;
     if (!el) return;
+    const useFast = preferFast || scrubbingRef.current;
+    const dispatchSeek = (target: number) => {
+      lastSeekDispatchAtRef.current = performance.now();
+      const fastEl = el as HTMLVideoElement & {
+        fastSeek?: (time: number) => void;
+      };
+      if (useFast && typeof fastEl.fastSeek === "function") {
+        try {
+          fastEl.fastSeek(target);
+          return;
+        } catch {
+          // Fallback to currentTime below
+        }
+      }
+      el.currentTime = target;
+    };
+
+    if (useFast) {
+      const elapsed = performance.now() - lastSeekDispatchAtRef.current;
+      if (el.seeking || elapsed < 75) {
+        pendingSeekRef.current = t;
+        if (!el.seeking && seekThrottleTimerRef.current === null) {
+          seekThrottleTimerRef.current = window.setTimeout(() => {
+            seekThrottleTimerRef.current = null;
+            const queued = pendingSeekRef.current;
+            if (queued !== null && videoRef.current && !videoRef.current.seeking) {
+              pendingSeekRef.current = null;
+              dispatchSeek(queued);
+            }
+          }, Math.max(10, 75 - elapsed));
+        }
+        return;
+      }
+      pendingSeekRef.current = null;
+      dispatchSeek(t);
+      return;
+    }
+
+    if (seekThrottleTimerRef.current !== null) {
+      window.clearTimeout(seekThrottleTimerRef.current);
+      seekThrottleTimerRef.current = null;
+    }
     if (el.seeking) {
       pendingSeekRef.current = t;
       return;
@@ -1119,7 +1187,7 @@ export const VideoEditorView = memo(function VideoEditorView({
   useEffect(() => {
     const PREVIEW_SHUTTLE = [1, 2, 4, 8, 16];
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!isActive || hotkeyModalOpen) return;
+      if (!isActive || hotkeyModalOpen || queueDrawerOpen) return;
       if (libraryPickerOpen || storyboardOpen) {
         if (e.key === "Escape") {
           setLibraryPickerOpen(false);
@@ -1159,10 +1227,6 @@ export const VideoEditorView = memo(function VideoEditorView({
         ([, binding]) => binding === pressed
       );
       if (!matched) {
-        if (e.key === "Backspace" && activeClip) {
-          e.preventDefault();
-          deleteSegmentAtIndex(safeSegIdx);
-        }
         return;
       }
 
@@ -1277,6 +1341,7 @@ export const VideoEditorView = memo(function VideoEditorView({
   }, [
     isActive,
     hotkeyModalOpen,
+    queueDrawerOpen,
     hotkeys,
     activeClip,
     libraryPickerOpen,
@@ -1394,7 +1459,23 @@ export const VideoEditorView = memo(function VideoEditorView({
     if (!pendingHandoff) return;
     const rec = pendingHandoff.recording;
     onConsumeHandoff();
+    setDeleteSourcesAfter(false);
+    setCropPreset("original");
+    setCrop({ x: 0, y: 0, width: 1, height: 1 });
+    setRotateDeg(0);
+    setFlipH(false);
+    setFlipV(false);
+    setSpeed(1.0);
+    setVolume(1.0);
+    setMuted(false);
+    setTextEnabled(false);
+    setTextContent("");
+    setLogoEnabled(false);
+    setMarkInSecs(null);
+    setMarkOutSecs(null);
     setOutputNameTouched(false);
+    videoRef.current?.pause();
+    setPlaying(false);
     addMediaPath(rec.filePath, rec.id, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingHandoff?.seq]);
@@ -1429,10 +1510,20 @@ export const VideoEditorView = memo(function VideoEditorView({
         }
       } finally {
         setGeneratingProxyUid((curr) => (curr === clip.uid ? null : curr));
+        setProxyProgress(null);
       }
     },
     [seekTo, scheduleTimeout]
   );
+
+  const handleCancelProxy = useCallback(async () => {
+    if (!activeClip) return;
+    try {
+      await api.cancelEditorPreviewProxy(activeClip.filePath);
+    } catch {
+      // Ignore cancel errors
+    }
+  }, [activeClip]);
 
   useEffect(() => {
     if (!activeClip || !ffmpegAvailable) return;
@@ -1590,15 +1681,29 @@ export const VideoEditorView = memo(function VideoEditorView({
 
   const handleAddSegment = () => {
     if (!activeClip) return;
+    const dur = activeClip.durationSecs;
     const sorted = sortSegments(activeSegments);
-    const lastEnd = sorted[sorted.length - 1]?.endSecs ?? 0;
-    const start =
-      lastEnd + 0.5 < activeClip.durationSecs
-        ? lastEnd
-        : Math.max(0, activeClip.durationSecs * 0.5);
-    const end = activeClip.durationSecs;
-    if (end - start < 0.1) return;
-    updateActiveSegments((segs) => [...segs, { startSecs: start, endSecs: end }]);
+    // Find the first actual unused gap >= 0.5s so we never create overlapping segments.
+    let cursor = 0;
+    let gapStart: number | null = null;
+    let gapEnd: number | null = null;
+    for (const seg of sorted) {
+      if (seg.startSecs - cursor >= 0.5) {
+        gapStart = cursor;
+        gapEnd = seg.startSecs;
+        break;
+      }
+      cursor = Math.max(cursor, seg.endSecs);
+    }
+    if (gapStart === null && dur - cursor >= 0.5) {
+      gapStart = cursor;
+      gapEnd = dur;
+    }
+    if (gapStart === null || gapEnd === null || gapEnd - gapStart < 0.1) {
+      setEditorError("Toàn bộ thời lượng clip đã được phủ kín — hãy cắt ngắn một đoạn hoặc bấm Chia (S) tại vị trí đầu phát.");
+      return;
+    }
+    updateActiveSegments((segs) => [...segs, { startSecs: gapStart, endSecs: gapEnd }]);
     setActiveSegmentIdx(activeSegments.length);
   };
 
@@ -1655,7 +1760,10 @@ export const VideoEditorView = memo(function VideoEditorView({
       const t = latestT;
       if (kind === "playhead") {
         paintPlayheadDom(t, dur);
-        requestSmoothSeek(t);
+        requestSmoothSeek(t, true);
+        if (activeClip.analysis?.sprites.length) {
+          setScrubSpriteTime(t);
+        }
       } else if (kind === "start") {
         const clampedStart = clamp(t, prevBound, (initSeg?.endSecs ?? dur) - 0.1);
         if (initSeg && Math.abs(clampedStart - initSeg.startSecs) > 0.01) {
@@ -1675,7 +1783,10 @@ export const VideoEditorView = memo(function VideoEditorView({
           })
         );
         paintPlayheadDom(clampedStart, dur);
-        requestSmoothSeek(clampedStart);
+        requestSmoothSeek(clampedStart, true);
+        if (activeClip.analysis?.sprites.length) {
+          setScrubSpriteTime(clampedStart);
+        }
       } else if (kind === "end") {
         const clampedEnd = clamp(t, (initSeg?.startSecs ?? 0) + 0.1, nextBound);
         if (initSeg && Math.abs(clampedEnd - initSeg.endSecs) > 0.01) {
@@ -1695,7 +1806,10 @@ export const VideoEditorView = memo(function VideoEditorView({
           })
         );
         paintPlayheadDom(clampedEnd, dur);
-        requestSmoothSeek(clampedEnd);
+        requestSmoothSeek(clampedEnd, true);
+        if (activeClip.analysis?.sprites.length) {
+          setScrubSpriteTime(clampedEnd);
+        }
       }
     };
 
@@ -1708,17 +1822,36 @@ export const VideoEditorView = memo(function VideoEditorView({
 
     const cleanup = () => {
       cancelAnimationFrame(raf);
+      if (seekThrottleTimerRef.current !== null) {
+        window.clearTimeout(seekThrottleTimerRef.current);
+        seekThrottleTimerRef.current = null;
+      }
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onFinish);
       window.removeEventListener("blur", onAbort);
       activeDragCleanupRef.current = null;
       scrubbingRef.current = false;
       pendingSeekRef.current = null;
+      setScrubSpriteTime(null);
     };
 
     const onAbort = () => {
       cleanup();
       if (kind !== "playhead") {
+        if (movedDuringDrag && initialSnapshot) {
+          const targetUid = activeClip.uid;
+          setClips((prev) =>
+            prev.map((c) =>
+              c.uid === targetUid
+                ? {
+                    ...c,
+                    historyPast: [...c.historyPast.slice(-24), initialSnapshot],
+                    historyFuture: [],
+                  }
+                : c
+            )
+          );
+        }
         setInspectorTime(currentTimeRef.current);
       }
     };
@@ -2157,6 +2290,7 @@ export const VideoEditorView = memo(function VideoEditorView({
     allSameFormat;
 
   const handleResetWorkspace = useCallback(() => {
+    videoRef.current?.pause();
     setClips([]);
     setActiveClipUid(null);
     setActiveSegmentIdx(0);
@@ -2171,6 +2305,14 @@ export const VideoEditorView = memo(function VideoEditorView({
     setTextEnabled(false);
     setTextContent("");
     setLogoEnabled(false);
+    setDeleteSourcesAfter(false);
+    setMarkInSecs(null);
+    setMarkOutSecs(null);
+    setPlaying(false);
+    setPreviewSpeed(1);
+    setTimelineZoom(1);
+    setClipBookmarks([]);
+    setStoryboardOpen(false);
     setOutputNameTouched(false);
     setOutputFileName("video_chinh_sua");
     setEditorError(null);
@@ -2685,6 +2827,8 @@ export const VideoEditorView = memo(function VideoEditorView({
                     onClick={() => {
                       setActiveClipUid(clip.uid);
                       setActiveSegmentIdx(0);
+                      setMarkInSecs(null);
+                      setMarkOutSecs(null);
                       const startT = clip.segments[0]?.startSecs ?? 0;
                       paintPlayheadDom(startT, clip.durationSecs);
                       setInspectorTime(startT);
@@ -2821,26 +2965,47 @@ export const VideoEditorView = memo(function VideoEditorView({
             {activeClip && (
               <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10.5px] text-[var(--sv-ink-3)]">
                 {ffmpegAvailable && (
-                  <button
-                    type="button"
-                    disabled={generatingProxyUid === activeClip.uid}
-                    onClick={handleToggleProxyPreview}
-                    title="Tạo bản xem trước 720p tối ưu keyframe để phát và tua siêu mượt (không ảnh hưởng chất lượng xuất)"
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border font-sans text-[10.5px] font-medium transition-colors cursor-pointer disabled:opacity-60 ${
-                      activeClip.proxyToken
-                        ? "bg-teal-500/20 border-[var(--sv-accent-line)] text-[var(--sv-accent)]"
-                        : "bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border-[var(--sv-border)] text-[var(--sv-ink-2)]"
-                    }`}
-                  >
-                    <Sparkles className="w-3 h-3 text-[var(--sv-accent)]" />
-                    <span>
-                      {generatingProxyUid === activeClip.uid
-                        ? "Đang tạo mượt..."
-                        : activeClip.proxyToken
-                        ? "Đang bật Proxy mượt"
-                        : "Xem mượt (Proxy)"}
-                    </span>
-                  </button>
+                  <div className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={generatingProxyUid === activeClip.uid}
+                      onClick={handleToggleProxyPreview}
+                      title="Tạo bản xem trước 480p tăng tốc GPU (RX580/AMF, NVENC, QSV) tối ưu keyframe để tua mượt video dài nhiều giờ (không ảnh hưởng chất lượng xuất)"
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border font-sans text-[10.5px] font-medium transition-colors cursor-pointer disabled:opacity-75 ${
+                        activeClip.proxyToken
+                          ? "bg-teal-500/20 border-[var(--sv-accent-line)] text-[var(--sv-accent)]"
+                          : "bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border-[var(--sv-border)] text-[var(--sv-ink-2)]"
+                      }`}
+                    >
+                      {generatingProxyUid === activeClip.uid ? (
+                        <Loader2 className="w-3 h-3 text-[var(--sv-accent)] animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3 h-3 text-[var(--sv-accent)]" />
+                      )}
+                      <span>
+                        {generatingProxyUid === activeClip.uid
+                          ? proxyProgress
+                            ? `Proxy ${
+                                proxyProgress.encoderUsed !== "cpu" ? "GPU " : ""
+                              }${Math.round(proxyProgress.percent)}%`
+                            : "Đang tạo Proxy..."
+                          : activeClip.proxyToken
+                          ? "Đang bật Proxy mượt"
+                          : "Xem mượt (Proxy)"}
+                      </span>
+                    </button>
+                    {generatingProxyUid === activeClip.uid && (
+                      <button
+                        type="button"
+                        onClick={() => void handleCancelProxy()}
+                        title="Hủy tạo bản xem trước Proxy"
+                        aria-label="Hủy tạo Proxy"
+                        className="p-0.5 rounded border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-[var(--sv-rec)] cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
                 )}
                 <span className="px-1.5 py-0.5 rounded bg-[var(--sv-glass-card)] border border-[var(--sv-border)]">
                   {postRotateSize.w}×{postRotateSize.h}
@@ -2955,6 +3120,21 @@ export const VideoEditorView = memo(function VideoEditorView({
                       if (pendingSeekRef.current !== null) {
                         const n = pendingSeekRef.current;
                         pendingSeekRef.current = null;
+                        lastSeekDispatchAtRef.current = performance.now();
+                        const fastEl = el as HTMLVideoElement & {
+                          fastSeek?: (time: number) => void;
+                        };
+                        if (
+                          scrubbingRef.current &&
+                          typeof fastEl.fastSeek === "function"
+                        ) {
+                          try {
+                            fastEl.fastSeek(n);
+                            return;
+                          } catch {
+                            // Fallback below
+                          }
+                        }
                         el.currentTime = n;
                         return;
                       }
@@ -2974,6 +3154,44 @@ export const VideoEditorView = memo(function VideoEditorView({
                     className="max-w-full max-h-full object-contain cursor-pointer"
                   />
                 )}
+
+                {/* Instant Sprite Frame Preview while scrubbing multi-hour videos */}
+                {scrubSpriteTime !== null &&
+                  activeClip?.analysis?.sprites.length &&
+                  previewPort > 0 &&
+                  (() => {
+                    const analysis = activeClip.analysis;
+                    const sampleIdx =
+                      analysis.sampleIntervalSecs > 0
+                        ? Math.floor(scrubSpriteTime / analysis.sampleIntervalSecs)
+                        : 0;
+                    const metrics = getSpriteFrameMetrics(
+                      analysis,
+                      sampleIdx,
+                      previewPort
+                    );
+                    if (!metrics) return null;
+                    const scale = 1.6;
+                    return (
+                      <div className="absolute inset-0 pointer-events-none flex items-center justify-center bg-black/70">
+                        <div className="rounded-lg border border-white/25 shadow-2xl overflow-hidden bg-black flex flex-col items-center">
+                          <div
+                            style={{
+                              width: `${metrics.thumbWidth * scale}px`,
+                              height: `${metrics.thumbHeight * scale}px`,
+                              backgroundImage: `url("${metrics.sheetUrl}")`,
+                              backgroundPosition: `-${metrics.col * metrics.thumbWidth * scale}px -${metrics.row * metrics.thumbHeight * scale}px`,
+                              backgroundSize: `${metrics.cols * metrics.thumbWidth * scale}px ${metrics.rows * metrics.thumbHeight * scale}px`,
+                              backgroundRepeat: "no-repeat",
+                            }}
+                          />
+                          <div className="px-2.5 py-1 text-[11px] font-num tabular-nums text-white/90 bg-black/80 w-full text-center">
+                            {formatTimeSec(scrubSpriteTime)}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                 {/* Crop Box Overlay */}
                 {cropActive && (
@@ -3643,7 +3861,9 @@ export const VideoEditorView = memo(function VideoEditorView({
                           max={120}
                           value={textFontSize}
                           onChange={(e) =>
-                            setTextFontSize(Number(e.target.value) || 28)
+                            setTextFontSize(
+                              Math.max(14, Math.min(120, Math.floor(Number(e.target.value) || 28)))
+                            )
                           }
                           title="Cỡ chữ"
                           className="px-2 py-1 rounded-md sv-input text-[11px] font-mono"
@@ -4396,10 +4616,9 @@ export const VideoEditorView = memo(function VideoEditorView({
                 {activeClip &&
                   smartCutResult &&
                   smartCutResult.deadRegions.map((reg) => {
-                    const leftPct = (reg.startSecs / activeClip.durationSecs) * 100;
-                    const widthPct =
-                      ((reg.endSecs - reg.startSecs) / activeClip.durationSecs) *
-                      100;
+                    const safeDur = Math.max(0.1, activeClip.durationSecs);
+                    const leftPct = (reg.startSecs / safeDur) * 100;
+                    const widthPct = ((reg.endSecs - reg.startSecs) / safeDur) * 100;
                     return (
                       <div
                         key={reg.id}
@@ -4425,12 +4644,9 @@ export const VideoEditorView = memo(function VideoEditorView({
                   </div>
                 ) : (
                   activeSegments.map((seg, i) => {
-                    const leftPct =
-                      (seg.startSecs / activeClip.durationSecs) * 100;
-                    const widthPct =
-                      ((seg.endSecs - seg.startSecs) /
-                        activeClip.durationSecs) *
-                      100;
+                    const safeDur = Math.max(0.1, activeClip.durationSecs);
+                    const leftPct = (seg.startSecs / safeDur) * 100;
+                    const widthPct = ((seg.endSecs - seg.startSecs) / safeDur) * 100;
                     const selected = i === safeSegIdx;
                     return (
                       <div
@@ -4519,12 +4735,9 @@ export const VideoEditorView = memo(function VideoEditorView({
                 ) : (
                   activeClip &&
                   activeSegments.map((seg, i) => {
-                    const leftPct =
-                      (seg.startSecs / activeClip.durationSecs) * 100;
-                    const widthPct =
-                      ((seg.endSecs - seg.startSecs) /
-                        activeClip.durationSecs) *
-                      100;
+                    const safeDur = Math.max(0.1, activeClip.durationSecs);
+                    const leftPct = (seg.startSecs / safeDur) * 100;
+                    const widthPct = ((seg.endSecs - seg.startSecs) / safeDur) * 100;
                     const isAudioOff = muted || !activeClip.hasAudio;
                     return (
                       <div

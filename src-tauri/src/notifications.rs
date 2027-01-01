@@ -102,7 +102,89 @@ pub struct NotificationPayload {
     pub duration_secs: Option<u64>,
     pub file_size_bytes: Option<u64>,
     pub snapshot_path: Option<PathBuf>,
+    pub snapshot_fallback_path: Option<PathBuf>,
+    pub snapshot_wait_secs: u64,
     pub actions: NotificationActionMode,
+}
+
+const MAX_NOTIFICATION_PHOTO_BYTES: u64 = 9 * 1024 * 1024; // 9 MiB safe below Telegram 10MB & Discord limits
+
+pub(crate) enum PhotoAttachment<'a> {
+    File(&'a Path),
+    Bytes {
+        bytes: &'a [u8],
+        filename: &'static str,
+        mime: &'static str,
+    },
+}
+
+pub(crate) fn image_mime_and_filename(path: &Path) -> (&'static str, &'static str) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => ("image/png", "snapshot.png"),
+        "webp" => ("image/webp", "snapshot.webp"),
+        _ => ("image/jpeg", "snapshot.jpg"),
+    }
+}
+
+fn is_valid_photo_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > 0 && m.len() <= MAX_NOTIFICATION_PHOTO_BYTES)
+        .unwrap_or(false)
+}
+
+async fn read_photo_attachment(
+    attachment: Option<PhotoAttachment<'_>>,
+) -> Option<(Vec<u8>, &'static str, &'static str)> {
+    match attachment? {
+        PhotoAttachment::Bytes {
+            bytes,
+            filename,
+            mime,
+        } => {
+            if bytes.is_empty() || bytes.len() as u64 > MAX_NOTIFICATION_PHOTO_BYTES {
+                None
+            } else {
+                Some((bytes.to_vec(), filename, mime))
+            }
+        }
+        PhotoAttachment::File(path) => {
+            let meta = tokio::fs::metadata(path).await.ok()?;
+            if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_NOTIFICATION_PHOTO_BYTES {
+                return None;
+            }
+            let bytes = tokio::fs::read(path).await.ok()?;
+            if bytes.is_empty() {
+                return None;
+            }
+            let (mime, filename) = image_mime_and_filename(path);
+            Some((bytes, filename, mime))
+        }
+    }
+}
+
+pub fn snapshots_allowed_by_privacy(is_adult: bool, settings: &AppSettings) -> bool {
+    let privacy = &settings.notifications.privacy;
+    let masked = privacy.mask_details.unwrap_or(settings.alert_mask_details);
+    if masked {
+        return false;
+    }
+    if is_adult {
+        privacy.attach_snapshot_adult
+    } else {
+        privacy.attach_snapshot_normal
+    }
+}
+
+pub(crate) fn is_stale_telegram_update(msg_unix_date: Option<i64>, startup_unix_ts: i64) -> bool {
+    match msg_unix_date {
+        Some(ts) => ts < startup_unix_ts.saturating_sub(30),
+        None => false,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,7 +249,7 @@ pub fn validate_discord_webhook_url(url: &str) -> Result<reqwest::Url, String> {
     let trimmed = url.trim();
     let parsed = reqwest::Url::parse(trimmed)
         .map_err(|_| "Discord Webhook URL không hợp lệ.".to_string())?;
-    if !matches!(parsed.scheme(), "https" | "http") {
+    if parsed.scheme() != "https" {
         return Err("Discord Webhook URL phải dùng https://.".to_string());
     }
     let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
@@ -182,16 +264,8 @@ pub fn validate_discord_webhook_url(url: &str) -> Result<reqwest::Url, String> {
 }
 
 pub fn validate_custom_webhook_url(url: &str) -> Result<reqwest::Url, String> {
-    let trimmed = url.trim();
-    let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|_| "Custom Webhook URL không hợp lệ.".to_string())?;
-    if !matches!(parsed.scheme(), "https" | "http") {
-        return Err("Custom Webhook URL chỉ hỗ trợ http:// hoặc https://.".to_string());
-    }
-    if parsed.host_str().is_none() {
-        return Err("Custom Webhook URL thiếu tên miền.".to_string());
-    }
-    Ok(parsed)
+    crate::security::is_public_http_url(url.trim())
+        .map_err(|e| format!("Custom Webhook URL bị từ chối: {}", e))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -300,6 +374,7 @@ fn build_text_summary(payload: &NotificationPayload, priv_res: &ResolvedPrivacy)
 
 fn build_http_client(
     proxy_url: Option<&str>,
+    use_system_proxy: bool,
     force_ipv4: bool,
     timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
@@ -307,24 +382,32 @@ fn build_http_client(
         .use_native_tls()
         .connect_timeout(std::time::Duration::from_secs(8))
         .timeout(std::time::Duration::from_secs(timeout_secs));
-    if force_ipv4 {
+    if force_ipv4 && !crate::tools::is_ipv6_proxy_url(proxy_url) {
         builder = builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     }
     if let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         let proxy = reqwest::Proxy::all(p)
             .map_err(|e| format!("Proxy thông báo không hợp lệ: {}", e))?;
         builder = builder.proxy(proxy);
+    } else if !use_system_proxy {
+        builder = builder.no_proxy();
     }
     builder.build().map_err(|e| e.to_string())
 }
 
 fn resolve_notification_proxy(settings: &AppSettings) -> Option<String> {
-    settings
+    if let Some(p) = settings
         .global_proxy_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    {
+        return Some(p.to_string());
+    }
+    if settings.use_system_proxy {
+        return crate::tools::detect_system_proxy();
+    }
+    None
 }
 
 fn build_telegram_inline_keyboard(actions: &NotificationActionMode) -> Option<Value> {
@@ -350,7 +433,7 @@ async fn send_telegram(
     chat_id: &str,
     text: &str,
     reply_markup: Option<Value>,
-    snapshot_path: Option<&Path>,
+    attachment: Option<PhotoAttachment<'_>>,
 ) -> Result<(), String> {
     validate_telegram_token(token)?;
     let chat_id_trim = chat_id.trim();
@@ -358,14 +441,13 @@ async fn send_telegram(
         return Err("Chưa nhập Telegram Chat ID.".to_string());
     }
 
-    if let Some(snap) = snapshot_path {
-        if let Ok(bytes) = tokio::fs::read(snap).await {
-            if !bytes.is_empty() {
-                let url = format!("https://api.telegram.org/bot{}/sendPhoto", token.trim());
-                let file_part = reqwest::multipart::Part::bytes(bytes)
-                    .file_name("snapshot.jpg")
-                    .mime_str("image/jpeg")
-                    .map_err(|e| e.to_string())?;
+    if let Some((bytes, filename, mime)) = read_photo_attachment(attachment).await {
+        let url = format!("https://api.telegram.org/bot{}/sendPhoto", token.trim());
+        match reqwest::multipart::Part::bytes(bytes)
+            .file_name(filename)
+            .mime_str(mime)
+        {
+            Ok(file_part) => {
                 let mut form = reqwest::multipart::Form::new()
                     .text("chat_id", chat_id_trim.to_string())
                     .text("caption", text.chars().take(1000).collect::<String>())
@@ -373,18 +455,30 @@ async fn send_telegram(
                 if let Some(ref rm) = reply_markup {
                     form = form.text("reply_markup", rm.to_string());
                 }
-                let resp = client
-                    .post(&url)
-                    .multipart(form)
-                    .send()
-                    .await
-                    .map_err(|e| format!("Lỗi gửi ảnh Telegram: {}", e))?;
-                if !resp.status().is_success() {
-                    let status = resp.status();
-                    let body = resp.text().await.unwrap_or_default();
-                    return Err(format!("Telegram trả lỗi {} — {}", status, body.chars().take(200).collect::<String>()));
+                match client.post(&url).multipart(form).send().await {
+                    Ok(resp) if resp.status().is_success() => return Ok(()),
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let body = resp.text().await.unwrap_or_default();
+                        crate::logger::warn(&format!(
+                            "Telegram sendPhoto failed ({}) — falling back to sendMessage: {}",
+                            status,
+                            body.chars().take(160).collect::<String>()
+                        ));
+                    }
+                    Err(e) => {
+                        crate::logger::warn(&format!(
+                            "Telegram sendPhoto network error — falling back to sendMessage: {}",
+                            e
+                        ));
+                    }
                 }
-                return Ok(());
+            }
+            Err(e) => {
+                crate::logger::warn(&format!(
+                    "Invalid Telegram photo MIME ({}) — falling back to sendMessage: {}",
+                    mime, e
+                ));
             }
         }
     }
@@ -417,7 +511,7 @@ async fn send_discord(
     webhook_url: &str,
     payload: &NotificationPayload,
     priv_res: &ResolvedPrivacy,
-    snapshot_path: Option<&Path>,
+    attachment: Option<PhotoAttachment<'_>>,
 ) -> Result<(), String> {
     let parsed_url = validate_discord_webhook_url(webhook_url)?;
     let mut fields = Vec::new();
@@ -443,7 +537,7 @@ async fn send_discord(
         }
     }
 
-    let mut embed = json!({
+    let base_embed = json!({
         "title": format!("{} {}", payload.kind.emoji(), payload.headline),
         "description": payload.body,
         "color": payload.kind.discord_color(),
@@ -452,33 +546,36 @@ async fn send_discord(
         "footer": { "text": "StreamVault" }
     });
 
-    if let Some(snap) = snapshot_path {
-        if let Ok(bytes) = tokio::fs::read(snap).await {
-            if !bytes.is_empty() {
-                embed["image"] = json!({ "url": "attachment://snapshot.jpg" });
-                let body_json = json!({ "embeds": [embed] }).to_string();
-                let part = reqwest::multipart::Part::bytes(bytes)
-                    .file_name("snapshot.jpg")
-                    .mime_str("image/jpeg")
-                    .map_err(|e| e.to_string())?;
-                let form = reqwest::multipart::Form::new()
-                    .text("payload_json", body_json)
-                    .part("files[0]", part);
-                let resp = client
-                    .post(parsed_url)
-                    .multipart(form)
-                    .send()
-                    .await
-                    .map_err(|e| format!("Lỗi gửi Discord webhook: {}", e))?;
-                if !resp.status().is_success() {
-                    return Err(format!("Discord trả lỗi HTTP {}", resp.status()));
+    if let Some((bytes, filename, mime)) = read_photo_attachment(attachment).await {
+        let mut embed_with_img = base_embed.clone();
+        embed_with_img["image"] = json!({ "url": format!("attachment://{}", filename) });
+        let body_json = json!({ "embeds": [embed_with_img] }).to_string();
+        if let Ok(part) = reqwest::multipart::Part::bytes(bytes)
+            .file_name(filename)
+            .mime_str(mime)
+        {
+            let form = reqwest::multipart::Form::new()
+                .text("payload_json", body_json)
+                .part("files[0]", part);
+            match client.post(parsed_url.clone()).multipart(form).send().await {
+                Ok(resp) if resp.status().is_success() => return Ok(()),
+                Ok(resp) => {
+                    crate::logger::warn(&format!(
+                        "Discord multipart image failed (HTTP {}) — falling back to plain embed",
+                        resp.status()
+                    ));
                 }
-                return Ok(());
+                Err(e) => {
+                    crate::logger::warn(&format!(
+                        "Discord multipart image error — falling back to plain embed: {}",
+                        e
+                    ));
+                }
             }
         }
     }
 
-    let body = json!({ "embeds": [embed] });
+    let body = json!({ "embeds": [base_embed] });
     let resp = client
         .post(parsed_url)
         .json(&body)
@@ -492,12 +589,21 @@ async fn send_discord(
 }
 
 async fn send_custom_webhook(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     cfg: &crate::models::CustomWebhookConfig,
     payload: &NotificationPayload,
     priv_res: &ResolvedPrivacy,
 ) -> Result<(), String> {
-    let parsed_url = validate_custom_webhook_url(&cfg.url)?;
+    let parsed_url = crate::security::validate_public_http_url_dns(&cfg.url)
+        .await
+        .map_err(|e| format!("Custom Webhook URL bị từ chối: {}", e))?;
+    // Disable redirects on custom webhooks so a 302 cannot pivot to loopback/LAN with secret headers.
+    let no_redirect_client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("StreamVault/1.0")
+        .build()
+        .map_err(|e| format!("Không tạo được HTTP client cho webhook: {}", e))?;
     let body = json!({
         "event": payload.kind.as_str(),
         "timestamp": Utc::now().to_rfc3339(),
@@ -517,7 +623,7 @@ async fn send_custom_webhook(
         }
     });
 
-    let mut req = client.post(parsed_url).json(&body);
+    let mut req = no_redirect_client.post(parsed_url).json(&body);
     if let (Some(name), Some(val)) = (
         cfg.secret_header_name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
         cfg.secret_header_value.as_deref().map(str::trim).filter(|s| !s.is_empty()),
@@ -552,21 +658,70 @@ pub fn dispatch_notification(core: Arc<AppCore>, payload: NotificationPayload) {
     }
 
     tokio::spawn(async move {
-        let proxy = resolve_notification_proxy(&settings);
-        let Ok(client) = build_http_client(proxy.as_deref(), settings.force_ipv4, 15) else {
+        static NOTIF_DISPATCH_SEM: std::sync::OnceLock<tokio::sync::Semaphore> =
+            std::sync::OnceLock::new();
+        let Ok(_permit) = NOTIF_DISPATCH_SEM
+            .get_or_init(|| tokio::sync::Semaphore::new(4))
+            .acquire()
+            .await
+        else {
             return;
         };
-        let priv_res = apply_privacy_rules(&payload, &settings);
-        let text = build_text_summary(&payload, &priv_res);
-        let snap = if priv_res.attach_snapshot {
-            payload.snapshot_path.as_deref()
+        let proxy = resolve_notification_proxy(&settings);
+        let Ok(client) = get_pooled_http_client(
+            proxy.as_deref(),
+            settings.use_system_proxy,
+            settings.force_ipv4,
+            15,
+        )
+        .await
+        else {
+            return;
+        };
+
+        let resolved_snap: Option<PathBuf> =
+            if snapshots_allowed_by_privacy(payload.is_adult, &settings) {
+                let mut found: Option<PathBuf> = None;
+                if let Some(ref primary) = payload.snapshot_path {
+                    if !is_valid_photo_file(primary) && payload.snapshot_wait_secs > 0 {
+                        let deadline = std::time::Instant::now()
+                            + std::time::Duration::from_secs(payload.snapshot_wait_secs.min(8));
+                        while std::time::Instant::now() < deadline {
+                            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                            if is_valid_photo_file(primary) {
+                                break;
+                            }
+                        }
+                    }
+                    if is_valid_photo_file(primary) {
+                        found = Some(primary.clone());
+                    }
+                }
+                if found.is_none() {
+                    if let Some(ref fb) = payload.snapshot_fallback_path {
+                        if is_valid_photo_file(fb) {
+                            found = Some(fb.clone());
+                        }
+                    }
+                }
+                found
+            } else {
+                None
+            };
+
+        let mut payload_for_send = payload;
+        payload_for_send.snapshot_path = resolved_snap;
+        let priv_res = apply_privacy_rules(&payload_for_send, &settings);
+        let text = build_text_summary(&payload_for_send, &priv_res);
+        let snap_opt = if priv_res.attach_snapshot {
+            payload_for_send.snapshot_path.as_deref()
         } else {
             None
         };
 
         if settings.notifications.telegram.enabled {
             let reply_markup = if settings.notifications.telegram.interactive_bot_enabled {
-                build_telegram_inline_keyboard(&payload.actions)
+                build_telegram_inline_keyboard(&payload_for_send.actions)
             } else {
                 None
             };
@@ -576,16 +731,17 @@ pub fn dispatch_notification(core: Arc<AppCore>, payload: NotificationPayload) {
                 &settings.notifications.telegram.chat_id,
                 &text,
                 reply_markup,
-                snap,
+                snap_opt.map(PhotoAttachment::File),
             )
             .await
             {
+                let safe_err = redact_notification_error(&err, &settings.notifications);
                 crate::activity_log::record(
                     crate::activity_log::ActivityLogInput::new(
                         crate::activity_log::LogLevel::Warn,
                         crate::activity_log::LogCategory::System,
                         "notify_telegram_fail",
-                        err,
+                        safe_err,
                     )
                     .error_code("NOTIFY_TG_FAIL"),
                 );
@@ -596,18 +752,19 @@ pub fn dispatch_notification(core: Arc<AppCore>, payload: NotificationPayload) {
             if let Err(err) = send_discord(
                 &client,
                 &settings.notifications.discord.webhook_url,
-                &payload,
+                &payload_for_send,
                 &priv_res,
-                snap,
+                snap_opt.map(PhotoAttachment::File),
             )
             .await
             {
+                let safe_err = redact_notification_error(&err, &settings.notifications);
                 crate::activity_log::record(
                     crate::activity_log::ActivityLogInput::new(
                         crate::activity_log::LogLevel::Warn,
                         crate::activity_log::LogCategory::System,
                         "notify_discord_fail",
-                        err,
+                        safe_err,
                     )
                     .error_code("NOTIFY_DISCORD_FAIL"),
                 );
@@ -618,17 +775,18 @@ pub fn dispatch_notification(core: Arc<AppCore>, payload: NotificationPayload) {
             if let Err(err) = send_custom_webhook(
                 &client,
                 &settings.notifications.custom_webhook,
-                &payload,
+                &payload_for_send,
                 &priv_res,
             )
             .await
             {
+                let safe_err = redact_notification_error(&err, &settings.notifications);
                 crate::activity_log::record(
                     crate::activity_log::ActivityLogInput::new(
                         crate::activity_log::LogLevel::Warn,
                         crate::activity_log::LogCategory::System,
                         "notify_webhook_fail",
-                        err,
+                        safe_err,
                     )
                     .error_code("NOTIFY_WEBHOOK_FAIL"),
                 );
@@ -638,7 +796,7 @@ pub fn dispatch_notification(core: Arc<AppCore>, payload: NotificationPayload) {
 }
 
 static NOTIF_HTTP_CLIENT_CACHE: std::sync::OnceLock<
-    tokio::sync::Mutex<Option<(String, reqwest::Client)>>,
+    tokio::sync::Mutex<std::collections::HashMap<String, reqwest::Client>>,
 > = std::sync::OnceLock::new();
 
 fn redact_notification_error(msg: &str, notif: &NotificationSettings) -> String {
@@ -660,28 +818,50 @@ fn redact_notification_error(msg: &str, notif: &NotificationSettings) -> String 
 
 async fn get_pooled_http_client(
     proxy_url: Option<&str>,
+    use_system_proxy: bool,
     force_ipv4: bool,
+    timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
-    let key = format!("{}|{}", proxy_url.unwrap_or("").trim(), force_ipv4);
-    let cache = NOTIF_HTTP_CLIENT_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let key = format!(
+        "{}|{}|{}|{}",
+        proxy_url.unwrap_or("").trim(),
+        use_system_proxy,
+        force_ipv4,
+        timeout_secs
+    );
+    let cache = NOTIF_HTTP_CLIENT_CACHE
+        .get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = cache.lock().await;
-    if let Some((ref existing_key, ref client)) = *guard {
-        if existing_key == &key {
-            return Ok(client.clone());
-        }
+    if let Some(client) = guard.get(&key) {
+        return Ok(client.clone());
     }
-    let client = build_http_client(proxy_url, force_ipv4, 15)?;
-    *guard = Some((key, client.clone()));
+    let client = build_http_client(proxy_url, use_system_proxy, force_ipv4, timeout_secs)?;
+    if guard.len() >= 8 {
+        guard.clear();
+    }
+    guard.insert(key, client.clone());
     Ok(client)
 }
 
+const TEST_PHOTO_PNG: &[u8] = include_bytes!("../icons/128x128.png");
+
 pub async fn send_test_notification(
     notif: &NotificationSettings,
+    alert_mask_details: bool,
     global_proxy: Option<&str>,
+    use_system_proxy: bool,
     force_ipv4: bool,
     target: &str,
 ) -> Result<String, String> {
-    let client = get_pooled_http_client(global_proxy, force_ipv4).await?;
+    let client = get_pooled_http_client(global_proxy, use_system_proxy, force_ipv4, 15).await?;
+    let masked = notif.privacy.mask_details.unwrap_or(alert_mask_details);
+    let send_photo = !masked && notif.privacy.attach_snapshot_normal;
+    let privacy_summary = format!(
+        "Ảnh kênh thường: {} • Ảnh kênh nhạy cảm: {} • Che tên: {}",
+        if notif.privacy.attach_snapshot_normal { "Bật" } else { "Tắt" },
+        if notif.privacy.attach_snapshot_adult { "Bật" } else { "Tắt" },
+        if masked { "Bật" } else { "Tắt" },
+    );
     let sample = NotificationPayload {
         kind: NotificationEventKind::RecordingFinished,
         channel_id: Some("test-channel".to_string()),
@@ -689,22 +869,55 @@ pub async fn send_test_notification(
         platform: Some(Platform::Twitch),
         is_adult: false,
         headline: "Kiểm tra thông báo StreamVault".to_string(),
-        body: "Kết nối thành công! Bạn sẽ nhận thông báo tại đây.".to_string(),
+        body: format!(
+            "Kết nối thành công! Bạn sẽ nhận thông báo tại đây.\n{}",
+            privacy_summary
+        ),
         stream_title: Some("Tin nhắn kiểm tra hệ thống".to_string()),
         resolution: Some("1080p".to_string()),
         duration_secs: Some(65),
         file_size_bytes: Some(48 * 1024 * 1024),
         snapshot_path: None,
+        snapshot_fallback_path: None,
+        snapshot_wait_secs: 0,
         actions: NotificationActionMode::None,
     };
     let priv_res = ResolvedPrivacy {
-        masked: false,
-        channel_label: sample.channel_name.clone(),
-        platform_label: Some("twitch".to_string()),
-        stream_title: sample.stream_title.clone(),
-        attach_snapshot: false,
+        masked,
+        channel_label: if masked {
+            "Kênh được theo dõi".to_string()
+        } else {
+            sample.channel_name.clone()
+        },
+        platform_label: if masked {
+            None
+        } else {
+            Some("twitch".to_string())
+        },
+        stream_title: if masked {
+            None
+        } else {
+            sample.stream_title.clone()
+        },
+        attach_snapshot: send_photo,
     };
     let text = build_text_summary(&sample, &priv_res);
+    let test_attachment = if send_photo {
+        Some(PhotoAttachment::Bytes {
+            bytes: TEST_PHOTO_PNG,
+            filename: "streamvault.png",
+            mime: "image/png",
+        })
+    } else {
+        None
+    };
+    let photo_note = if send_photo {
+        " (kèm ảnh thử nghiệm)"
+    } else if masked {
+        " (đang ẩn ảnh do bật Che tên)"
+    } else {
+        ""
+    };
 
     match target {
         "telegram" => {
@@ -714,17 +927,23 @@ pub async fn send_test_notification(
                 &notif.telegram.chat_id,
                 &text,
                 None,
-                None,
+                test_attachment,
             )
             .await
             .map_err(|e| redact_notification_error(&e, notif))?;
-            Ok("Đã gửi tin nhắn kiểm tra tới Telegram.".to_string())
+            Ok(format!("Đã gửi tin nhắn kiểm tra tới Telegram{}.", photo_note))
         }
         "discord" => {
-            send_discord(&client, &notif.discord.webhook_url, &sample, &priv_res, None)
-                .await
-                .map_err(|e| redact_notification_error(&e, notif))?;
-            Ok("Đã gửi embed kiểm tra tới Discord.".to_string())
+            send_discord(
+                &client,
+                &notif.discord.webhook_url,
+                &sample,
+                &priv_res,
+                test_attachment,
+            )
+            .await
+            .map_err(|e| redact_notification_error(&e, notif))?;
+            Ok(format!("Đã gửi embed kiểm tra tới Discord{}.", photo_note))
         }
         "customWebhook" => {
             send_custom_webhook(&client, &notif.custom_webhook, &sample, &priv_res)
@@ -794,13 +1013,18 @@ async fn tg_clear_markup_and_append(
 async fn build_status_reply(core: &AppCore) -> String {
     let settings = core.settings.read_unpoisoned().clone();
     let engine = core.engine_status.read_unpoisoned().clone();
+    let masked = settings
+        .notifications
+        .privacy
+        .mask_details
+        .unwrap_or(settings.alert_mask_details);
     let (rec_list, pending_count, total_channels) = {
         let map = core.channels.read_unpoisoned();
         let mut recs = Vec::new();
         let mut pend = 0usize;
         for ch in map.values() {
             if matches!(ch.status, ChannelStatus::Recording | ChannelStatus::GraceWait) {
-                let label = if settings.alert_mask_details {
+                let label = if masked {
                     "Kênh đang quay".to_string()
                 } else {
                     ch.display_name.clone()
@@ -825,8 +1049,14 @@ async fn build_status_reply(core: &AppCore) -> String {
     let mut lines = vec![
         format!("📡 StreamVault — {}", paused_str),
         format!("Tổng kênh: {} | Chờ duyệt: {}", total_channels, pending_count),
-        format!("Ổ đĩa trống: {} GB", format_bytes_gb(engine.disk_free_bytes)),
+        format!("Ổ lưu trống: {} GB", format_bytes_gb(engine.disk_free_bytes)),
     ];
+    if engine.scratch_dir_active && engine.scratch_disk_total_bytes > 0 {
+        lines.push(format!(
+            "SSD tạm trống: {} GB",
+            format_bytes_gb(engine.scratch_disk_free_bytes)
+        ));
+    }
     if rec_list.is_empty() {
         lines.push("Đang quay: 0 kênh".to_string());
     } else {
@@ -838,7 +1068,9 @@ async fn build_status_reply(core: &AppCore) -> String {
 
 pub fn spawn_telegram_polling_loop(core: Arc<AppCore>, app: AppHandle) {
     tauri::async_runtime::spawn(async move {
+        let startup_unix_ts = Utc::now().timestamp();
         let mut offset: i64 = 0;
+        let mut initial_batch = true;
         let mut backoff_secs: u64 = 5;
 
         loop {
@@ -856,7 +1088,7 @@ pub fn spawn_telegram_polling_loop(core: Arc<AppCore>, app: AppHandle) {
 
             if !active {
                 tokio::select! {
-                    _ = core.wake_notify.notified() => {}
+                    _ = core.notif_wake_notify.notified() => {}
                     _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
                 }
                 continue;
@@ -865,27 +1097,51 @@ pub fn spawn_telegram_polling_loop(core: Arc<AppCore>, app: AppHandle) {
             let token = tg.bot_token.trim().to_string();
             let configured_chat_id = tg.chat_id.trim().to_string();
             let proxy = resolve_notification_proxy(&settings);
-            let Ok(client) = build_http_client(proxy.as_deref(), settings.force_ipv4, 35) else {
-                tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
-                backoff_secs = (backoff_secs * 2).min(60);
-                continue;
-            };
-
-            let url = format!(
-                "https://api.telegram.org/bot{}/getUpdates?timeout=25&offset={}&allowed_updates=%5B%22message%22,%22callback_query%22%5D",
-                token, offset
-            );
-            let resp = match client.get(&url).send().await {
-                Ok(r) => r,
+            let client = match get_pooled_http_client(
+                proxy.as_deref(),
+                settings.use_system_proxy,
+                settings.force_ipv4,
+                25,
+            )
+            .await
+            {
+                Ok(c) => c,
                 Err(_) => {
-                    tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+                    tokio::select! {
+                        _ = core.notif_wake_notify.notified() => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)) => {}
+                    }
                     backoff_secs = (backoff_secs * 2).min(60);
                     continue;
                 }
             };
 
+            let url = format!(
+                "https://api.telegram.org/bot{}/getUpdates?timeout=15&offset={}&allowed_updates=%5B%22message%22,%22callback_query%22%5D",
+                token, offset
+            );
+            let resp = tokio::select! {
+                _ = core.notif_wake_notify.notified() => {
+                    continue;
+                }
+                r = client.get(&url).send() => match r {
+                    Ok(resp) => resp,
+                    Err(_) => {
+                        tokio::select! {
+                            _ = core.notif_wake_notify.notified() => {}
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)) => {}
+                        }
+                        backoff_secs = (backoff_secs * 2).min(60);
+                        continue;
+                    }
+                }
+            };
+
             if !resp.status().is_success() {
-                tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+                tokio::select! {
+                    _ = core.notif_wake_notify.notified() => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)) => {}
+                }
                 backoff_secs = (backoff_secs * 2).min(60);
                 continue;
             }
@@ -898,6 +1154,9 @@ pub fn spawn_telegram_polling_loop(core: Arc<AppCore>, app: AppHandle) {
                 continue;
             };
 
+            let skip_stale_now = initial_batch;
+            initial_batch = false;
+
             for upd in updates {
                 if let Some(uid) = upd.get("update_id").and_then(Value::as_i64) {
                     offset = offset.max(uid + 1);
@@ -905,6 +1164,13 @@ pub fn spawn_telegram_polling_loop(core: Arc<AppCore>, app: AppHandle) {
 
                 // 1. Callback query (Approve / Decline / Stop inline buttons)
                 if let Some(cb) = upd.get("callback_query") {
+                    let cb_date = cb
+                        .get("message")
+                        .and_then(|m| m.get("date"))
+                        .and_then(Value::as_i64);
+                    if skip_stale_now && is_stale_telegram_update(cb_date, startup_unix_ts) {
+                        continue;
+                    }
                     let cb_id = cb.get("id").and_then(Value::as_str).unwrap_or("");
                     let data = cb.get("data").and_then(Value::as_str).unwrap_or("");
                     let msg = cb.get("message");
@@ -968,6 +1234,10 @@ pub fn spawn_telegram_polling_loop(core: Arc<AppCore>, app: AppHandle) {
 
                 // 2. Text commands (/status, /pause, /resume, /help)
                 if let Some(msg) = upd.get("message") {
+                    let msg_date = msg.get("date").and_then(Value::as_i64);
+                    if skip_stale_now && is_stale_telegram_update(msg_date, startup_unix_ts) {
+                        continue;
+                    }
                     let chat_id = msg
                         .get("chat")
                         .and_then(|c| c.get("id"))
@@ -982,7 +1252,6 @@ pub fn spawn_telegram_polling_loop(core: Arc<AppCore>, app: AppHandle) {
                         .get("text")
                         .and_then(Value::as_str)
                         .unwrap_or("")
-                        .trim()
                         .split_whitespace()
                         .next()
                         .unwrap_or("")
@@ -1056,6 +1325,8 @@ mod tests {
             duration_secs: None,
             file_size_bytes: None,
             snapshot_path: Some(tmp.clone()),
+            snapshot_fallback_path: None,
+            snapshot_wait_secs: 0,
             actions: NotificationActionMode::None,
         };
         let priv_adult = apply_privacy_rules(&adult_payload, &settings);
@@ -1111,8 +1382,55 @@ mod tests {
         assert!(validate_telegram_token("123456789:ABCDEFghijklmnopQRST_123").is_ok());
         assert!(validate_telegram_token("invalid-token").is_err());
         assert!(validate_discord_webhook_url("https://discord.com/api/webhooks/123/abc").is_ok());
+        assert!(validate_discord_webhook_url("http://discord.com/api/webhooks/123/abc").is_err());
         assert!(validate_discord_webhook_url("https://evil.example/api/webhooks/123/abc").is_err());
-        assert!(validate_custom_webhook_url("https://n8n.local/hook").is_ok());
-        assert!(validate_custom_webhook_url("ftp://n8n.local/hook").is_err());
+        assert!(validate_custom_webhook_url("https://hooks.example.com/hook").is_ok());
+        assert!(validate_custom_webhook_url("https://n8n.local/hook").is_err());
+        assert!(validate_custom_webhook_url("http://127.0.0.1:8080/hook").is_err());
+        assert!(validate_custom_webhook_url("ftp://hooks.example.com/hook").is_err());
+    }
+
+    #[test]
+    fn image_mime_redaction_and_stale_update_guards_work() {
+        assert_eq!(image_mime_and_filename(Path::new("a.png")), ("image/png", "snapshot.png"));
+        assert_eq!(image_mime_and_filename(Path::new("a.WEBP")), ("image/webp", "snapshot.webp"));
+        assert_eq!(image_mime_and_filename(Path::new("a.jpg")), ("image/jpeg", "snapshot.jpg"));
+        assert_eq!(image_mime_and_filename(Path::new("noext")), ("image/jpeg", "snapshot.jpg"));
+
+        let mut notif = NotificationSettings::default();
+        notif.telegram.bot_token = "123456789:SECRET_TOKEN_XYZ_1234".to_string();
+        notif.discord.webhook_url = "https://discord.com/api/webhooks/111/secret".to_string();
+        notif.custom_webhook.url = "https://hooks.example.com/private/abc".to_string();
+
+        let err = format!(
+            "Failed POST {} and {} and {}",
+            notif.telegram.bot_token, notif.discord.webhook_url, notif.custom_webhook.url
+        );
+        let redacted = redact_notification_error(&err, &notif);
+        assert!(!redacted.contains("SECRET_TOKEN_XYZ_1234"));
+        assert!(!redacted.contains("discord.com/api/webhooks"));
+        assert!(!redacted.contains("hooks.example.com/private"));
+        assert!(redacted.contains("[REDACTED_BOT_TOKEN]"));
+        assert!(redacted.contains("[REDACTED_DISCORD_WEBHOOK]"));
+        assert!(redacted.contains("[REDACTED_WEBHOOK_URL]"));
+
+        assert!(is_stale_telegram_update(Some(900), 1000));
+        assert!(!is_stale_telegram_update(Some(980), 1000));
+        assert!(!is_stale_telegram_update(Some(1010), 1000));
+        assert!(!is_stale_telegram_update(None, 1000));
+
+        let mut settings = AppSettings::default_with_save_dir("D:\\Rec".into());
+        settings.alert_mask_details = true;
+        settings.notifications.privacy.mask_details = None;
+        settings.notifications.privacy.attach_snapshot_normal = true;
+        settings.notifications.privacy.attach_snapshot_adult = true;
+        assert!(!snapshots_allowed_by_privacy(false, &settings));
+        assert!(!snapshots_allowed_by_privacy(true, &settings));
+
+        settings.notifications.privacy.mask_details = Some(false);
+        assert!(snapshots_allowed_by_privacy(false, &settings));
+        assert!(snapshots_allowed_by_privacy(true, &settings));
+        settings.notifications.privacy.attach_snapshot_adult = false;
+        assert!(!snapshots_allowed_by_privacy(true, &settings));
     }
 }

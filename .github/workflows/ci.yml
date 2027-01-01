@@ -47,5 +47,8 @@ jobs:
         with:
           workspaces: "./src-tauri -> target"
 
-      - name: Check Rust library & tests compile
-        run: cargo check --manifest-path src-tauri/Cargo.toml --tests
+      - name: Lint Rust code with clippy
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml

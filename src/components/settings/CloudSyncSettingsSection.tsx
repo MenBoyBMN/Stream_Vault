@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   CheckCircle2,
+  Clock,
   Cloud,
   Download,
   FolderOpen,
@@ -11,6 +12,7 @@ import {
   Terminal,
   Trash2,
   Unlink,
+  X,
 } from "lucide-react";
 import { api } from "../../lib/api";
 import { formatError } from "../../lib/format";
@@ -20,6 +22,7 @@ import type {
   CloudSyncMode,
   CloudSyncSettings,
   CloudSyncTrigger,
+  PendingLocalDelete,
   RcloneAuthStatus,
 } from "../../types";
 
@@ -33,6 +36,7 @@ const DEFAULT_CLOUD_SETTINGS: CloudSyncSettings = {
   maxConcurrentUploads: 1,
   bandwidthLimitMbps: 0,
   deleteLocalAfterUpload: false,
+  localDriveDeleteDelayMins: 15,
   postProcessCommand: null,
 };
 
@@ -51,6 +55,8 @@ export function CloudSyncSettingsSection({
   const [downloading, setDownloading] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
+  const [pendingDeletes, setPendingDeletes] = useState<PendingLocalDelete[]>([]);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [feedback, setFeedback] = useState<{
     type: "ok" | "err";
     text: string;
@@ -78,6 +84,30 @@ export function CloudSyncSettingsSection({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cfg.mode]);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .listPendingLocalDeletes()
+      .then((items) => {
+        if (active) setPendingDeletes(items);
+      })
+      .catch(() => {});
+    const unlisten = api.onPendingLocalDeletesUpdated((items) => {
+      if (active) {
+        setNowMs(Date.now());
+        setPendingDeletes(items);
+      }
+    });
+    const timer = window.setInterval(() => {
+      if (active) setNowMs(Date.now());
+    }, 30_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      unlisten.then((u) => u()).catch(() => {});
+    };
+  }, []);
 
   const handleDownloadRclone = async () => {
     setDownloading(true);
@@ -322,7 +352,10 @@ export function CloudSyncSettingsSection({
                 value={cfg.bandwidthLimitMbps}
                 onChange={(e) =>
                   update({
-                    bandwidthLimitMbps: Math.max(0, Number(e.target.value) || 0),
+                    bandwidthLimitMbps: Math.max(
+                      0,
+                      Math.min(500, Math.floor(Number(e.target.value) || 0))
+                    ),
                   })
                 }
                 className="w-full rounded-lg bg-[var(--sv-bg-well)] border border-[var(--sv-border)] px-2.5 py-1.5 text-xs text-[var(--sv-ink)]"
@@ -423,21 +456,132 @@ export function CloudSyncSettingsSection({
             </select>
           </label>
 
-          <div className="flex items-start justify-between gap-3 p-3 rounded-xl bg-amber-500/[0.06] border border-amber-500/25">
-            <div className="space-y-0.5">
-              <div className="text-xs font-medium text-[var(--sv-ink)] flex items-center gap-1.5">
-                <Trash2 className="w-3.5 h-3.5 text-[var(--sv-pend)]" />
-                <span>Tự xóa file trên máy sau khi xác minh lên Drive 100%</span>
+          <div className="space-y-2.5 p-3 rounded-xl bg-amber-500/[0.06] border border-amber-500/25">
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-0.5">
+                <div className="text-xs font-medium text-[var(--sv-ink)] flex items-center gap-1.5">
+                  <Trash2 className="w-3.5 h-3.5 text-[var(--sv-pend)]" />
+                  <span>Tự xóa file trên máy sau khi xác minh lên Drive 100%</span>
+                </div>
+                <div className="text-[11px] text-[var(--sv-ink-3)]">
+                  Mặc định TẮT để an toàn. Hoạt động với cả Rclone Drive và thư mục Google Drive Desktop: app chỉ xóa file gốc sau khi xác minh file đích tồn tại và đủ dung lượng (Rclone kiểm tra thêm mã băm MD5/SHA1), luôn bỏ qua video đang ghim hoặc đang xuất.
+                </div>
               </div>
-              <div className="text-[11px] text-[var(--sv-ink-3)]">
-                Mặc định TẮT để an toàn. Khi bật, app chỉ xóa sau khi đã xác minh file tồn tại nguyên vẹn trên Drive và luôn bỏ qua video đang ghim.
-              </div>
+              <ToggleSwitch
+                checked={cfg.deleteLocalAfterUpload}
+                onChange={(checked) => update({ deleteLocalAfterUpload: checked })}
+                ariaLabel="Tự xóa file trên máy sau khi lên Drive"
+              />
             </div>
-            <ToggleSwitch
-              checked={cfg.deleteLocalAfterUpload}
-              onChange={(checked) => update({ deleteLocalAfterUpload: checked })}
-              ariaLabel="Tự xóa file trên máy sau khi lên Drive"
-            />
+
+            {cfg.mode === "localDriveFolder" && cfg.deleteLocalAfterUpload && (
+              <div className="pt-2 border-t border-amber-500/20 space-y-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--sv-ink-2)]">
+                    <Clock className="w-3 h-3 text-[var(--sv-pend)]" />
+                    <span>Độ trễ xóa gốc an toàn (Google Drive Desktop)</span>
+                  </span>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {[0, 15, 30, 60].map((m) => {
+                      const active = (cfg.localDriveDeleteDelayMins ?? 15) === m;
+                      return (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => update({ localDriveDeleteDelayMins: m })}
+                          className={`px-2 py-0.5 rounded-md text-[10.5px] font-medium border cursor-pointer ${
+                            active
+                              ? "bg-[var(--sv-accent-soft)] border-[var(--sv-accent-line)] text-[var(--sv-accent)]"
+                              : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)]"
+                          }`}
+                        >
+                          {m === 0 ? "Ngay (0p)" : `${m}p`}
+                        </button>
+                      );
+                    })}
+                    <input
+                      type="number"
+                      min={0}
+                      max={180}
+                      aria-label="Độ trễ xóa gốc an toàn (phút)"
+                      value={cfg.localDriveDeleteDelayMins ?? 15}
+                      onChange={(e) =>
+                        update({
+                          localDriveDeleteDelayMins: Math.max(
+                            0,
+                            Math.min(180, Math.floor(Number(e.target.value) || 0))
+                          ),
+                        })
+                      }
+                      className="w-14 rounded-md bg-[var(--sv-bg-well)] border border-[var(--sv-border)] px-1.5 py-0.5 text-[11px] text-center font-num tabular-nums text-[var(--sv-ink)]"
+                    />
+                    <span className="text-[10.5px] text-[var(--sv-ink-3)]">phút</span>
+                  </div>
+                </div>
+                <p className="text-[10.5px] text-[var(--sv-ink-3)] leading-relaxed">
+                  Mặc định chờ 15 phút để Google Drive Desktop kịp đồng bộ lên mây. Trước khi xóa, app kiểm tra lại file đích đủ byte và không còn bị giữ khóa ghi (trạng thái chờ được lưu lại kể cả khi tắt app).
+                </p>
+
+                {pendingDeletes.length > 0 && (
+                  <div className="rounded-lg bg-[var(--sv-bg-well)] border border-[var(--sv-border)] p-2.5 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-[var(--sv-pend)]">
+                        Đang chờ xóa an toàn: {pendingDeletes.length} file
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void api
+                            .cancelAllPendingLocalDeletes()
+                            .then(setPendingDeletes)
+                            .catch(() => {})
+                        }
+                        className="text-[10.5px] text-[var(--sv-rec)] hover:underline cursor-pointer"
+                      >
+                        Hủy tất cả chờ xóa
+                      </button>
+                    </div>
+                    <div className="max-h-28 overflow-y-auto space-y-1 pr-1">
+                      {pendingDeletes.map((item) => {
+                        const minsLeft = Math.max(
+                          0,
+                          Math.ceil(
+                            (new Date(item.deleteAfterUtc).getTime() - nowMs) /
+                              60000
+                          )
+                        );
+                        return (
+                          <div
+                            key={item.id}
+                            className="flex items-center justify-between gap-2 text-[10.5px] text-[var(--sv-ink-2)]"
+                          >
+                            <span className="truncate flex-1" title={item.fileName}>
+                              {item.fileName}
+                            </span>
+                            <span className="shrink-0 font-num tabular-nums text-[var(--sv-ink-3)]">
+                              {minsLeft === 0 ? "Đang xác minh..." : `~${minsLeft}p`}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void api
+                                  .cancelPendingLocalDelete(item.id)
+                                  .then(setPendingDeletes)
+                                  .catch(() => {})
+                              }
+                              aria-label={`Hủy chờ xóa ${item.fileName}`}
+                              className="p-0.5 rounded hover:bg-[var(--sv-glass-card)] text-[var(--sv-ink-3)] hover:text-[var(--sv-rec)] cursor-pointer"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}

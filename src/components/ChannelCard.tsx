@@ -12,10 +12,8 @@ import {
 } from "../lib/format";
 import type {
   Channel,
-  EnginePreference,
   Platform,
   PlatformAuthSession,
-  RecordMode,
   ResolutionCap,
 } from "../types";
 import {
@@ -32,7 +30,6 @@ export interface ChannelCardProps {
   channel: Channel;
   previewPort: number;
   defaultResolution: ResolutionCap;
-  defaultRecordMode: RecordMode;
   defaultScreenshotEnabled: boolean;
   defaultScreenshotIntervalSecs: number;
   approvalBusy?: boolean;
@@ -44,28 +41,12 @@ export interface ChannelCardProps {
   onApprove: (id: string) => void;
   onDecline: (id: string) => void;
   onCheckNow: (id: string) => void;
-  onToggleEnabled: (channel: Channel) => void;
   onToggleStar?: (channel: Channel) => void;
-  onChangeResolution: (channel: Channel, res: ResolutionCap | null) => void;
-  onChangeEngine: (channel: Channel, engine: EnginePreference | null) => void;
-  onChangeRecordMode: (channel: Channel, mode: RecordMode | null) => void;
-  onChangeScreenshotConfig: (
-    channel: Channel,
-    enabledOverride: boolean | null,
-    intervalOverride: number | null
-  ) => void;
-  onCaptureScreenshotNow: (id: string) => Promise<void> | void;
   onPreviewScreenshot: (channel: Channel) => void;
-  onRename: (channel: Channel, newName: string) => Promise<void>;
-  onDelete: (channel: Channel) => void;
-  onAddImages: (channel: Channel) => void;
-  onRemoveImage: (channelId: string, imageName: string) => void;
   onPreviewImage: (channel: Channel, index: number) => void;
   onViewLogs?: (channel: Channel) => void;
   onLoginPlatform?: (platform: Platform, channelId: string, isRelogin: boolean) => void;
   platformAuthSessions?: Partial<Record<Platform, PlatformAuthSession>>;
-  inGroup?: boolean;
-  onRemoveFromGroup?: (channelId: string) => void;
   onDragStartChannel?: (channelId: string) => void;
   onDragEndChannel?: () => void;
   selectionMode?: boolean;

@@ -227,7 +227,7 @@ export function computeSmartCut(
   const keptSegments: TrimSegment[] = [];
   for (const seg of rawKept) {
     const prev = keptSegments[keptSegments.length - 1];
-    if (prev && seg.startSecs - prev.endSecs < Math.min(0.25, options.minKeepGapSecs)) {
+    if (prev && seg.startSecs - prev.endSecs < Math.max(0.25, options.minKeepGapSecs)) {
       prev.endSecs = Math.max(prev.endSecs, seg.endSecs);
     } else {
       keptSegments.push({ ...seg });
@@ -236,7 +236,7 @@ export function computeSmartCut(
 
   // Also filter out ultra-short kept flickers if another kept segment exists
   const cleanedKept = keptSegments.filter(
-    (s) => s.endSecs - s.startSecs >= Math.min(1.0, options.minKeepGapSecs)
+    (s) => s.endSecs - s.startSecs >= Math.max(0.5, options.minKeepGapSecs)
   );
   let finalKept = cleanedKept.length > 0 ? cleanedKept : keptSegments;
 

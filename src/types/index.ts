@@ -152,6 +152,7 @@ export interface CloudSyncSettings {
   maxConcurrentUploads: number;
   bandwidthLimitMbps: number;
   deleteLocalAfterUpload: boolean;
+  localDriveDeleteDelayMins?: number;
   postProcessCommand: string | null;
 }
 
@@ -223,15 +224,87 @@ export interface VodDownloadJob {
   createdAt: string;
 }
 
+export interface PendingLocalDelete {
+  id: string;
+  recordingId: string;
+  fileName: string;
+  srcPath: string;
+  dstPath: string;
+  expectedBytes: number;
+  createdAt: string;
+  deleteAfterUtc: string;
+}
+
+export type QuickMergeFaststartMode = "auto" | "always" | "never";
+
 export interface MergeRecordingsRequest {
   recordingIds: string[];
   outputTitle?: string | null;
   deleteSourcesAfterMerge: boolean;
+  faststartMode?: QuickMergeFaststartMode;
 }
 
 export interface MergeRecordingsResult {
   recording: RecordingEntry;
   deletedSourceCount: number;
+}
+
+export type QuickMergeStatus =
+  | "idle"
+  | "queued"
+  | "paused"
+  | "running"
+  | "verifying"
+  | "done"
+  | "failed"
+  | "cancelled";
+
+export interface QuickMergeJob {
+  jobId: string;
+  status: QuickMergeStatus;
+  percent: number;
+  statusText: string;
+  outputFileName: string;
+  itemCount: number;
+  totalDurationSecs: number;
+  totalSizeBytes: number;
+  faststartMode?: QuickMergeFaststartMode;
+  result?: MergeRecordingsResult | null;
+  error?: string | null;
+  createdAt: string;
+  finishedAt?: string | null;
+}
+
+export interface QuickMergeQueueSnapshot {
+  activeJob: QuickMergeJob | null;
+  jobs: QuickMergeJob[];
+  queuedCount: number;
+  pausedCount: number;
+}
+
+export interface EditorProxyProgress {
+  filePath: string;
+  percent: number;
+  encoderUsed: string;
+  statusText: string;
+}
+
+export interface SystemPerfMetrics {
+  cpuPercent: number;
+  gpuPercent: number | null;
+  diskPercent: number | null;
+  saveDiskPercent?: number | null;
+  scratchDiskPercent?: number | null;
+  saveDriveLabel?: string | null;
+  scratchDriveLabel?: string | null;
+  netPercent: number;
+  netCapMbps?: number | null;
+  netRxBps: number;
+  netTxBps: number;
+  netLinkBps: number;
+  ramPercent: number;
+  ramUsedBytes: number;
+  ramTotalBytes: number;
 }
 
 export interface EditorMediaInfo {
@@ -531,9 +604,16 @@ export interface AutoPruneResult {
 
 export interface AppSettings {
   saveDir: string;
+  scratchDir?: string | null;
+  scratchMinFreeGb?: number;
+  proxyMaxCacheGb?: number;
+  maxConcurrentFinalizes?: number;
+  internetSpeedMbps?: number;
+  minDurationSkipSplitAndRecovery?: boolean;
   defaultResolution: ResolutionCap;
   pollIntervalSecs: number;
   gracePeriodSecs: number;
+  minRecordingDurationSecs?: number;
   maxConcurrentRecordings: number;
   minFreeDiskGb: number;
   maxFolderSizeGb: number;
@@ -614,6 +694,9 @@ export interface EngineStatus {
   streamlinkVersion: string | null;
   diskFreeBytes: number;
   diskTotalBytes: number;
+  scratchDiskFreeBytes?: number;
+  scratchDiskTotalBytes?: number;
+  scratchDirActive?: boolean;
   saveDirUsedBytes: number;
   toolAutoUpdate?: ToolAutoUpdateStatus;
 }
@@ -664,6 +747,8 @@ export interface AppStateSnapshot {
 export interface ActiveWorkStatus {
   activeRecordings: number;
   activeEditorExport: boolean;
+  activeCloudUploads?: boolean;
+  activeVodDownloads?: boolean;
 }
 
 export type JunkCategoryId =
@@ -956,6 +1041,8 @@ export interface UninstallActiveBlocker {
   startingRecordings: number;
   activeEditorExport: boolean;
   activeAnalysis: boolean;
+  activeCloudUploads?: boolean;
+  activeVodDownloads?: boolean;
 }
 
 export interface UninstallPreviewReport {

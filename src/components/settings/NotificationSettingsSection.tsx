@@ -104,6 +104,8 @@ export function NotificationSettingsSection({
     draft.notifications ?? DEFAULT_NOTIFICATION_SETTINGS;
 
   const [showTgToken, setShowTgToken] = useState(false);
+  const [showDiscordUrl, setShowDiscordUrl] = useState(false);
+  const [showWebhookSecret, setShowWebhookSecret] = useState(false);
   const [testingTarget, setTestingTarget] = useState<
     "telegram" | "discord" | "customWebhook" | null
   >(null);
@@ -131,7 +133,12 @@ export function NotificationSettingsSection({
     setFeedback(null);
     try {
       const msg = await api.testNotificationChannel(target, notif);
-      setFeedback({ type: "ok", target, text: msg });
+      const targetEnabled = notif[target].enabled;
+      const reminder =
+        !notif.enabled || !targetEnabled
+          ? " (Lưu ý: nhớ bật công tắc 'Bật thông báo từ xa' và công tắc kênh tương ứng để nhận thông báo tự động.)"
+          : "";
+      setFeedback({ type: "ok", target, text: `${msg}${reminder}` });
     } catch (err) {
       setFeedback({ type: "err", target, text: formatError(err) });
     } finally {
@@ -145,6 +152,7 @@ export function NotificationSettingsSection({
       : notif.privacy.maskDetails
       ? "always"
       : "never";
+  const effectiveMasked = notif.privacy.maskDetails ?? draft.alertMaskDetails;
 
   return (
     <div className="space-y-4">
@@ -223,7 +231,7 @@ export function NotificationSettingsSection({
                   Ảnh xem trước (kênh phổ thông)
                 </div>
                 <div className="text-[10.5px] text-[var(--sv-ink-3)]">
-                  Mặc định bật
+                  Mặc định bật · Ảnh live / thumbnail MP4 / avatar
                 </div>
               </div>
               <ToggleSwitch
@@ -244,7 +252,7 @@ export function NotificationSettingsSection({
                   Ảnh xem trước (kênh nhạy cảm)
                 </div>
                 <div className="text-[10.5px] text-[var(--sv-ink-3)]">
-                  Mặc định tắt để bảo vệ riêng tư
+                  Mặc định tắt · Chỉ gửi kèm hình khi tắt Che tên
                 </div>
               </div>
               <ToggleSwitch
@@ -258,6 +266,15 @@ export function NotificationSettingsSection({
                 ariaLabel="Đính kèm ảnh snapshot kênh nhạy cảm"
               />
             </div>
+
+            {effectiveMasked && (
+              <div
+                role="note"
+                className="sm:col-span-2 rounded-[10px] bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-[11px] text-[var(--sv-pend)] leading-relaxed"
+              >
+                Đang bật chế độ <strong>Che tên kênh</strong> — ứng dụng sẽ tự động ẩn ảnh xem trước cho tất cả kênh. Đổi mục trên thành <strong>&ldquo;Không che tên&rdquo;</strong> nếu muốn gửi kèm hình.
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -444,19 +461,33 @@ export function NotificationSettingsSection({
         </div>
         <div className="p-4 space-y-2.5">
           <div className="flex items-center gap-2 flex-wrap">
-            <input
-              type="password"
-              aria-label="Discord Webhook URL"
-              value={notif.discord.webhookUrl}
-              onChange={(e) =>
-                patchNotif((c) => ({
-                  ...c,
-                  discord: { ...c.discord, webhookUrl: e.target.value },
-                }))
-              }
-              placeholder="https://discord.com/api/webhooks/..."
-              className="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg sv-input text-xs font-mono"
-            />
+            <div className="relative flex-1 min-w-[220px]">
+              <input
+                type={showDiscordUrl ? "text" : "password"}
+                aria-label="Discord Webhook URL"
+                value={notif.discord.webhookUrl}
+                onChange={(e) =>
+                  patchNotif((c) => ({
+                    ...c,
+                    discord: { ...c.discord, webhookUrl: e.target.value },
+                  }))
+                }
+                placeholder="https://discord.com/api/webhooks/..."
+                className="w-full pl-2.5 pr-8 py-1.5 rounded-lg sv-input text-xs font-mono"
+              />
+              <button
+                type="button"
+                onClick={() => setShowDiscordUrl((v) => !v)}
+                aria-label="Hiện/ẩn Discord Webhook URL"
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] cursor-pointer"
+              >
+                {showDiscordUrl ? (
+                  <EyeOff className="w-3.5 h-3.5" />
+                ) : (
+                  <Eye className="w-3.5 h-3.5" />
+                )}
+              </button>
+            </div>
             <button
               type="button"
               disabled={testingTarget !== null}
@@ -539,22 +570,36 @@ export function NotificationSettingsSection({
               placeholder="Header tùy chọn (vd: X-StreamVault-Secret)"
               className="w-full px-2.5 py-1.5 rounded-lg sv-input text-xs font-mono"
             />
-            <input
-              type="password"
-              aria-label="Giá trị Secret Header"
-              value={notif.customWebhook.secretHeaderValue ?? ""}
-              onChange={(e) =>
-                patchNotif((c) => ({
-                  ...c,
-                  customWebhook: {
-                    ...c.customWebhook,
-                    secretHeaderValue: e.target.value || null,
-                  },
-                }))
-              }
-              placeholder="Giá trị bí mật"
-              className="w-full px-2.5 py-1.5 rounded-lg sv-input text-xs font-mono"
-            />
+            <div className="relative">
+              <input
+                type={showWebhookSecret ? "text" : "password"}
+                aria-label="Giá trị Secret Header"
+                value={notif.customWebhook.secretHeaderValue ?? ""}
+                onChange={(e) =>
+                  patchNotif((c) => ({
+                    ...c,
+                    customWebhook: {
+                      ...c.customWebhook,
+                      secretHeaderValue: e.target.value || null,
+                    },
+                  }))
+                }
+                placeholder="Giá trị bí mật"
+                className="w-full pl-2.5 pr-8 py-1.5 rounded-lg sv-input text-xs font-mono"
+              />
+              <button
+                type="button"
+                onClick={() => setShowWebhookSecret((v) => !v)}
+                aria-label="Hiện/ẩn Giá trị Secret Header"
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] cursor-pointer"
+              >
+                {showWebhookSecret ? (
+                  <EyeOff className="w-3.5 h-3.5" />
+                ) : (
+                  <Eye className="w-3.5 h-3.5" />
+                )}
+              </button>
+            </div>
           </div>
           <div className="flex justify-end">
             <button

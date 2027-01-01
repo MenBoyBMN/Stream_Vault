@@ -1,7 +1,9 @@
+import { useEffect, useState } from "react";
 import { Package } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
+import { api } from "../lib/api";
 import { formatBytes } from "../lib/format";
-import type { EngineStatus } from "../types";
+import type { EngineStatus, SystemPerfMetrics } from "../types";
 import {
   getDesignStyleName,
   type DesignStyle,
@@ -47,8 +49,10 @@ interface SidebarProps {
   globalPaused: boolean;
   onToggleGlobalPause: () => void;
   engineStatus: EngineStatus;
+  systemPerf?: SystemPerfMetrics | null;
   maxFolderSizeGb: number;
   minFreeDiskGb?: number;
+  scratchMinFreeGb?: number;
   onOpenStorageSettings?: () => void;
   discreetMode: boolean;
   availableUpdateVersion?: string | null;
@@ -79,8 +83,10 @@ export function Sidebar({
   globalPaused,
   onToggleGlobalPause,
   engineStatus,
+  systemPerf: systemPerfProp,
   maxFolderSizeGb,
   minFreeDiskGb = 5,
+  scratchMinFreeGb = 15,
   onOpenStorageSettings,
   discreetMode,
   availableUpdateVersion,
@@ -89,6 +95,36 @@ export function Sidebar({
   isDark = true,
   onToggleTheme,
 }: SidebarProps) {
+  const [polledPerf, setPolledPerf] = useState<SystemPerfMetrics | null>(null);
+  const systemPerf = systemPerfProp !== undefined ? systemPerfProp : polledPerf;
+
+  useEffect(() => {
+    if (systemPerfProp !== undefined) return;
+    let active = true;
+    const pollPerf = () => {
+      if (document.visibilityState !== "visible") return;
+      api
+        .getSystemPerfMetrics()
+        .then((metrics) => {
+          if (active) setPolledPerf(metrics);
+        })
+        .catch(() => {});
+    };
+    pollPerf();
+    const timer = window.setInterval(pollPerf, 2500);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        pollPerf();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [systemPerfProp]);
+
   const styleLabel = getDesignStyleName(designStyle);
 
   const navItems: {
@@ -104,7 +140,7 @@ export function Sidebar({
       id: "channels",
       label: "Theo dõi",
       icon: SvRadarIcon,
-      badge: `${channelCount}`,
+      badge: `${recordingCount}`,
       liveDot: recordingCount > 0,
       liveDotTitle: "Đang có kênh ghi hình",
       liveDotTone: "rec",
@@ -167,6 +203,15 @@ export function Sidebar({
 
   const folderOverLimit = hasFolderLimit && usedBytes > maxFolderBytes;
   const diskBelowSafe = minFreeDiskBytes > 0 && diskFreeBytes < minFreeDiskBytes;
+  const scratchActive = Boolean(engineStatus.scratchDirActive);
+  const scratchFreeBytes = Math.max(0, engineStatus.scratchDiskFreeBytes ?? 0);
+  const scratchLowSpace =
+    scratchActive &&
+    scratchMinFreeGb > 0 &&
+    scratchFreeBytes > 0 &&
+    scratchFreeBytes < scratchMinFreeGb * GIB;
+  const scratchCriticalSpace =
+    scratchActive && scratchFreeBytes > 0 && scratchFreeBytes < 8 * GIB;
 
   const storageTone: "normal" | "warn" | "danger" =
     folderOverLimit || diskBelowSafe || rawPercent >= 95
@@ -248,6 +293,86 @@ export function Sidebar({
         .filter(Boolean)
         .join("\n");
 
+  const formatCompactSpeed = (bps: number): string => {
+    if (!bps || bps <= 0) return "0 KB/s";
+    const mbps = bps / (1024 * 1024);
+    if (mbps >= 1) {
+      return `${mbps >= 100 ? mbps.toFixed(0) : mbps.toFixed(1)} MB/s`;
+    }
+    return `${Math.max(1, Math.round(bps / 1024))} KB/s`;
+  };
+
+  const perfColor = (pct: number | null | undefined): string => {
+    if (pct === null || pct === undefined || Number.isNaN(pct)) {
+      return "var(--sv-ink-3)";
+    }
+    if (pct >= 90) return "var(--sv-rec)";
+    if (pct >= 70) return "var(--sv-pend)";
+    return "var(--sv-accent)";
+  };
+
+  const perfTextClass = (pct: number | null | undefined): string => {
+    if (pct === null || pct === undefined || Number.isNaN(pct)) {
+      return "text-[var(--sv-ink-3)]";
+    }
+    if (pct >= 90) return "text-[var(--sv-rec)]";
+    if (pct >= 70) return "text-[var(--sv-pend)]";
+    return "text-[var(--sv-ink-2)]";
+  };
+
+  const perfTooltip = systemPerf
+    ? [
+        `CPU: ${Math.round(systemPerf.cpuPercent)}%`,
+        `VGA (GPU): ${
+          systemPerf.gpuPercent !== null && systemPerf.gpuPercent !== undefined
+            ? `${Math.round(systemPerf.gpuPercent)}%`
+            : "Không đọc được"
+        }`,
+        ...(systemPerf.saveDiskPercent !== null &&
+        systemPerf.saveDiskPercent !== undefined &&
+        systemPerf.scratchDiskPercent !== null &&
+        systemPerf.scratchDiskPercent !== undefined &&
+        systemPerf.scratchDriveLabel
+          ? [
+              `Ổ lưu (${systemPerf.saveDriveLabel ?? "HDD"}): ${Math.round(
+                systemPerf.saveDiskPercent
+              )}%`,
+              `Ổ tạm SSD (${systemPerf.scratchDriveLabel}): ${Math.round(
+                systemPerf.scratchDiskPercent
+              )}%${
+                scratchActive
+                  ? ` (trống ${formatCompactBytes(scratchFreeBytes)})`
+                  : ""
+              }`,
+            ]
+          : [
+              `Disk (${systemPerf.saveDriveLabel ?? "HDD/SSD"}): ${
+                systemPerf.diskPercent !== null &&
+                systemPerf.diskPercent !== undefined
+                  ? `${Math.round(systemPerf.diskPercent)}%`
+                  : "Không đọc được"
+              }${
+                scratchActive
+                  ? ` · SSD trống ${formatCompactBytes(scratchFreeBytes)}`
+                  : ""
+              }`,
+            ]),
+        `Internet: ${
+          systemPerf.netPercent > 0 && systemPerf.netPercent < 1
+            ? "<1%"
+            : `${Math.round(systemPerf.netPercent)}%`
+        } (↓ ${formatCompactSpeed(systemPerf.netRxBps)} · ↑ ${formatCompactSpeed(
+          systemPerf.netTxBps
+        )}${systemPerf.netCapMbps ? ` / gói ${systemPerf.netCapMbps} Mbps` : ""})`,
+        `RAM: ${Math.round(systemPerf.ramPercent)}% (${formatCompactBytes(
+          systemPerf.ramUsedBytes
+        )} / ${formatCompactBytes(systemPerf.ramTotalBytes)})`,
+      ].join("\n")
+    : undefined;
+
+  // Keep channelCount referenced cleanly in case callers pass it for accessibility/layout
+  void channelCount;
+
   const storageSummaryContent = (
     <>
       {/* Tier 1: Video Storage Quota (Box / Warehouse icon) */}
@@ -289,7 +414,7 @@ export function Sidebar({
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuenow={Math.min(100, Math.round(rawPercent))}
-          className="w-full h-[5px] rounded-full overflow-hidden"
+          className="w-full h-[4px] rounded-full overflow-hidden"
           style={{
             background: "var(--sv-track)",
             boxShadow: "inset 0 0 0 0.5px rgba(255, 255, 255, 0.06)",
@@ -332,8 +457,8 @@ export function Sidebar({
       <div className="h-px bg-[var(--sv-border)]" aria-hidden="true" />
 
       {/* Tier 2: Physical Disk Free Space (Hard drive icon) */}
-      <div className="flex items-center justify-between gap-2 min-w-0 leading-none">
-        <span className="flex items-center gap-1.5 min-w-0">
+      <div className="flex items-center justify-between gap-1.5 min-w-0 leading-none">
+        <span className="flex items-center gap-1 min-w-0">
           <SvDiskIcon
             aria-hidden="true"
             className={`w-3.5 h-3.5 shrink-0 transition-colors ${
@@ -352,14 +477,31 @@ export function Sidebar({
             Ổ đĩa
           </span>
         </span>
-        <span
-          className={`shrink-0 text-[10.5px] font-num tabular-nums font-semibold whitespace-nowrap ${
-            diskBelowSafe
-              ? "text-[var(--sv-rec)]"
-              : "text-[var(--sv-ink-2)]"
-          }`}
-        >
-          {formatBytes(diskFreeBytes)}
+        <span className="flex items-center gap-1 shrink-0 min-w-0">
+          {scratchActive && (
+            <span
+              data-testid="sidebar-ssd-badge"
+              title={`SSD tạm còn trống: ${formatBytes(scratchFreeBytes)} (ngưỡng ${scratchMinFreeGb} GB)`}
+              className={`px-1 py-[1px] rounded text-[9px] font-num tabular-nums font-semibold leading-tight border ${
+                scratchCriticalSpace
+                  ? "text-[var(--sv-rec)] bg-rose-500/12 border-rose-500/30"
+                  : scratchLowSpace
+                  ? "text-[var(--sv-pend)] bg-amber-500/12 border-amber-500/30"
+                  : "text-[var(--sv-accent)] bg-[var(--sv-accent-soft)] border-[var(--sv-accent)]/25"
+              }`}
+            >
+              SSD: {formatCompactBytes(scratchFreeBytes)}
+            </span>
+          )}
+          <span
+            className={`shrink-0 text-[10.5px] font-num tabular-nums font-semibold whitespace-nowrap ${
+              diskBelowSafe
+                ? "text-[var(--sv-rec)]"
+                : "text-[var(--sv-ink-2)]"
+            }`}
+          >
+            {formatBytes(diskFreeBytes)}
+          </span>
         </span>
       </div>
     </>
@@ -466,7 +608,9 @@ export function Sidebar({
                 {item.badge !== undefined && (
                   <span
                     className={`relative z-10 text-[10.5px] font-num tabular-nums px-1.5 py-[1px] rounded-full border ${
-                      item.id === "logs" && !active && unreadLogErrorCount > 0
+                      item.id === "channels" && recordingCount > 0
+                        ? "bg-[var(--sv-rec-soft)] text-[var(--sv-rec)] border-[var(--sv-rec-line)] font-semibold"
+                        : item.id === "logs" && !active && unreadLogErrorCount > 0
                         ? "bg-[var(--sv-rec-soft)] text-[var(--sv-rec)] border-[var(--sv-rec-line)]"
                         : active
                         ? "bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] border-[var(--sv-accent-line)]"
@@ -566,14 +710,128 @@ export function Sidebar({
               type="button"
               onClick={onOpenStorageSettings}
               title={storageTooltip}
-              className="group block w-full text-left space-y-2 rounded-[8px] px-2 py-2 cursor-pointer transition-colors hover:bg-[var(--sv-glass-pill)] focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--sv-accent)]"
+              className="group block w-full text-left space-y-1.5 rounded-[8px] px-2 py-1.5 cursor-pointer transition-colors hover:bg-[var(--sv-glass-pill)] focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--sv-accent)]"
             >
               {storageSummaryContent}
             </button>
           ) : (
-            <div title={storageTooltip} className="group space-y-2 px-2 py-2">
+            <div title={storageTooltip} className="group space-y-1.5 px-2 py-1.5">
               {storageSummaryContent}
             </div>
+          )}
+
+          {systemPerf && (
+            <>
+              <div className="h-px bg-[var(--sv-border)] mx-1" aria-hidden="true" />
+              <div
+                title={perfTooltip}
+                aria-label="Hiệu năng máy tính"
+                className="px-2 py-1 space-y-1.5"
+              >
+                <div className="grid grid-cols-2 gap-x-2.5 gap-y-1.5">
+                  {(
+                    [
+                      {
+                        label: "CPU",
+                        value: systemPerf.cpuPercent,
+                        text: `${Math.round(systemPerf.cpuPercent)}%`,
+                      },
+                      {
+                        label: "VGA",
+                        value: systemPerf.gpuPercent,
+                        text:
+                          systemPerf.gpuPercent !== null &&
+                          systemPerf.gpuPercent !== undefined
+                            ? `${Math.round(systemPerf.gpuPercent)}%`
+                            : "—",
+                      },
+                      {
+                        label: "Disk",
+                        value: systemPerf.diskPercent,
+                        text:
+                          systemPerf.diskPercent !== null &&
+                          systemPerf.diskPercent !== undefined
+                            ? `${Math.round(systemPerf.diskPercent)}%`
+                            : "—",
+                      },
+                      {
+                        label: "Net",
+                        value: systemPerf.netPercent,
+                        text:
+                          systemPerf.netPercent < 1 &&
+                          systemPerf.netRxBps + systemPerf.netTxBps > 0
+                            ? "<1%"
+                            : `${Math.round(systemPerf.netPercent)}%`,
+                      },
+                    ] as const
+                  ).map((metric) => {
+                    const widthPct =
+                      metric.value === null || metric.value === undefined
+                        ? 0
+                        : metric.value <= 0
+                        ? 0
+                        : Math.min(100, Math.max(4, Math.round(metric.value)));
+                    return (
+                      <div key={metric.label} className="space-y-0.5 min-w-0">
+                        <div className="flex items-center justify-between gap-1 text-[10px] leading-none">
+                          <span className="text-[var(--sv-ink-3)] font-medium">
+                            {metric.label}
+                          </span>
+                          <span
+                            className={`font-num tabular-nums font-semibold ${perfTextClass(
+                              metric.value
+                            )}`}
+                          >
+                            {metric.text}
+                          </span>
+                        </div>
+                        <div
+                          className="w-full h-[3px] rounded-full overflow-hidden"
+                          style={{ background: "var(--sv-track)" }}
+                        >
+                          <div
+                            className="h-full rounded-full transition-[width,background-color] duration-300 ease-out"
+                            style={{
+                              width: `${widthPct}%`,
+                              background: perfColor(metric.value),
+                            }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="flex items-center gap-2 leading-none pt-0.5">
+                  <span className="text-[9.5px] font-medium text-[var(--sv-ink-3)] shrink-0 w-6">
+                    RAM
+                  </span>
+                  <div
+                    className="flex-1 h-[3px] rounded-full overflow-hidden"
+                    style={{ background: "var(--sv-track)" }}
+                  >
+                    <div
+                      className="h-full rounded-full transition-[width,background-color] duration-300 ease-out"
+                      style={{
+                        width: `${
+                          systemPerf.ramPercent <= 0
+                            ? 0
+                            : Math.min(100, Math.max(4, Math.round(systemPerf.ramPercent)))
+                        }%`,
+                        background: perfColor(systemPerf.ramPercent),
+                      }}
+                    />
+                  </div>
+                  <span
+                    className={`text-[10px] font-num tabular-nums font-semibold shrink-0 w-7 text-right ${perfTextClass(
+                      systemPerf.ramPercent
+                    )}`}
+                  >
+                    {Math.round(systemPerf.ramPercent)}%
+                  </span>
+                </div>
+              </div>
+            </>
           )}
 
           <div className="grid grid-cols-3 gap-1 pt-0.5">
@@ -620,7 +878,7 @@ export function Sidebar({
               <span
                 key={tool.label}
                 title={tool.title}
-                className={`inline-flex items-center justify-center gap-1.5 h-[22px] rounded-[7px] border text-[10px] font-mono leading-none ${
+                className={`inline-flex items-center justify-center gap-1.5 h-[20px] rounded-[7px] border text-[10px] font-mono leading-none ${
                   tool.ok
                     ? "bg-[var(--sv-bg-well)] border-[var(--sv-border)] text-[var(--sv-ink-2)]"
                     : tool.optional

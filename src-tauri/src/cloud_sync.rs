@@ -1,6 +1,6 @@
 use crate::models::{
     CloudFolderLayout, CloudSyncMode, CloudSyncSettings, CloudSyncTrigger, CloudUploadJob,
-    CloudUploadJobStatus, Platform, RcloneAuthStatus, RecordingEntry,
+    CloudUploadJobStatus, PendingLocalDelete, Platform, RcloneAuthStatus, RecordingEntry,
 };
 use crate::monitor::AppCore;
 use crate::security::RwLockExt;
@@ -25,6 +25,302 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 const MAX_FINISHED_JOBS: usize = 60;
 const COPY_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const RCLONE_WIN_ZIP_URL: &str = "https://downloads.rclone.org/rclone-current-windows-amd64.zip";
+
+pub struct PendingLocalDeleteStore {
+    items: std::sync::Mutex<Vec<PendingLocalDelete>>,
+    persist_path: Option<PathBuf>,
+}
+
+impl Default for PendingLocalDeleteStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PendingLocalDeleteStore {
+    pub fn new() -> Self {
+        Self {
+            items: std::sync::Mutex::new(Vec::new()),
+            persist_path: None,
+        }
+    }
+
+    pub fn load(app_data_dir: &Path) -> Self {
+        let persist_path = app_data_dir.join("pending_local_deletes.json");
+        let loaded = std::fs::read_to_string(&persist_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<PendingLocalDelete>>(&raw).ok())
+            .unwrap_or_default();
+        Self {
+            items: std::sync::Mutex::new(loaded),
+            persist_path: Some(persist_path),
+        }
+    }
+
+    fn persist_slice(&self, slice: &[PendingLocalDelete]) {
+        let Some(ref path) = self.persist_path else {
+            return;
+        };
+        if slice.is_empty() {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(slice) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
+    }
+
+    pub fn list(&self) -> Vec<PendingLocalDelete> {
+        self.items.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn enqueue(&self, item: PendingLocalDelete) -> Vec<PendingLocalDelete> {
+        let snapshot = {
+            let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|x| x.recording_id != item.recording_id);
+            guard.push(item);
+            guard.clone()
+        };
+        self.persist_slice(&snapshot);
+        snapshot
+    }
+
+    pub fn cancel(&self, id: &str) -> Vec<PendingLocalDelete> {
+        let snapshot = {
+            let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|x| x.id != id);
+            guard.clone()
+        };
+        self.persist_slice(&snapshot);
+        snapshot
+    }
+
+    pub fn cancel_all(&self) -> Vec<PendingLocalDelete> {
+        let snapshot = {
+            let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clear();
+            guard.clone()
+        };
+        self.persist_slice(&snapshot);
+        snapshot
+    }
+
+    pub fn take_due_items(&self, now: chrono::DateTime<Utc>) -> Vec<PendingLocalDelete> {
+        let (due, remaining) = {
+            let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
+            let mut due = Vec::new();
+            let mut keep = Vec::new();
+            for item in guard.drain(..) {
+                let is_due = chrono::DateTime::parse_from_rfc3339(&item.delete_after_utc)
+                    .map(|dt| dt.with_timezone(&Utc) <= now)
+                    .unwrap_or(true);
+                if is_due {
+                    due.push(item);
+                } else {
+                    keep.push(item);
+                }
+            }
+            *guard = keep;
+            (due, guard.clone())
+        };
+        if !due.is_empty() {
+            self.persist_slice(&remaining);
+        }
+        due
+    }
+
+    pub fn reinsert(&self, item: PendingLocalDelete) -> Vec<PendingLocalDelete> {
+        let snapshot = {
+            let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.iter().any(|x| x.id == item.id) {
+                guard.push(item);
+            }
+            guard.clone()
+        };
+        self.persist_slice(&snapshot);
+        snapshot
+    }
+}
+
+pub fn is_file_write_unlocked(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+        Ok(_) => true,
+        Err(e) => {
+            #[cfg(windows)]
+            {
+                !matches!(e.raw_os_error(), Some(32) | Some(33))
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = e;
+                true
+            }
+        }
+    }
+}
+
+pub async fn sweep_pending_local_deletes(core: &Arc<AppCore>, app: &AppHandle) {
+    let now = Utc::now();
+    let due = core.pending_local_deletes.take_due_items(now);
+    if due.is_empty() {
+        return;
+    }
+    let mut changed_recordings = false;
+    let mut changed_pending = false;
+
+    for item in due {
+        changed_pending = true;
+        let rec_opt = core.db.get_recording(&item.recording_id).ok().flatten();
+        let Some(rec) = rec_opt else {
+            // Recording already deleted from library
+            continue;
+        };
+
+        let expired_over_24h = chrono::DateTime::parse_from_rfc3339(&item.delete_after_utc)
+            .map(|dt| (now - dt.with_timezone(&Utc)).num_hours() >= 24)
+            .unwrap_or(false);
+
+        if let Err(reason) = can_safely_delete_local_reason(core, &rec).await {
+            if !expired_over_24h {
+                core.pending_local_deletes.reinsert(item);
+            } else {
+                crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Warn,
+                    crate::activity_log::LogCategory::Library,
+                    "cloud_sync_skip_delete_local",
+                    format!(
+                        "Hủy chờ xóa file local '{}' sau 24h: {}",
+                        item.file_name, reason
+                    ),
+                ));
+            }
+            continue;
+        }
+
+        let dst_path = PathBuf::from(&item.dst_path);
+        let src_path = PathBuf::from(&item.src_path);
+        if crate::library_sync::normalize_path_key(&src_path)
+            == crate::library_sync::normalize_path_key(&dst_path)
+        {
+            continue;
+        }
+
+        let dst_meta = tokio::fs::metadata(&dst_path).await;
+        let size_ok = match dst_meta {
+            Ok(meta) => meta.is_file() && (item.expected_bytes == 0 || meta.len() == item.expected_bytes),
+            Err(_) => false,
+        };
+        if !size_ok {
+            if !expired_over_24h {
+                core.pending_local_deletes.reinsert(item);
+            } else {
+                crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Warn,
+                    crate::activity_log::LogCategory::Library,
+                    "cloud_sync_skip_delete_local",
+                    format!(
+                        "Giữ nguyên file local '{}' vì file đích trên Google Drive Desktop chưa đủ dung lượng sau 24h.",
+                        item.file_name
+                    ),
+                ));
+            }
+            continue;
+        }
+
+        let dst_check = dst_path.clone();
+        let unlocked = tokio::task::spawn_blocking(move || is_file_write_unlocked(&dst_check))
+            .await
+            .unwrap_or(false);
+        if !unlocked {
+            if !expired_over_24h {
+                core.pending_local_deletes.reinsert(item);
+            } else {
+                crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Warn,
+                    crate::activity_log::LogCategory::Library,
+                    "cloud_sync_skip_delete_local",
+                    format!(
+                        "Giữ nguyên file local '{}' vì file đích trên Google Drive Desktop vẫn đang bị khóa sau 24h.",
+                        item.file_name
+                    ),
+                ));
+            }
+            continue;
+        }
+
+        let temp_roots = core.settings.read_unpoisoned().all_temp_roots();
+        let proxy_candidates =
+            crate::editor::collect_proxy_candidates_in_roots(&temp_roots, &src_path).await;
+        match remove_file_with_windows_retry(&src_path).await {
+            Ok(()) => {
+                let thumb =
+                    crate::preview_server::recording_thumbnail_path(&core.app_data_dir, &rec.id);
+                let _ = tokio::fs::remove_file(&thumb).await;
+                crate::editor::remove_proxy_candidates(proxy_candidates).await;
+                let _ = core.db.delete_recording(&rec.id);
+                changed_recordings = true;
+                crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Info,
+                    crate::activity_log::LogCategory::Library,
+                    "cloud_sync_delayed_delete_local",
+                    format!(
+                        "Đã xóa file local sau thời gian chờ an toàn (Drive Desktop): {}",
+                        item.file_name
+                    ),
+                ));
+            }
+            Err(e) => {
+                if !expired_over_24h {
+                    core.pending_local_deletes.reinsert(item);
+                } else {
+                    crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+                        crate::activity_log::LogLevel::Warn,
+                        crate::activity_log::LogCategory::Library,
+                        "cloud_sync_delete_local_fail",
+                        format!(
+                            "Không thể xóa file local '{}' sau thời gian chờ an toàn: {}",
+                            item.file_name, e
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    if changed_pending {
+        let _ = app.emit(
+            "pending-local-deletes-updated",
+            core.pending_local_deletes.list(),
+        );
+    }
+    if changed_recordings {
+        core.emit_recordings(app);
+    }
+}
+
+pub fn spawn_pending_local_deletes_sweeper(core: Arc<AppCore>, app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            if core
+                .is_shutting_down
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                break;
+            }
+            sweep_pending_local_deletes(&core, &app).await;
+        }
+    });
+}
 
 fn sanitize_segment(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -143,10 +439,11 @@ pub fn sanitize_remote_name(raw: &str) -> String {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .collect();
-    if cleaned.is_empty() {
+    let trimmed = cleaned.trim_start_matches('-');
+    if trimmed.is_empty() {
         "gdrive".to_string()
     } else {
-        cleaned
+        trimmed.to_string()
     }
 }
 
@@ -239,28 +536,34 @@ pub async fn check_rclone_auth_status(
         };
     };
 
-    let version = hidden_cmd(&bin)
-        .arg("version")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await
-        .ok()
-        .and_then(|out| {
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .next()
-                .map(|l| l.trim().to_string())
-        });
-
-    let gdrive_connected = if cfg.is_file() {
-        hidden_cmd(&bin)
-            .args(["--config", &cfg.to_string_lossy(), "listremotes"])
+    let version = {
+        let mut cmd = hidden_cmd(&bin);
+        cmd.arg("version")
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output()
+            .kill_on_drop(true);
+        tokio::time::timeout(Duration::from_secs(15), cmd.output())
             .await
             .ok()
+            .and_then(Result::ok)
+            .and_then(|out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .next()
+                    .map(|l| l.trim().to_string())
+            })
+    };
+
+    let gdrive_connected = if cfg.is_file() {
+        let mut cmd = hidden_cmd(&bin);
+        cmd.args(["--config", &cfg.to_string_lossy(), "listremotes"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        tokio::time::timeout(Duration::from_secs(15), cmd.output())
+            .await
+            .ok()
+            .and_then(Result::ok)
             .map(|out| {
                 let target = format!("{}:", remote);
                 String::from_utf8_lossy(&out.stdout)
@@ -309,6 +612,28 @@ pub async fn download_or_update_rclone(
         .build()
         .map_err(|e| format!("Không khởi tạo được HTTP client: {}", e))?;
 
+    // Fail closed: require official SHA256SUMS verification before installing rclone.exe.
+    let sums_resp = client
+        .get("https://downloads.rclone.org/SHA256SUMS")
+        .send()
+        .await
+        .map_err(|e| format!("Không tải được bảng kiểm tra SHA256SUMS của rclone: {}", e))?;
+    if !sums_resp.status().is_success() {
+        return Err(format!(
+            "Máy chủ trả lỗi HTTP {} khi tải SHA256SUMS của rclone.",
+            sums_resp.status()
+        ));
+    }
+    let sums_text = sums_resp
+        .text()
+        .await
+        .map_err(|e| format!("Không đọc được SHA256SUMS của rclone: {}", e))?;
+    let expected_sha256 =
+        crate::tools::parse_sha256_for_filename(&sums_text, "rclone-current-windows-amd64.zip")
+            .ok_or_else(|| {
+                "Không tìm thấy checksum SHA-256 cho rclone-current-windows-amd64.zip.".to_string()
+            })?;
+
     let resp = client
         .get(RCLONE_WIN_ZIP_URL)
         .send()
@@ -321,9 +646,11 @@ pub async fn download_or_update_rclone(
     let mut file = tokio::fs::File::create(&tmp_zip)
         .await
         .map_err(|e| format!("Không tạo file zip tạm rclone: {}", e))?;
+    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| format!("Lỗi tải dữ liệu rclone: {}", e))?;
+        sha2::Digest::update(&mut hasher, &bytes);
         file.write_all(&bytes)
             .await
             .map_err(|e| format!("Lỗi ghi file zip rclone: {}", e))?;
@@ -333,6 +660,15 @@ pub async fn download_or_update_rclone(
         .map_err(|e| format!("Lỗi flush file zip rclone: {}", e))?;
     drop(file);
 
+    let actual_sha256: String = sha2::Digest::finalize(hasher)
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect();
+    if actual_sha256 != expected_sha256 {
+        let _ = tokio::fs::remove_file(&tmp_zip).await;
+        return Err("Kiểm tra SHA-256 của gói rclone thất bại — đã hủy cài đặt.".to_string());
+    }
+
     tokio::fs::create_dir_all(&extract_dir)
         .await
         .map_err(|e| format!("Không tạo thư mục giải nén rclone: {}", e))?;
@@ -340,16 +676,18 @@ pub async fn download_or_update_rclone(
     #[cfg(windows)]
     {
         let mut cmd = Command::new("powershell");
-        cmd.creation_flags(CREATE_NO_WINDOW).args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &format!(
-                "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-                tmp_zip.to_string_lossy().replace('\'', "''"),
-                extract_dir.to_string_lossy().replace('\'', "''")
-            ),
-        ]);
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .kill_on_drop(true)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "Add-Type -AssemblyName System.IO.Compression.FileSystem; $zip = [System.IO.Compression.ZipFile]::OpenRead('{zip}'); try {{ $dest = [System.IO.Path]::GetFullPath('{dest}') + [System.IO.Path]::DirectorySeparatorChar; foreach ($e in $zip.Entries) {{ $target = [System.IO.Path]::GetFullPath((Join-Path $dest $e.FullName)); if (-not $target.StartsWith($dest, [System.StringComparison]::OrdinalIgnoreCase)) {{ throw 'Zip Slip detected: ' + $e.FullName }}; if ([string]::IsNullOrEmpty($e.Name)) {{ New-Item -ItemType Directory -Path $target -Force | Out-Null }} else {{ $parent = Split-Path -Parent $target; if (-not (Test-Path $parent)) {{ New-Item -ItemType Directory -Path $parent -Force | Out-Null }}; [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $target, $true) }} }} }} finally {{ $zip.Dispose() }}",
+                    zip = tmp_zip.to_string_lossy().replace('\'', "''"),
+                    dest = extract_dir.to_string_lossy().replace('\'', "''")
+                ),
+            ]);
         let out = tokio::time::timeout(Duration::from_secs(120), cmd.output())
             .await
             .map_err(|_| "Giải nén rclone quá thời gian chờ.".to_string())?
@@ -374,6 +712,7 @@ pub async fn download_or_update_rclone(
                     .and_then(|n| n.to_str())
                     .map(|n| n.eq_ignore_ascii_case("rclone.exe"))
                     .unwrap_or(false)
+                    && crate::security::is_path_within_dir(&p, &extract_dir)
                 {
                     found_exe = Some(p);
                     break;
@@ -391,11 +730,33 @@ pub async fn download_or_update_rclone(
     };
 
     let dst_exe = tools_dir.join("rclone.exe");
-    let _ = tokio::fs::remove_file(&dst_exe).await;
-    if tokio::fs::rename(&src_exe, &dst_exe).await.is_err() {
-        tokio::fs::copy(&src_exe, &dst_exe)
+    let stage_exe = tools_dir.join("rclone.exe.tmp");
+    let bak_exe = tools_dir.join("rclone.exe.bak");
+    let _ = tokio::fs::remove_file(&stage_exe).await;
+    if tokio::fs::rename(&src_exe, &stage_exe).await.is_err() {
+        tokio::fs::copy(&src_exe, &stage_exe)
             .await
             .map_err(|e| format!("Không cài được rclone.exe: {}", e))?;
+    }
+    let had_existing = dst_exe.exists();
+    if had_existing {
+        let _ = tokio::fs::remove_file(&bak_exe).await;
+        if let Err(e) = tokio::fs::rename(&dst_exe, &bak_exe).await {
+            let _ = tokio::fs::remove_file(&stage_exe).await;
+            let _ = tokio::fs::remove_dir_all(&extract_dir).await;
+            return Err(format!("Không sao lưu được rclone.exe cũ: {}", e));
+        }
+    }
+    if let Err(e) = tokio::fs::rename(&stage_exe, &dst_exe).await {
+        let _ = tokio::fs::remove_file(&stage_exe).await;
+        if had_existing && bak_exe.exists() {
+            let _ = tokio::fs::rename(&bak_exe, &dst_exe).await;
+        }
+        let _ = tokio::fs::remove_dir_all(&extract_dir).await;
+        return Err(format!("Không thay thế được rclone.exe: {}", e));
+    }
+    if had_existing {
+        let _ = tokio::fs::remove_file(&bak_exe).await;
     }
     let _ = tokio::fs::remove_dir_all(&extract_dir).await;
 
@@ -425,9 +786,15 @@ pub async fn connect_google_drive_rclone(
     let mut cmd = hidden_cmd(&bin);
     cmd.args(["--config", &cfg_str, "config", "create", &remote, "drive"])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
-    let out = tokio::time::timeout(Duration::from_secs(180), cmd.output())
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Không khởi chạy được rclone OAuth: {}", e))?;
+    crate::tools::assign_child_to_app_job(&child);
+
+    let out = tokio::time::timeout(Duration::from_secs(180), child.wait_with_output())
         .await
         .map_err(|_| {
             "Quá thời gian chờ đăng nhập Google Drive trên trình duyệt (180s).".to_string()
@@ -462,18 +829,18 @@ pub async fn disconnect_google_drive_rclone(
     let cfg = rclone_config_path(app_data_dir);
     if let Some(bin) = resolve_rclone_path(app_data_dir) {
         if cfg.is_file() {
-            let _ = hidden_cmd(&bin)
-                .args([
-                    "--config",
-                    &cfg.to_string_lossy(),
-                    "config",
-                    "delete",
-                    &remote,
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
+            let mut cmd = hidden_cmd(&bin);
+            cmd.args([
+                "--config",
+                &cfg.to_string_lossy(),
+                "config",
+                "delete",
+                &remote,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+            let _ = tokio::time::timeout(Duration::from_secs(15), cmd.status()).await;
         }
     }
     crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
@@ -657,7 +1024,8 @@ async fn verify_rclone_remote_integrity(
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let hash_out = tokio::time::timeout(Duration::from_secs(300), hash_cmd.output())
+        let hash_timeout_secs = (expected_bytes / (5 * 1024 * 1024)).clamp(300, 1800);
+        let hash_out = tokio::time::timeout(Duration::from_secs(hash_timeout_secs), hash_cmd.output())
             .await
             .map_err(|_| "Quá thời gian tính mã băm file local để đối chiếu Drive.".to_string())?
             .map_err(|e| format!("Lỗi chạy rclone hashsum: {}", e))?;
@@ -825,10 +1193,14 @@ impl CloudUploadQueue {
         for (old_job_id, rec_id, _fp, _dst, _retries) in pending {
             let _ = core.db.delete_cloud_upload_job(&old_job_id);
             if let Ok(Some(rec)) = core.db.get_recording(&rec_id) {
-                if rec.cloud_synced_at.is_none() && Path::new(&rec.file_path).is_file() {
-                    if self.enqueue(Arc::clone(&core), app.clone(), rec, true).await.is_ok() {
-                        restored += 1;
-                    }
+                if rec.cloud_synced_at.is_none()
+                    && Path::new(&rec.file_path).is_file()
+                    && self
+                        .enqueue(Arc::clone(&core), app.clone(), rec, true)
+                        .await
+                        .is_ok()
+                {
+                    restored += 1;
                 }
             }
         }
@@ -1096,47 +1468,171 @@ impl CloudUploadQueue {
 
                     let mut deleted_local = false;
                     if settings.delete_local_after_upload {
-                        if settings.mode == CloudSyncMode::LocalDriveFolder {
-                            crate::activity_log::record(
-                                crate::activity_log::ActivityLogInput::new(
-                                    crate::activity_log::LogLevel::Info,
-                                    crate::activity_log::LogCategory::Library,
-                                    "cloud_sync_skip_delete_local",
-                                    format!(
-                                        "Giữ nguyên file local cho '{}': Google Drive Desktop đồng bộ bất đồng bộ nên không tự xóa nguồn.",
-                                        rec.file_name
-                                    ),
-                                )
-                                .job(job_id.clone()),
-                            );
-                        } else if can_safely_delete_local(&core, &rec).await
-                            && !cancel_flag.load(Ordering::SeqCst)
-                        {
-                            if tokio::fs::remove_file(&src_path).await.is_ok() {
-                                let thumb = crate::preview_server::recording_thumbnail_path(
-                                    &core.app_data_dir,
-                                    &rec.id,
-                                );
-                                let _ = tokio::fs::remove_file(&thumb).await;
-                                let _ = crate::editor::remove_proxy_for_source(
-                                    &core.settings.read_unpoisoned().save_dir,
-                                    &src_path,
-                                );
-                                let _ = core.db.delete_recording(&rec.id);
-                                deleted_local = true;
+                        let delete_check = match can_safely_delete_local_reason(&core, &rec).await {
+                            Ok(()) => {
+                                if settings.mode == CloudSyncMode::LocalDriveFolder {
+                                    let dst_path = Path::new(&destination_label);
+                                    if crate::library_sync::normalize_path_key(&src_path)
+                                        == crate::library_sync::normalize_path_key(dst_path)
+                                    {
+                                        Err("đường dẫn đích Drive Desktop trùng file nguồn".to_string())
+                                    } else {
+                                        match tokio::fs::metadata(dst_path).await {
+                                            Ok(meta)
+                                                if meta.is_file()
+                                                    && (file_size_bytes == 0
+                                                        || meta.len() == file_size_bytes) =>
+                                            {
+                                                Ok(())
+                                            }
+                                            Ok(meta) => Err(format!(
+                                                "dung lượng file trên Drive Desktop không khớp ({} != {})",
+                                                meta.len(),
+                                                file_size_bytes
+                                            )),
+                                            Err(e) => Err(format!(
+                                                "không xác minh được file đích trên Drive Desktop: {}",
+                                                e
+                                            )),
+                                        }
+                                    }
+                                } else {
+                                    Ok(())
+                                }
+                            }
+                            Err(reason) => Err(reason),
+                        };
+
+                        match delete_check {
+                            Err(reason) => {
                                 crate::activity_log::record(
                                     crate::activity_log::ActivityLogInput::new(
-                                        crate::activity_log::LogLevel::Info,
+                                        crate::activity_log::LogLevel::Warn,
                                         crate::activity_log::LogCategory::Library,
-                                        "cloud_sync_delete_local",
+                                        "cloud_sync_skip_delete_local",
                                         format!(
-                                            "Đã xóa file local sau khi xác minh kích thước & mã băm lên Drive: {}",
-                                            rec.file_name
+                                            "Giữ nguyên file local cho '{}' sau khi tải lên: {}",
+                                            rec.file_name, reason
                                         ),
                                     )
                                     .job(job_id.clone()),
                                 );
                             }
+                            Ok(()) if !cancel_flag.load(Ordering::SeqCst) => {
+                                if settings.mode == CloudSyncMode::LocalDriveFolder
+                                    && settings.local_drive_delete_delay_mins > 0
+                                {
+                                    let delay_mins =
+                                        settings.local_drive_delete_delay_mins.clamp(1, 180);
+                                    let now_utc = Utc::now();
+                                    let delete_after =
+                                        now_utc + chrono::Duration::minutes(delay_mins as i64);
+                                    let item = PendingLocalDelete {
+                                        id: Uuid::new_v4().to_string(),
+                                        recording_id: rec.id.clone(),
+                                        file_name: rec.file_name.clone(),
+                                        src_path: src_path.to_string_lossy().to_string(),
+                                        dst_path: destination_label.clone(),
+                                        expected_bytes: file_size_bytes,
+                                        created_at: now_utc.to_rfc3339(),
+                                        delete_after_utc: delete_after.to_rfc3339(),
+                                    };
+                                    let list = core.pending_local_deletes.enqueue(item);
+                                    let _ = app.emit("pending-local-deletes-updated", &list);
+                                    crate::activity_log::record(
+                                        crate::activity_log::ActivityLogInput::new(
+                                            crate::activity_log::LogLevel::Info,
+                                            crate::activity_log::LogCategory::Library,
+                                            "cloud_sync_schedule_delete_local",
+                                            format!(
+                                                "Đã xếp lịch xóa file local sau {} phút an toàn (Drive Desktop): {}",
+                                                delay_mins, rec.file_name
+                                            ),
+                                        )
+                                        .job(job_id.clone()),
+                                    );
+                                } else {
+                                    let latest_rec = core.db.get_recording(&rec.id).ok().flatten();
+                                    let delete_gate = match latest_rec {
+                                        None => Err("video đã bị xóa khỏi Thư viện".to_string()),
+                                        Some(ref fresh_rec) => {
+                                            can_safely_delete_local_reason(&core, fresh_rec).await
+                                        }
+                                    };
+                                    if let Err(reason) = delete_gate {
+                                        crate::activity_log::record(
+                                            crate::activity_log::ActivityLogInput::new(
+                                                crate::activity_log::LogLevel::Warn,
+                                                crate::activity_log::LogCategory::Library,
+                                                "cloud_sync_skip_delete_local",
+                                                format!(
+                                                    "Giữ nguyên file local cho '{}' sau khi tải lên: {}",
+                                                    rec.file_name, reason
+                                                ),
+                                            )
+                                            .job(job_id.clone()),
+                                        );
+                                    } else {
+                                        let temp_roots =
+                                            core.settings.read_unpoisoned().all_temp_roots();
+                                        let proxy_candidates =
+                                            crate::editor::collect_proxy_candidates_in_roots(
+                                                &temp_roots,
+                                                &src_path,
+                                            )
+                                            .await;
+                                        match remove_file_with_windows_retry(&src_path).await {
+                                            Ok(()) => {
+                                                let thumb =
+                                                    crate::preview_server::recording_thumbnail_path(
+                                                        &core.app_data_dir,
+                                                        &rec.id,
+                                                    );
+                                                let _ = tokio::fs::remove_file(&thumb).await;
+                                                crate::editor::remove_proxy_candidates(
+                                                    proxy_candidates,
+                                                )
+                                                .await;
+                                                let _ = core.db.delete_recording(&rec.id);
+                                                deleted_local = true;
+                                                let verify_desc = match settings.mode {
+                                                    CloudSyncMode::LocalDriveFolder => {
+                                                        "sau khi xác minh sao chép đủ dung lượng sang thư mục Google Drive Desktop"
+                                                    }
+                                                    _ => "sau khi xác minh kích thước & mã băm lên Drive",
+                                                };
+                                                crate::activity_log::record(
+                                                    crate::activity_log::ActivityLogInput::new(
+                                                        crate::activity_log::LogLevel::Info,
+                                                        crate::activity_log::LogCategory::Library,
+                                                        "cloud_sync_delete_local",
+                                                        format!(
+                                                            "Đã xóa file local {}: {}",
+                                                            verify_desc, rec.file_name
+                                                        ),
+                                                    )
+                                                    .job(job_id.clone()),
+                                                );
+                                            }
+                                            Err(e) => {
+                                                crate::activity_log::record(
+                                                    crate::activity_log::ActivityLogInput::new(
+                                                        crate::activity_log::LogLevel::Warn,
+                                                        crate::activity_log::LogCategory::Library,
+                                                        "cloud_sync_delete_local_fail",
+                                                        format!(
+                                                            "Không thể xóa file local '{}' sau khi tải lên Drive: {}",
+                                                            rec.file_name, e
+                                                        ),
+                                                    )
+                                                    .job(job_id.clone()),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(()) => {}
                         }
                     }
 
@@ -1241,16 +1737,35 @@ impl CloudUploadQueue {
     }
 }
 
-pub async fn can_safely_delete_local(core: &AppCore, rec: &RecordingEntry) -> bool {
+pub async fn remove_file_with_windows_retry(path: &Path) -> Result<(), std::io::Error> {
+    const DELAYS_MS: [u64; 6] = [200, 400, 700, 1000, 1500, 2000];
+    let mut attempt = 0usize;
+    loop {
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let retryable = matches!(err.raw_os_error(), Some(5) | Some(32) | Some(33))
+                    || err.kind() == std::io::ErrorKind::PermissionDenied;
+                if !retryable || attempt >= DELAYS_MS.len() {
+                    return Err(err);
+                }
+                tokio::time::sleep(Duration::from_millis(DELAYS_MS[attempt])).await;
+                attempt += 1;
+            }
+        }
+    }
+}
+
+pub async fn can_safely_delete_local_reason(core: &AppCore, rec: &RecordingEntry) -> Result<(), String> {
     if rec.is_pinned {
-        return false;
+        return Err("video đang được ghim".to_string());
     }
     let key = crate::library_sync::normalize_path_key(Path::new(&rec.file_path));
     if key.is_empty() {
-        return false;
+        return Err("đường dẫn file trống".to_string());
     }
     if core.active_write_paths.read_unpoisoned().contains(&key) {
-        return false;
+        return Err("file đang được ghi hoặc xử lý".to_string());
     }
     if core
         .editor_export_queue
@@ -1258,9 +1773,22 @@ pub async fn can_safely_delete_local(core: &AppCore, rec: &RecordingEntry) -> bo
         .await
         .contains(&key)
     {
-        return false;
+        return Err("video đang trong hàng đợi xuất Editor".to_string());
     }
-    true
+    if core
+        .quick_merge_manager
+        .active_source_recording_ids()
+        .await
+        .contains(&rec.id)
+    {
+        return Err("video đang nằm trong hàng đợi ghép nhanh".to_string());
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub async fn can_safely_delete_local(core: &AppCore, rec: &RecordingEntry) -> bool {
+    can_safely_delete_local_reason(core, rec).await.is_ok()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1669,9 +2197,19 @@ async fn run_post_process_hook(template: &str, rec: &RecordingEntry) {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(&lower_prog);
-    if matches!(base_prog, "cmd" | "cmd.exe" | "powershell" | "powershell.exe" | "pwsh" | "sh" | "bash") {
-        // Warn when a shell executable is invoked directly (we still pass untrusted fields strictly via env/argv).
-        crate::logger::warn(&format!("Post-process hook invokes shell binary directly: {}", program));
+    if matches!(base_prog, "cmd" | "cmd.exe" | "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" | "sh" | "bash") {
+        crate::activity_log::record(
+            crate::activity_log::ActivityLogInput::new(
+                crate::activity_log::LogLevel::Warn,
+                crate::activity_log::LogCategory::Library,
+                "post_process_hook_blocked",
+                format!(
+                    "Đã chặn script hậu kỳ gọi trực tiếp trình thông dịch lệnh '{}' để tránh lỗi shell injection.",
+                    program
+                ),
+            ),
+        );
+        return;
     }
 
     let file_path = Path::new(&rec.file_path);
@@ -1801,6 +2339,13 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_remote_name_strips_leading_dashes() {
+        assert_eq!(sanitize_remote_name("--dry-run"), "dry-run");
+        assert_eq!(sanitize_remote_name("---"), "gdrive");
+        assert_eq!(sanitize_remote_name("my_drive:"), "my_drive");
+    }
+
+    #[test]
     fn builds_safe_cloud_paths_for_all_layouts() {
         let rec = sample_rec(true, false, false);
         assert_eq!(
@@ -1906,5 +2451,68 @@ mod tests {
         assert_eq!(prog, r"C:\Tools\my script.exe");
         assert_eq!(args, vec!["--title", "{title}", "--file", "{file}"]);
         assert!(split_hook_command_argv("\"unclosed arg").is_err());
+    }
+
+    #[tokio::test]
+    async fn remove_file_with_retry_deletes_existing_and_verifies_local_copy() {
+        let dir = std::env::temp_dir().join(format!("sv_cloud_del_test_{}", Uuid::new_v4()));
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        let src = dir.join("src.mp4");
+        let dst = dir.join("dst.mp4");
+        tokio::fs::write(&src, b"streamvault-cloud-test-bytes").await.unwrap();
+        tokio::fs::copy(&src, &dst).await.unwrap();
+
+        let src_len = tokio::fs::metadata(&src).await.unwrap().len();
+        let dst_len = tokio::fs::metadata(&dst).await.unwrap().len();
+        assert_eq!(src_len, dst_len);
+
+        remove_file_with_windows_retry(&src).await.unwrap();
+        assert!(!src.exists());
+        assert!(dst.exists());
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn pending_local_delete_store_persists_filters_due_and_cancels() {
+        let dir = std::env::temp_dir().join(format!("sv_pld_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = PendingLocalDeleteStore::load(&dir);
+
+        let now = Utc::now();
+        store.enqueue(PendingLocalDelete {
+            id: "d-due".to_string(),
+            recording_id: "r1".to_string(),
+            file_name: "a.mp4".to_string(),
+            src_path: "D:\\a.mp4".to_string(),
+            dst_path: "G:\\a.mp4".to_string(),
+            expected_bytes: 100,
+            created_at: now.to_rfc3339(),
+            delete_after_utc: (now - chrono::Duration::minutes(1)).to_rfc3339(),
+        });
+        store.enqueue(PendingLocalDelete {
+            id: "d-future".to_string(),
+            recording_id: "r2".to_string(),
+            file_name: "b.mp4".to_string(),
+            src_path: "D:\\b.mp4".to_string(),
+            dst_path: "G:\\b.mp4".to_string(),
+            expected_bytes: 200,
+            created_at: now.to_rfc3339(),
+            delete_after_utc: (now + chrono::Duration::minutes(15)).to_rfc3339(),
+        });
+
+        let reloaded = PendingLocalDeleteStore::load(&dir);
+        assert_eq!(reloaded.list().len(), 2);
+
+        let due = reloaded.take_due_items(now);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, "d-due");
+        assert_eq!(reloaded.list().len(), 1);
+
+        reloaded.cancel("d-future");
+        assert!(reloaded.list().is_empty());
+        assert!(!dir.join("pending_local_deletes.json").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

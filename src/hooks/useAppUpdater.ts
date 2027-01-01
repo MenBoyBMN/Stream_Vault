@@ -76,7 +76,7 @@ export function useAppUpdater({
   ready,
   onSkipVersion,
 }: UseAppUpdaterOptions): AppUpdaterState {
-  const [currentVersion, setCurrentVersion] = useState<string>("0.1.16");
+  const [currentVersion, setCurrentVersion] = useState<string>("1.0.0");
   const [status, setStatus] = useState<UpdateStatus>("idle");
   const [availableUpdate, setAvailableUpdate] =
     useState<AvailableUpdateInfo | null>(null);
@@ -203,8 +203,10 @@ export function useAppUpdater({
           setStatus("error");
           setErrorMessage(raw);
         } else {
-          // Silent failure on automatic background checks so we don't annoy user offline
-          setStatus((prev) => (prev === "checking" ? "idle" : prev));
+          // Silent failure on automatic background checks; preserve "available" if we already found one.
+          setStatus((prev) =>
+            prev === "checking" ? (updateHandleRef.current ? "available" : "idle") : prev
+          );
         }
       } finally {
         checkingRef.current = false;
@@ -264,25 +266,28 @@ export function useAppUpdater({
       const update = updateHandleRef.current;
       if (!update || busyInstallingRef.current) return;
 
+      busyInstallingRef.current = true;
       setErrorMessage(null);
 
       try {
         const work = await api.getActiveWorkStatus();
         const hasActiveWork =
-          work.activeRecordings > 0 || work.activeEditorExport;
+          work.activeRecordings > 0 ||
+          work.activeEditorExport ||
+          Boolean(work.activeCloudUploads) ||
+          Boolean(work.activeVodDownloads);
 
         if (hasActiveWork && !forceStopActiveWork) {
+          busyInstallingRef.current = false;
           setActiveWorkWarning(work);
           return;
         }
 
-        busyInstallingRef.current = true;
         setActiveWorkWarning(null);
-
-        if (hasActiveWork) {
-          setStatus("preparing");
-          await api.prepareForUpdate();
-        }
+        // Always pause monitoring & prepare cleanly before downloading/installing so no new
+        // recording can start mid-download and get killed by relaunch().
+        setStatus("preparing");
+        await api.prepareForUpdate();
 
         setStatus("downloading");
         let downloaded = 0;

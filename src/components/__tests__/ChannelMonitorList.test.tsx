@@ -225,7 +225,6 @@ describe("ChannelMonitorList custom grouping UI", () => {
         channel={offlineCh}
         previewPort={0}
         defaultResolution="1080p"
-        defaultRecordMode="auto"
         defaultScreenshotEnabled={false}
         defaultScreenshotIntervalSecs={15}
         onWatch={vi.fn()}
@@ -234,18 +233,8 @@ describe("ChannelMonitorList custom grouping UI", () => {
         onApprove={vi.fn()}
         onDecline={vi.fn()}
         onCheckNow={vi.fn()}
-        onToggleEnabled={vi.fn()}
         onToggleStar={onToggleStar}
-        onChangeResolution={vi.fn()}
-        onChangeEngine={vi.fn()}
-        onChangeRecordMode={vi.fn()}
-        onChangeScreenshotConfig={vi.fn()}
-        onCaptureScreenshotNow={vi.fn()}
         onPreviewScreenshot={vi.fn()}
-        onRename={vi.fn(async () => {})}
-        onDelete={vi.fn()}
-        onAddImages={vi.fn()}
-        onRemoveImage={vi.fn()}
         onPreviewImage={vi.fn()}
       />
     );
@@ -273,7 +262,6 @@ describe("ChannelMonitorList custom grouping UI", () => {
         channel={ch}
         previewPort={0}
         defaultResolution="1080p"
-        defaultRecordMode="auto"
         defaultScreenshotEnabled={false}
         defaultScreenshotIntervalSecs={15}
         onWatch={vi.fn()}
@@ -282,17 +270,7 @@ describe("ChannelMonitorList custom grouping UI", () => {
         onApprove={vi.fn()}
         onDecline={vi.fn()}
         onCheckNow={vi.fn()}
-        onToggleEnabled={vi.fn()}
-        onChangeResolution={vi.fn()}
-        onChangeEngine={vi.fn()}
-        onChangeRecordMode={vi.fn()}
-        onChangeScreenshotConfig={vi.fn()}
-        onCaptureScreenshotNow={vi.fn()}
         onPreviewScreenshot={vi.fn()}
-        onRename={vi.fn(async () => {})}
-        onDelete={vi.fn()}
-        onAddImages={vi.fn()}
-        onRemoveImage={vi.fn()}
         onPreviewImage={vi.fn()}
       />
     );
@@ -320,7 +298,6 @@ describe("ChannelMonitorList custom grouping UI", () => {
         channel={ch}
         previewPort={0}
         defaultResolution="1080p"
-        defaultRecordMode="auto"
         defaultScreenshotEnabled={false}
         defaultScreenshotIntervalSecs={15}
         onWatch={vi.fn()}
@@ -329,17 +306,7 @@ describe("ChannelMonitorList custom grouping UI", () => {
         onApprove={vi.fn()}
         onDecline={vi.fn()}
         onCheckNow={vi.fn()}
-        onToggleEnabled={vi.fn()}
-        onChangeResolution={vi.fn()}
-        onChangeEngine={vi.fn()}
-        onChangeRecordMode={vi.fn()}
-        onChangeScreenshotConfig={vi.fn()}
-        onCaptureScreenshotNow={vi.fn()}
         onPreviewScreenshot={vi.fn()}
-        onRename={vi.fn(async () => {})}
-        onDelete={vi.fn()}
-        onAddImages={vi.fn()}
-        onRemoveImage={vi.fn()}
         onPreviewImage={vi.fn()}
       />
     );

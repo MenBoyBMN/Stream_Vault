@@ -53,6 +53,50 @@ pub fn platform_login_url(platform: Platform) -> Option<&'static str> {
     }
 }
 
+pub fn platform_allowed_cookie_domains(platform: Platform) -> &'static [&'static str] {
+    match platform {
+        Platform::TikTok => &["tiktok.com", "tiktokv.com", "tiktokcdn.com"],
+        Platform::YouTube => &["youtube.com", "google.com", "googlevideo.com", "ytimg.com"],
+        Platform::Twitch => &["twitch.tv", "jtvnw.net", "ttvnw.net"],
+        Platform::Kick => &["kick.com"],
+        Platform::Facebook => &["facebook.com", "fb.com", "fbcdn.net", "meta.com"],
+        Platform::Chaturbate => &["chaturbate.com", "mmcdn.com"],
+        Platform::Stripchat => &["stripchat.com", "doppiocdn.com", "doppiocdn.net"],
+        Platform::BongaCams => &["bongacams.com", "bongacdn.com"],
+        Platform::Cam4 => &["cam4.com", "cam4s.com"],
+        Platform::CamSoda => &["camsoda.com"],
+        Platform::MyFreeCams => &["myfreecams.com", "mfcimg.com"],
+        Platform::SinParty => &["sinparty.com", "sincam.com", "naiadsystems.com"],
+        Platform::Bigo => &["bigo.tv", "bigolive.tv", "bigo.sg"],
+        Platform::Bilibili => &["bilibili.com", "bilivideo.com", "hdslb.com"],
+        Platform::TwitCasting => &["twitcasting.tv", "moi.st"],
+        Platform::DirectStream | Platform::Generic => &[],
+    }
+}
+
+pub fn filter_cookies_for_platform(
+    cookies: Vec<ExportableCookie>,
+    platform: Platform,
+) -> Vec<ExportableCookie> {
+    let allowed = platform_allowed_cookie_domains(platform);
+    if allowed.is_empty() {
+        return cookies;
+    }
+    cookies
+        .into_iter()
+        .filter(|c| {
+            let host = c
+                .domain
+                .trim_start_matches('.')
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            allowed
+                .iter()
+                .any(|d| host == *d || host.ends_with(&format!(".{}", d)))
+        })
+        .collect()
+}
+
 pub fn platform_always_requires_cookies(_platform: Platform) -> bool {
     false
 }
@@ -208,9 +252,8 @@ pub fn from_tauri_cookies(cookies: &[tauri::webview::Cookie<'static>]) -> Vec<Ex
             let cookie_str = c.to_string();
             let had_leading_dot = cookie_str.split(';').skip(1).any(|attr| {
                 let t = attr.trim();
-                t.len() > 8
-                    && t[..7].eq_ignore_ascii_case("domain=")
-                    && t[7..].trim_start().starts_with('.')
+                t.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("domain="))
+                    && t.get(7..).is_some_and(|rest| rest.trim_start().starts_with('.'))
             });
             let domain = normalize_cookie_domain(&raw_domain, &name, had_leading_dot);
             let path_raw = c.path().unwrap_or("/").trim();
@@ -332,10 +375,10 @@ fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
         if ok != 0 {
             return Ok(());
         }
-        return Err(format!(
+        Err(format!(
             "MoveFileExW thất bại: {}",
             std::io::Error::last_os_error()
-        ));
+        ))
     }
     #[cfg(not(windows))]
     {
@@ -504,7 +547,10 @@ pub fn normalize_webview_proxy_url(raw: Option<&str>) -> Option<tauri::Url> {
     if trimmed.is_empty() {
         return None;
     }
-    let normalized = if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("socks5h://") {
+    let normalized = if trimmed
+        .get(..10)
+        .is_some_and(|p| p.eq_ignore_ascii_case("socks5h://"))
+    {
         format!("socks5://{}", &trimmed[10..])
     } else {
         trimmed.to_string()
@@ -578,6 +624,7 @@ pub fn build_cookie_candidates(
 
     // Priority 1: Per-platform manual override
     if let Some(cfg) = settings.platforms.get(&platform) {
+        let mut added_override = false;
         if let Some(ref p) = cfg.cookies_path {
             let trimmed = p.trim();
             if !trimmed.is_empty() && Path::new(trimmed).is_file() {
@@ -586,15 +633,19 @@ pub fn build_cookie_candidates(
                     cookies_path: Some(trimmed.to_string()),
                     cookies_from_browser: None,
                 });
+                added_override = true;
             }
-        } else if let Some(ref b) = cfg.cookies_from_browser {
-            let trimmed = b.trim();
-            if !trimmed.is_empty() {
-                out.push(CookieCandidate {
-                    kind: CookieSourceKind::PerPlatformOverride,
-                    cookies_path: None,
-                    cookies_from_browser: Some(trimmed.to_string()),
-                });
+        }
+        if !added_override {
+            if let Some(ref b) = cfg.cookies_from_browser {
+                let trimmed = b.trim();
+                if !trimmed.is_empty() {
+                    out.push(CookieCandidate {
+                        kind: CookieSourceKind::PerPlatformOverride,
+                        cookies_path: None,
+                        cookies_from_browser: Some(trimmed.to_string()),
+                    });
+                }
             }
         }
     }
@@ -614,6 +665,7 @@ pub fn build_cookie_candidates(
     }
 
     // Priority 3: Global fallback cookie (file or default browser)
+    let mut added_global = false;
     if let Some(ref p) = settings.global_cookies_path {
         let trimmed = p.trim();
         if !trimmed.is_empty() && Path::new(trimmed).is_file() {
@@ -622,15 +674,19 @@ pub fn build_cookie_candidates(
                 cookies_path: Some(trimmed.to_string()),
                 cookies_from_browser: None,
             });
+            added_global = true;
         }
-    } else if let Some(ref b) = settings.global_cookies_from_browser {
-        let trimmed = b.trim();
-        if !trimmed.is_empty() {
-            out.push(CookieCandidate {
-                kind: CookieSourceKind::GlobalFallback,
-                cookies_path: None,
-                cookies_from_browser: Some(trimmed.to_string()),
-            });
+    }
+    if !added_global {
+        if let Some(ref b) = settings.global_cookies_from_browser {
+            let trimmed = b.trim();
+            if !trimmed.is_empty() {
+                out.push(CookieCandidate {
+                    kind: CookieSourceKind::GlobalFallback,
+                    cookies_path: None,
+                    cookies_from_browser: Some(trimmed.to_string()),
+                });
+            }
         }
     }
 
@@ -670,6 +726,39 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sv_auth_test_{}_{}", prefix, Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[test]
+    fn unicode_proxy_and_cookie_domain_filter_do_not_panic() {
+        // Must not panic when non-ASCII UTF-8 bytes straddle byte index 10.
+        assert!(normalize_webview_proxy_url(Some("đại-lý-proxy")).is_none());
+        assert!(normalize_webview_proxy_url(Some("tiếngviệt")).is_none());
+
+        let filtered = filter_cookies_for_platform(
+            vec![
+                ExportableCookie {
+                    domain: ".twitch.tv".to_string(),
+                    path: "/".to_string(),
+                    secure: true,
+                    http_only: true,
+                    expires: 0,
+                    name: "auth-token".to_string(),
+                    value: "abc".to_string(),
+                },
+                ExportableCookie {
+                    domain: ".google.com".to_string(),
+                    path: "/".to_string(),
+                    secure: true,
+                    http_only: true,
+                    expires: 0,
+                    name: "SID".to_string(),
+                    value: "secret".to_string(),
+                },
+            ],
+            Platform::Twitch,
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name, "auth-token");
     }
 
     #[test]

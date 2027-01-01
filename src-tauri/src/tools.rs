@@ -185,7 +185,7 @@ mod win_job {
 pub fn assign_pid_to_app_job(pid: u32) -> bool {
     #[cfg(windows)]
     {
-        return win_job::assign_pid(pid);
+        win_job::assign_pid(pid)
     }
     #[cfg(not(windows))]
     {
@@ -1034,17 +1034,22 @@ pub fn query_disk_space(save_dir: &str) -> (u64, u64) {
 
     for disk in disks.list() {
         let mount = normalize_path_for_mount_match(&disk.mount_point().to_string_lossy());
-        if !mount.is_empty() && target_norm.starts_with(&mount) && mount.len() >= best_match_len {
+        if mount.is_empty() {
+            continue;
+        }
+        let boundary_ok = mount.ends_with('\\')
+            || target_norm.len() == mount.len()
+            || target_norm.as_bytes().get(mount.len()) == Some(&b'\\');
+        if target_norm.starts_with(&mount) && boundary_ok && mount.len() >= best_match_len {
             best_match_len = mount.len();
             best_free = disk.available_space();
             best_total = disk.total_space();
         }
     }
 
+    // Do NOT silently fall back to C:\ for unmounted drives or UNC paths.
     if best_match_len == 0 {
-        if let Some(first) = disks.list().first() {
-            return (first.available_space(), first.total_space());
-        }
+        return (0, 0);
     }
 
     (best_free, best_total)
@@ -1185,17 +1190,27 @@ pub async fn check_engine_status(settings: &AppSettings, app_data_dir: &Path) ->
     );
 
     let save_dir_owned = settings.save_dir.clone();
+    let scratch_active = settings.has_distinct_scratch_dir();
+    let scratch_dir_owned = settings.effective_scratch_dir().to_string();
     let (
         (ffmpeg_path, ffmpeg_version),
         (ytdlp_path, ytdlp_version),
         (streamlink_path, streamlink_version),
         (disk_free_bytes, disk_total_bytes),
+        (scratch_disk_free_bytes, scratch_disk_total_bytes),
         save_dir_used_bytes,
     ) = tokio::join!(
         resolve_and_verify_tool("ffmpeg", ffmpeg_candidates, "-version", 10),
         resolve_and_verify_tool("yt-dlp", ytdlp_candidates, "--version", 15),
         resolve_and_verify_tool("streamlink", streamlink_candidates, "--version", 15),
         query_disk_space_async(&save_dir_owned),
+        async {
+            if scratch_active {
+                query_disk_space_async(&scratch_dir_owned).await
+            } else {
+                (0, 0)
+            }
+        },
         query_save_dir_video_bytes_async(&save_dir_owned),
     );
 
@@ -1270,6 +1285,9 @@ pub async fn check_engine_status(settings: &AppSettings, app_data_dir: &Path) ->
         streamlink_version,
         disk_free_bytes,
         disk_total_bytes,
+        scratch_disk_free_bytes,
+        scratch_disk_total_bytes,
+        scratch_dir_active: scratch_active,
         save_dir_used_bytes,
         tool_auto_update: ToolAutoUpdateStatus::default(),
     }
@@ -1566,7 +1584,7 @@ pub async fn fetch_latest_ffmpeg_version(proxy_url: Option<&str>) -> Result<Stri
     Ok(ver)
 }
 
-fn parse_sha256_for_filename(sums_text: &str, filename: &str) -> Option<String> {
+pub(crate) fn parse_sha256_for_filename(sums_text: &str, filename: &str) -> Option<String> {
     for line in sums_text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -1579,7 +1597,7 @@ fn parse_sha256_for_filename(sums_text: &str, filename: &str) -> Option<String> 
         let Some(name_raw) = parts.next() else {
             continue;
         };
-        let name = name_raw.trim_start_matches('*');
+        let name = name_raw.trim_start_matches('*').trim_start_matches("./");
         if name.eq_ignore_ascii_case(filename)
             && hash.len() == 64
             && hash.chars().all(|c| c.is_ascii_hexdigit())
@@ -1627,7 +1645,7 @@ async fn rename_tool_with_retry(from: &Path, to: &Path) -> Result<(), String> {
         .unwrap_or_else(|| "rename failed".to_string()))
 }
 
-fn is_ipv6_proxy_url(proxy_url: Option<&str>) -> bool {
+pub(crate) fn is_ipv6_proxy_url(proxy_url: Option<&str>) -> bool {
     proxy_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1651,6 +1669,11 @@ pub async fn download_or_update_ytdlp(
     app_data_dir: &Path,
     proxy_url: Option<&str>,
 ) -> Result<String, String> {
+    static YTDLP_DL_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    let _dl_guard = YTDLP_DL_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
     let tools_dir = app_data_dir.join("tools");
     tokio::fs::create_dir_all(&tools_dir)
         .await
@@ -1821,6 +1844,11 @@ pub async fn download_or_update_ffmpeg(
     app_data_dir: &Path,
     proxy_url: Option<&str>,
 ) -> Result<String, String> {
+    static FFMPEG_DL_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    let _dl_guard = FFMPEG_DL_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
     let tools_dir = app_data_dir.join("tools");
     tokio::fs::create_dir_all(&tools_dir)
         .await
@@ -1833,73 +1861,72 @@ pub async fn download_or_update_ffmpeg(
     let _ = tokio::fs::remove_dir_all(&extract_dir).await;
 
     let client = build_tool_http_client(proxy_url, 30)?;
-    let sources: [(&str, Option<&str>); 2] = [
+    let sources: [(&str, &str, Option<&str>); 2] = [
         (
             "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
-            Some("https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256"),
+            "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256",
+            None,
         ),
         (
             "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip",
-            None,
+            "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/checksums.sha256",
+            Some("ffmpeg-master-latest-win64-gpl.zip"),
         ),
     ];
 
     let mut downloaded = false;
     let mut last_err = String::new();
-    for (url, sha_url_opt) in sources {
+    for (url, sha_url, manifest_filename) in sources {
         crate::logger::info(&format!("Downloading FFmpeg archive from {}", url));
 
-        let expected_sha256 = if let Some(sha_url) = sha_url_opt {
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(15),
-                client.get(sha_url).send(),
-            )
-            .await
-            {
-                Ok(Ok(sha_resp)) if sha_resp.status().is_success() => match sha_resp.text().await {
-                    Ok(txt) => {
-                        let parsed = parse_standalone_sha256(&txt);
-                        if parsed.is_none() {
-                            crate::logger::warn(&format!(
-                                "Could not parse FFmpeg SHA-256 from {}, continuing without strict hash check",
-                                sha_url
-                            ));
-                        }
-                        parsed
+        // Fail closed: require a verified SHA-256 digest before downloading/installing any binary.
+        let expected_sha256 = match tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            client.get(sha_url).send(),
+        )
+        .await
+        {
+            Ok(Ok(sha_resp)) if sha_resp.status().is_success() => match sha_resp.text().await {
+                Ok(txt) => {
+                    let parsed = match manifest_filename {
+                        Some(fname) => parse_sha256_for_filename(&txt, fname),
+                        None => parse_standalone_sha256(&txt),
+                    };
+                    if parsed.is_none() {
+                        last_err = format!(
+                            "Không phân tích được chữ ký SHA-256 FFmpeg từ {} — bỏ qua nguồn này để bảo đảm an toàn.",
+                            sha_url
+                        );
+                        crate::logger::warn(&last_err);
+                        continue;
                     }
-                    Err(e) => {
-                        crate::logger::warn(&format!(
-                            "Failed to read FFmpeg SHA-256 from {}: {}",
-                            sha_url, e
-                        ));
-                        None
-                    }
-                },
-                Ok(Ok(sha_resp)) => {
-                    crate::logger::warn(&format!(
-                        "FFmpeg SHA-256 endpoint {} returned HTTP {}, continuing",
-                        sha_url,
-                        sha_resp.status()
-                    ));
-                    None
+                    parsed
                 }
-                Ok(Err(e)) => {
-                    crate::logger::warn(&format!(
-                        "Failed to fetch FFmpeg SHA-256 from {}: {}",
-                        sha_url, e
-                    ));
-                    None
+                Err(e) => {
+                    last_err = format!("Lỗi đọc SHA-256 FFmpeg từ {}: {}", sha_url, e);
+                    crate::logger::warn(&last_err);
+                    continue;
                 }
-                Err(_) => {
-                    crate::logger::warn(&format!(
-                        "Timed out fetching FFmpeg SHA-256 from {}",
-                        sha_url
-                    ));
-                    None
-                }
+            },
+            Ok(Ok(sha_resp)) => {
+                last_err = format!(
+                    "Nguồn SHA-256 FFmpeg {} trả HTTP {} — bỏ qua nguồn này.",
+                    sha_url,
+                    sha_resp.status()
+                );
+                crate::logger::warn(&last_err);
+                continue;
             }
-        } else {
-            None
+            Ok(Err(e)) => {
+                last_err = format!("Không tải được SHA-256 FFmpeg từ {}: {}", sha_url, e);
+                crate::logger::warn(&last_err);
+                continue;
+            }
+            Err(_) => {
+                last_err = format!("Hết thời gian tải SHA-256 FFmpeg từ {}.", sha_url);
+                crate::logger::warn(&last_err);
+                continue;
+            }
         };
 
         match client.get(url).send().await {
@@ -2171,7 +2198,14 @@ pub async fn diagnose_adult_network(settings: &AppSettings) -> NetworkDiagnostic
 
     let mut client_cache: std::collections::HashMap<Option<String>, Result<reqwest::Client, String>> =
         std::collections::HashMap::new();
-    let mut target_clients: Vec<(Platform, &str, &str, Option<String>, Result<reqwest::Client, String>)> =
+    type DiagnosticTargetClient<'a> = (
+        Platform,
+        &'a str,
+        &'a str,
+        Option<String>,
+        Result<reqwest::Client, String>,
+    );
+    let mut target_clients: Vec<DiagnosticTargetClient<'_>> =
         Vec::with_capacity(targets.len());
 
     for &(platform, label, url) in targets {

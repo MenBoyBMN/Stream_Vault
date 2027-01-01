@@ -313,10 +313,9 @@ fn build_visual_args(file_path: &Path, interval_secs: f64, sprite_pattern: &Path
         "-skip_loop_filter".to_string(),
         "all".to_string(),
     ];
-    if interval_secs >= 3.0 {
-        args.push("-skip_frame".to_string());
-        args.push("nokey".to_string());
-    }
+    // Note: Do NOT pass `-skip_frame nokey` here — livestreams commonly have 4-10s GOPs,
+    // which duplicates keyframes across fps buckets and causes massive false-positive freezes.
+    let _ = interval_secs;
     args.extend([
         "-i".to_string(),
         file_path.to_string_lossy().to_string(),
@@ -487,7 +486,7 @@ async fn run_audio_pass(
         let rem = n - slice_start;
         let full_pairs = rem / AUDIO_BYTES_PER_SAMPLE;
         let consumed = full_pairs * AUDIO_BYTES_PER_SAMPLE;
-        for chunk in buf[slice_start..slice_start + consumed].chunks_exact(2) {
+        for chunk in buf[slice_start..slice_start + consumed].as_chunks::<2>().0 {
             let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0;
             let abs_s = sample.abs();
             db_sq_sum += (sample as f64) * (sample as f64);
@@ -557,6 +556,7 @@ async fn run_audio_pass(
     Ok((audio_db, waveform_peaks))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_visual_pass(
     ffmpeg_path: &Path,
     file_path: &Path,

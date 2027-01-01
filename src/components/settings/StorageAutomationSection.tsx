@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { FolderTree, Scissors, ShieldCheck, Trash2 } from "lucide-react";
+import { ConfirmDialog } from "../ConfirmDialog";
 import { api } from "../../lib/api";
 import { formatBytes, formatError } from "../../lib/format";
 import { ToggleSwitch } from "../ui/ToggleSwitch";
@@ -58,6 +59,7 @@ export function StorageAutomationSection({
   const [prunePreview, setPrunePreview] =
     useState<AutoPrunePreviewReport | null>(null);
   const [loadingPrune, setLoadingPrune] = useState(false);
+  const [confirmPruneOpen, setConfirmPruneOpen] = useState(false);
   const [runningPrune, setRunningPrune] = useState(false);
   const [pruneNotice, setPruneNotice] = useState<{
     type: "ok" | "err";
@@ -92,9 +94,23 @@ export function StorageAutomationSection({
     }
   };
 
+  const pruneMountRef = useRef(true);
   useEffect(() => {
-    void refreshPrunePreview();
-  }, []);
+    if (pruneMountRef.current) {
+      pruneMountRef.current = false;
+      void refreshPrunePreview();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void refreshPrunePreview();
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [
+    draft.maxFolderSizeGb,
+    pruneEnabled,
+    pruneTargetPct,
+    pruneAgeDays,
+  ]);
 
   const handleRunPruneNow = async () => {
     setRunningPrune(true);
@@ -258,7 +274,7 @@ export function StorageAutomationSection({
                       ...prev,
                       autoSplitMaxMinutes: Math.max(
                         0,
-                        Math.min(1440, Number(e.target.value) || 0)
+                        Math.min(1440, Math.floor(Number(e.target.value) || 0))
                       ),
                     }))
                   }
@@ -306,7 +322,7 @@ export function StorageAutomationSection({
                       ...prev,
                       autoSplitMaxMb: Math.max(
                         0,
-                        Math.min(102400, Number(e.target.value) || 0)
+                        Math.min(102400, Math.floor(Number(e.target.value) || 0))
                       ),
                     }))
                   }
@@ -406,7 +422,7 @@ export function StorageAutomationSection({
                     ...prev,
                     autoPruneMaxAgeDays: Math.max(
                       0,
-                      Math.min(3650, Number(e.target.value) || 0)
+                      Math.min(3650, Math.floor(Number(e.target.value) || 0))
                     ),
                   }))
                 }
@@ -458,7 +474,7 @@ export function StorageAutomationSection({
               <button
                 type="button"
                 disabled={runningPrune}
-                onClick={() => void handleRunPruneNow()}
+                onClick={() => setConfirmPruneOpen(true)}
                 className="sv-btn h-[28px] px-2.5 text-[11px]"
               >
                 <Trash2 className="w-3 h-3" />
@@ -466,6 +482,22 @@ export function StorageAutomationSection({
               </button>
             </div>
           </div>
+
+          <ConfirmDialog
+            open={confirmPruneOpen}
+            title="Xác nhận dọn xoay vòng ngay"
+            description="Các video cũ không ghim, chưa chỉnh sửa và không bị khóa sẽ bị xóa vĩnh viễn theo ngưỡng đang lưu trong hệ thống. Bạn có chắc muốn tiếp tục?"
+            confirmLabel="Dọn ngay"
+            danger
+            busy={runningPrune}
+            onCancel={() => {
+              if (!runningPrune) setConfirmPruneOpen(false);
+            }}
+            onConfirm={() => {
+              setConfirmPruneOpen(false);
+              void handleRunPruneNow();
+            }}
+          />
 
           {pruneNotice && (
             <div

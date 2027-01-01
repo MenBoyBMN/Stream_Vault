@@ -1,5 +1,6 @@
 use crate::models::{
-    MergeRecordingsRequest, MergeRecordingsResult, Platform, RecordingEntry, ResolutionCap,
+    MergeRecordingsRequest, MergeRecordingsResult, Platform, QuickMergeFaststartMode,
+    QuickMergeJob, QuickMergeQueueSnapshot, QuickMergeStatus, RecordingEntry, ResolutionCap,
     VodDownloadJob, VodDownloadStatus,
 };
 use crate::monitor::AppCore;
@@ -12,28 +13,53 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{Mutex, Semaphore};
 use uuid::Uuid;
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
+const FASTSTART_MAX_MERGE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GB
+const MERGE_STALL_TIMEOUT_SECS: u64 = 300; // 5 minutes without progress or output growth
+const MAX_FINISHED_MERGE_HISTORY: usize = 8;
+
+pub(crate) fn should_use_faststart_for_merge(total_input_bytes: u64) -> bool {
+    total_input_bytes <= FASTSTART_MAX_MERGE_BYTES
+}
+
+pub(crate) fn should_use_faststart_for_merge_mode(
+    total_input_bytes: u64,
+    mode: QuickMergeFaststartMode,
+) -> bool {
+    match mode {
+        QuickMergeFaststartMode::Auto => should_use_faststart_for_merge(total_input_bytes),
+        QuickMergeFaststartMode::Always => true,
+        QuickMergeFaststartMode::Never => false,
+    }
+}
+
+pub(crate) fn parse_ffmpeg_out_time_us(line: &str) -> Option<f64> {
+    let trimmed = line.trim();
+    if let Some(raw) = trimmed.strip_prefix("out_time_us=") {
+        let us = raw.trim().parse::<i64>().ok()?;
+        if us >= 0 {
+            return Some(us as f64 / 1_000_000.0);
+        }
+    } else if let Some(raw) = trimmed.strip_prefix("out_time_ms=") {
+        // FFmpeg writes microseconds under out_time_ms on most builds.
+        let us = raw.trim().parse::<i64>().ok()?;
+        if us >= 0 {
+            return Some(us as f64 / 1_000_000.0);
+        }
+    }
+    None
+}
 
 fn hidden_cmd(program: &Path) -> Command {
-    let cmd = Command::new(program);
-    #[cfg(windows)]
-    {
-        let mut cmd = cmd;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd
-    }
-    #[cfg(not(windows))]
-    {
-        cmd
-    }
+    let mut cmd = Command::new(program);
+    crate::tools::apply_low_priority_no_window_tokio(&mut cmd);
+    cmd
 }
 
 pub fn build_concat_list_content(paths: &[PathBuf]) -> String {
@@ -149,6 +175,524 @@ pub async fn merge_recordings_lossless(
     app: &AppHandle,
     req: MergeRecordingsRequest,
 ) -> Result<MergeRecordingsResult, String> {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    run_merge_recordings_internal(core, app, req, &cancel_flag, None).await
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedQuickMergeItem {
+    job: QuickMergeJob,
+    request: MergeRecordingsRequest,
+}
+
+#[derive(Default)]
+struct QuickMergeState {
+    jobs: Vec<QuickMergeJob>,
+    pending_requests: HashMap<String, MergeRecordingsRequest>,
+    worker_running: bool,
+    active_cancel_flag: Option<(String, Arc<AtomicBool>)>,
+}
+
+impl QuickMergeState {
+    fn snapshot(&self) -> QuickMergeQueueSnapshot {
+        let active_job = self
+            .jobs
+            .iter()
+            .find(|j| matches!(j.status, QuickMergeStatus::Running | QuickMergeStatus::Verifying))
+            .or_else(|| self.jobs.iter().find(|j| j.status == QuickMergeStatus::Queued))
+            .or_else(|| self.jobs.iter().rev().find(|j| j.status == QuickMergeStatus::Paused))
+            .or_else(|| self.jobs.last())
+            .cloned();
+        let queued_count = self
+            .jobs
+            .iter()
+            .filter(|j| j.status == QuickMergeStatus::Queued)
+            .count();
+        let paused_count = self
+            .jobs
+            .iter()
+            .filter(|j| j.status == QuickMergeStatus::Paused)
+            .count();
+        QuickMergeQueueSnapshot {
+            active_job,
+            jobs: self.jobs.clone(),
+            queued_count,
+            paused_count,
+        }
+    }
+
+    fn trim_finished_history(&mut self) {
+        let finished_count = self
+            .jobs
+            .iter()
+            .filter(|j| {
+                matches!(
+                    j.status,
+                    QuickMergeStatus::Done | QuickMergeStatus::Failed | QuickMergeStatus::Cancelled
+                )
+            })
+            .count();
+        if finished_count <= MAX_FINISHED_MERGE_HISTORY {
+            return;
+        }
+        let mut to_remove = finished_count - MAX_FINISHED_MERGE_HISTORY;
+        self.jobs.retain(|j| {
+            if to_remove > 0
+                && matches!(
+                    j.status,
+                    QuickMergeStatus::Done | QuickMergeStatus::Failed | QuickMergeStatus::Cancelled
+                )
+            {
+                to_remove -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn persist_items(&self) -> Vec<PersistedQuickMergeItem> {
+        self.jobs
+            .iter()
+            .filter(|j| {
+                matches!(
+                    j.status,
+                    QuickMergeStatus::Queued
+                        | QuickMergeStatus::Paused
+                        | QuickMergeStatus::Running
+                        | QuickMergeStatus::Verifying
+                )
+            })
+            .filter_map(|j| {
+                self.pending_requests.get(&j.job_id).map(|req| {
+                    let mut saved_job = j.clone();
+                    saved_job.status = QuickMergeStatus::Paused;
+                    saved_job.percent = 0.0;
+                    saved_job.status_text =
+                        "Bị gián đoạn từ phiên trước — bấm Tiếp tục để ghép lại".to_string();
+                    PersistedQuickMergeItem {
+                        job: saved_job,
+                        request: req.clone(),
+                    }
+                })
+            })
+            .collect()
+    }
+}
+
+pub struct QuickMergeManager {
+    state: Mutex<QuickMergeState>,
+    persist_path: Option<PathBuf>,
+}
+
+impl Default for QuickMergeManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl QuickMergeManager {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(QuickMergeState::default()),
+            persist_path: None,
+        }
+    }
+
+    pub fn new_with_persist(app_data_dir: &Path) -> Self {
+        let persist_path = app_data_dir.join("quick_merge_queue.json");
+        let mut state = QuickMergeState::default();
+        if let Ok(raw) = std::fs::read_to_string(&persist_path) {
+            if let Ok(items) = serde_json::from_str::<Vec<PersistedQuickMergeItem>>(&raw) {
+                for mut item in items {
+                    item.job.status = QuickMergeStatus::Paused;
+                    item.job.percent = 0.0;
+                    item.job.status_text =
+                        "Bị gián đoạn từ phiên trước — bấm Tiếp tục để ghép lại".to_string();
+                    item.job.error = None;
+                    state
+                        .pending_requests
+                        .insert(item.job.job_id.clone(), item.request);
+                    state.jobs.push(item.job);
+                }
+            }
+        }
+        Self {
+            state: Mutex::new(state),
+            persist_path: Some(persist_path),
+        }
+    }
+
+    fn write_persisted(&self, items: &[PersistedQuickMergeItem]) {
+        let Some(ref path) = self.persist_path else {
+            return;
+        };
+        if items.is_empty() {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(items) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
+    }
+
+    fn emit_snapshot(app: &AppHandle, snap: &QuickMergeQueueSnapshot) {
+        let _ = app.emit("quick-merge-queue-updated", snap);
+        let _ = app.emit("quick-merge-updated", &snap.active_job);
+    }
+
+    pub async fn snapshot(&self) -> QuickMergeQueueSnapshot {
+        self.state.lock().await.snapshot()
+    }
+
+    pub async fn status(&self) -> Option<QuickMergeJob> {
+        self.state.lock().await.snapshot().active_job
+    }
+
+    pub async fn has_active_work(&self) -> bool {
+        self.state.lock().await.jobs.iter().any(|j| {
+            matches!(
+                j.status,
+                QuickMergeStatus::Running | QuickMergeStatus::Verifying | QuickMergeStatus::Queued
+            )
+        })
+    }
+
+    pub async fn active_source_recording_ids(&self) -> std::collections::HashSet<String> {
+        let guard = self.state.lock().await;
+        let mut ids = std::collections::HashSet::new();
+        for job in &guard.jobs {
+            if matches!(
+                job.status,
+                QuickMergeStatus::Running
+                    | QuickMergeStatus::Verifying
+                    | QuickMergeStatus::Queued
+                    | QuickMergeStatus::Paused
+            ) {
+                if let Some(req) = guard.pending_requests.get(&job.job_id) {
+                    for rid in &req.recording_ids {
+                        ids.insert(rid.clone());
+                    }
+                }
+            }
+        }
+        ids
+    }
+
+    pub async fn start(
+        self: &Arc<Self>,
+        core: Arc<AppCore>,
+        app: AppHandle,
+        req: MergeRecordingsRequest,
+    ) -> Result<QuickMergeJob, String> {
+        if req.recording_ids.len() < 2 {
+            return Err("Cần chọn ít nhất 2 video để ghép.".to_string());
+        }
+
+        let mut total_duration_secs = 0u64;
+        let mut total_size_bytes = 0u64;
+        for rid in &req.recording_ids {
+            if let Ok(Some(rec)) = core.db.get_recording(rid) {
+                total_duration_secs = total_duration_secs.saturating_add(rec.duration_secs);
+                total_size_bytes = total_size_bytes.saturating_add(rec.file_size_bytes);
+            }
+        }
+
+        let output_label = req
+            .output_title
+            .as_deref()
+            .map(sanitize_file_stem)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("{}.mp4", s))
+            .unwrap_or_else(|| format!("merged_{}parts.mp4", req.recording_ids.len()));
+
+        let job_id = Uuid::new_v4().to_string();
+        let job = QuickMergeJob {
+            job_id: job_id.clone(),
+            status: QuickMergeStatus::Queued,
+            percent: 0.0,
+            status_text: "Đang chờ trong hàng đợi ghép...".to_string(),
+            output_file_name: output_label,
+            item_count: req.recording_ids.len(),
+            total_duration_secs,
+            total_size_bytes,
+            faststart_mode: req.faststart_mode,
+            result: None,
+            error: None,
+            created_at: Utc::now().to_rfc3339(),
+            finished_at: None,
+        };
+
+        let (snap, persisted, should_spawn) = {
+            let mut state = self.state.lock().await;
+            state.pending_requests.insert(job_id.clone(), req);
+            state.jobs.push(job.clone());
+            state.trim_finished_history();
+            let spawn = !state.worker_running;
+            if spawn {
+                state.worker_running = true;
+            }
+            (state.snapshot(), state.persist_items(), spawn)
+        };
+        self.write_persisted(&persisted);
+        Self::emit_snapshot(&app, &snap);
+
+        if should_spawn {
+            self.spawn_worker(core, app);
+        }
+
+        Ok(job)
+    }
+
+    pub async fn resume_paused(
+        self: &Arc<Self>,
+        core: Arc<AppCore>,
+        app: AppHandle,
+    ) -> QuickMergeQueueSnapshot {
+        let (snap, persisted, should_spawn) = {
+            let mut state = self.state.lock().await;
+            let pending_keys: std::collections::HashSet<String> =
+                state.pending_requests.keys().cloned().collect();
+            let mut resumed_any = false;
+            for j in &mut state.jobs {
+                if j.status == QuickMergeStatus::Paused && pending_keys.contains(&j.job_id) {
+                    j.status = QuickMergeStatus::Queued;
+                    j.percent = 0.0;
+                    j.status_text = "Đang chờ tiếp tục ghép...".to_string();
+                    j.error = None;
+                    resumed_any = true;
+                }
+            }
+            let spawn = resumed_any && !state.worker_running;
+            if spawn {
+                state.worker_running = true;
+            }
+            (state.snapshot(), state.persist_items(), spawn)
+        };
+        self.write_persisted(&persisted);
+        Self::emit_snapshot(&app, &snap);
+        if should_spawn {
+            self.spawn_worker(core, app);
+        }
+        snap
+    }
+
+    fn spawn_worker(self: &Arc<Self>, core: Arc<AppCore>, app: AppHandle) {
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                let next_opt = {
+                    let mut state = mgr.state.lock().await;
+                    let idx_opt = state
+                        .jobs
+                        .iter()
+                        .position(|j| j.status == QuickMergeStatus::Queued);
+                    match idx_opt {
+                        None => {
+                            state.worker_running = false;
+                            state.active_cancel_flag = None;
+                            None
+                        }
+                        Some(idx) => {
+                            let jid = state.jobs[idx].job_id.clone();
+                            let Some(req) = state.pending_requests.get(&jid).cloned() else {
+                                state.jobs[idx].status = QuickMergeStatus::Failed;
+                                state.jobs[idx].error = Some("Thiếu dữ liệu yêu cầu ghép.".to_string());
+                                continue;
+                            };
+                            let cancel_flag = Arc::new(AtomicBool::new(false));
+                            state.jobs[idx].status = QuickMergeStatus::Running;
+                            state.jobs[idx].status_text = "Đang kiểm tra tương thích các video...".to_string();
+                            state.active_cancel_flag = Some((jid.clone(), Arc::clone(&cancel_flag)));
+                            let snap = state.snapshot();
+                            let persisted = state.persist_items();
+                            Some((jid, req, cancel_flag, snap, persisted))
+                        }
+                    }
+                };
+
+                let Some((jid, req, cancel_flag, start_snap, start_persisted)) = next_opt else {
+                    break;
+                };
+                mgr.write_persisted(&start_persisted);
+                Self::emit_snapshot(&app, &start_snap);
+
+                let outcome = run_merge_recordings_internal(
+                    &core,
+                    &app,
+                    req,
+                    &cancel_flag,
+                    Some((&mgr, &jid)),
+                )
+                .await;
+
+                let is_cancelled = cancel_flag.load(Ordering::SeqCst);
+                let (end_snap, end_persisted) = {
+                    let mut state = mgr.state.lock().await;
+                    state.active_cancel_flag = None;
+                    state.pending_requests.remove(&jid);
+                    if let Some(j) = state.jobs.iter_mut().find(|x| x.job_id == jid) {
+                        j.finished_at = Some(Utc::now().to_rfc3339());
+                        match outcome {
+                            _ if is_cancelled => {
+                                j.status = QuickMergeStatus::Cancelled;
+                                j.status_text = "Đã hủy ghép video.".to_string();
+                                j.error = None;
+                            }
+                            Ok(res) => {
+                                j.status = QuickMergeStatus::Done;
+                                j.percent = 100.0;
+                                j.status_text = format!("Đã ghép xong: {}", res.recording.file_name);
+                                j.output_file_name = res.recording.file_name.clone();
+                                j.total_duration_secs = res.recording.duration_secs;
+                                j.total_size_bytes = res.recording.file_size_bytes;
+                                j.result = Some(res);
+                                j.error = None;
+                            }
+                            Err(err) => {
+                                j.status = QuickMergeStatus::Failed;
+                                j.status_text = "Ghép video thất bại".to_string();
+                                j.error = Some(err);
+                            }
+                        }
+                    }
+                    state.trim_finished_history();
+                    (state.snapshot(), state.persist_items())
+                };
+                mgr.write_persisted(&end_persisted);
+                Self::emit_snapshot(&app, &end_snap);
+            }
+        });
+    }
+
+    pub async fn update_progress(
+        &self,
+        app: &AppHandle,
+        job_id: &str,
+        status: QuickMergeStatus,
+        percent: f32,
+        status_text: impl Into<String>,
+    ) {
+        let snap = {
+            let mut state = self.state.lock().await;
+            let mut updated = false;
+            if let Some(j) = state.jobs.iter_mut().find(|x| x.job_id == job_id) {
+                if matches!(j.status, QuickMergeStatus::Running | QuickMergeStatus::Verifying) {
+                    j.status = status;
+                    j.percent = percent.clamp(0.0, 99.0);
+                    j.status_text = status_text.into();
+                    updated = true;
+                }
+            }
+            if updated {
+                Some(state.snapshot())
+            } else {
+                None
+            }
+        };
+        if let Some(s) = snap {
+            Self::emit_snapshot(app, &s);
+        }
+    }
+
+    pub async fn cancel(&self, job_id: &str, app: Option<&AppHandle>) -> Option<QuickMergeJob> {
+        let (snap, persisted) = {
+            let mut state = self.state.lock().await;
+            let mut flag_to_trip: Option<Arc<AtomicBool>> = None;
+            if let Some((ref active_id, ref flag)) = state.active_cancel_flag {
+                if active_id == job_id {
+                    flag_to_trip = Some(Arc::clone(flag));
+                }
+            }
+            if let Some(flag) = flag_to_trip {
+                flag.store(true, Ordering::SeqCst);
+                if let Some(j) = state.jobs.iter_mut().find(|x| x.job_id == job_id) {
+                    if matches!(j.status, QuickMergeStatus::Running | QuickMergeStatus::Verifying) {
+                        j.status_text = "Đang hủy...".to_string();
+                    }
+                }
+            } else if let Some(j) = state.jobs.iter_mut().find(|x| x.job_id == job_id) {
+                if matches!(j.status, QuickMergeStatus::Queued | QuickMergeStatus::Paused) {
+                    j.status = QuickMergeStatus::Cancelled;
+                    j.status_text = "Đã hủy ghép video.".to_string();
+                    j.finished_at = Some(Utc::now().to_rfc3339());
+                    state.pending_requests.remove(job_id);
+                }
+            }
+            (state.snapshot(), state.persist_items())
+        };
+        self.write_persisted(&persisted);
+        if let Some(a) = app {
+            Self::emit_snapshot(a, &snap);
+        }
+        snap.active_job
+    }
+
+    pub async fn clear(&self, app: Option<&AppHandle>) -> Option<QuickMergeJob> {
+        let (snap, persisted) = {
+            let mut state = self.state.lock().await;
+            let mut removed_ids = Vec::new();
+            state.jobs.retain(|j| {
+                let keep = matches!(
+                    j.status,
+                    QuickMergeStatus::Running | QuickMergeStatus::Verifying | QuickMergeStatus::Queued
+                );
+                if !keep {
+                    removed_ids.push(j.job_id.clone());
+                }
+                keep
+            });
+            for rid in removed_ids {
+                state.pending_requests.remove(&rid);
+            }
+            (state.snapshot(), state.persist_items())
+        };
+        self.write_persisted(&persisted);
+        if let Some(a) = app {
+            Self::emit_snapshot(a, &snap);
+        }
+        snap.active_job
+    }
+
+    pub async fn cancel_all_and_wait(&self, timeout_ms: u64) {
+        let (persisted, flag_opt) = {
+            let state = self.state.lock().await;
+            let persisted = state.persist_items();
+            let flag = state.active_cancel_flag.as_ref().map(|(_, f)| Arc::clone(f));
+            (persisted, flag)
+        };
+        // Persist unfinished jobs as Paused BEFORE cancelling the active FFmpeg so they can be resumed.
+        self.write_persisted(&persisted);
+        if let Some(flag) = flag_opt {
+            flag.store(true, Ordering::SeqCst);
+        }
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        while Instant::now() < deadline {
+            let running = self.state.lock().await.worker_running;
+            if !running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Re-write persisted items so shutdown completion didn't wipe queued/paused items.
+        self.write_persisted(&persisted);
+    }
+}
+
+async fn run_merge_recordings_internal(
+    core: &Arc<AppCore>,
+    app: &AppHandle,
+    req: MergeRecordingsRequest,
+    cancel_flag: &AtomicBool,
+    progress_ctx: Option<(&Arc<QuickMergeManager>, &str)>,
+) -> Result<MergeRecordingsResult, String> {
     if req.recording_ids.len() < 2 {
         return Err("Cần chọn ít nhất 2 video để ghép.".to_string());
     }
@@ -192,10 +736,25 @@ pub async fn merge_recordings_lossless(
 
     // Probe all inputs and verify codec/dimension/fps/audio compatibility before running -c copy concat.
     let mut probed_inputs = Vec::with_capacity(paths.len());
+    let mut expected_total_dur_secs = 0.0f64;
     for (idx, p) in paths.iter().enumerate() {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err("Đã hủy ghép video.".to_string());
+        }
+        if let Some((mgr, jid)) = progress_ctx {
+            mgr.update_progress(
+                app,
+                jid,
+                QuickMergeStatus::Running,
+                ((idx as f32 / paths.len() as f32) * 5.0).clamp(0.0, 5.0),
+                format!("Đang kiểm tra video {}/{}...", idx + 1, paths.len()),
+            )
+            .await;
+        }
         let info = crate::editor::probe_media_file(&ffmpeg, p)
             .await
             .map_err(|e| format!("Không đọc được thông tin video '{}': {}", recs[idx].file_name, e))?;
+        expected_total_dur_secs += info.duration_secs.max(recs[idx].duration_secs as f64);
         probed_inputs.push(info);
     }
     let ref_info = &probed_inputs[0];
@@ -219,8 +778,9 @@ pub async fn merge_recordings_lossless(
 
     // Ensure sufficient free disk space before creating merged MP4
     let required_bytes = total_input_bytes.saturating_add(256 * 1024 * 1024);
-    let (_, free_bytes) = crate::tools::query_disk_space_async(&out_dir.to_string_lossy()).await;
-    if free_bytes > 0 && free_bytes < required_bytes {
+    let (free_bytes, total_bytes) =
+        crate::tools::query_disk_space_async(&out_dir.to_string_lossy()).await;
+    if total_bytes > 0 && free_bytes < required_bytes {
         return Err(format!(
             "Ổ đĩa không đủ dung lượng trống để ghép video (cần ~{:.1} GB, còn {:.1} GB).",
             required_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -272,6 +832,9 @@ pub async fn merge_recordings_lossless(
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
         "warning".to_string(),
+        "-progress".to_string(),
+        "pipe:1".to_string(),
+        "-nostats".to_string(),
         "-f".to_string(),
         "concat".to_string(),
         "-safe".to_string(),
@@ -289,12 +852,14 @@ pub async fn merge_recordings_lossless(
         "-max_muxing_queue_size".to_string(),
         "4096".to_string(),
     ];
-    let has_ts_or_flv = paths.iter().any(|p| {
-        p.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ts" | "flv" | "mkv"))
-    });
-    if has_ts_or_flv
+    // MKV stores raw AAC (not ADTS); only apply aac_adtstoasc when ALL inputs are .ts/.flv.
+    let all_ts_or_flv = !paths.is_empty()
+        && paths.iter().all(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ts" | "flv"))
+        });
+    if all_ts_or_flv
         && ref_info.has_audio
         && ref_info
             .acodec
@@ -310,43 +875,161 @@ pub async fn merge_recordings_lossless(
     {
         args.extend(["-tag:v".to_string(), "hvc1".to_string()]);
     }
-    args.extend([
-        "-movflags".to_string(),
-        "+faststart".to_string(),
-        tmp_out.to_string_lossy().to_string(),
-    ]);
+    let use_faststart = should_use_faststart_for_merge_mode(total_input_bytes, req.faststart_mode);
+    if use_faststart {
+        args.extend(["-movflags".to_string(), "+faststart".to_string()]);
+    }
+    args.push(tmp_out.to_string_lossy().to_string());
+
+    if let Some((mgr, jid)) = progress_ctx {
+        mgr.update_progress(
+            app,
+            jid,
+            QuickMergeStatus::Running,
+            5.0,
+            if use_faststart {
+                "Đang ghép video (Lossless)..."
+            } else {
+                "Đang ghép video dài >2GB (chế độ 1-pass tối ưu HDD)..."
+            },
+        )
+        .await;
+    }
 
     let mut cmd = hidden_cmd(&ffmpeg);
     cmd.args(&args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Lỗi chạy FFmpeg ghép video: {}", e))?;
     crate::tools::assign_child_to_app_job(&child);
-    let run = tokio::time::timeout(Duration::from_secs(1800), child.wait_with_output()).await;
 
-    let _ = tokio::fs::remove_file(&list_path).await;
-    let output = match run {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => {
+    let stderr_handle = child.stderr.take().map(|err| {
+        tokio::spawn(async move {
+            let mut lines = Vec::new();
+            let mut reader = BufReader::new(err).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if lines.len() >= 25 {
+                    lines.remove(0);
+                }
+                lines.push(line);
+            }
+            lines.join("\n")
+        })
+    });
+
+    let last_progress_at = Arc::new(Mutex::new(Instant::now()));
+    let progress_handle = child.stdout.take().map(|stdout| {
+        let mgr_opt = progress_ctx.map(|(m, j)| (Arc::clone(m), j.to_string()));
+        let app_c = app.clone();
+        let lpa = Arc::clone(&last_progress_at);
+        let expected_dur = expected_total_dur_secs.max(1.0);
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stdout).lines();
+            let mut last_emit = Instant::now() - Duration::from_secs(2);
+            while let Ok(Some(line)) = reader.next_line().await {
+                *lpa.lock().await = Instant::now();
+                if let Some(out_secs) = parse_ffmpeg_out_time_us(&line) {
+                    if let Some((ref mgr, ref jid)) = mgr_opt {
+                        if last_emit.elapsed() >= Duration::from_millis(500) {
+                            last_emit = Instant::now();
+                            let pct = ((out_secs / expected_dur) * 90.0 + 5.0).clamp(5.0, 95.0) as f32;
+                            mgr.update_progress(
+                                &app_c,
+                                jid,
+                                QuickMergeStatus::Running,
+                                pct,
+                                format!("Đang ghép video... ({}%)", pct.round()),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        })
+    });
+
+    let mut last_file_size: u64 = 0;
+    let mut last_size_check_at = Instant::now();
+    let status = loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            crate::tools::kill_process_tree(&mut child).await;
+            if let Some(h) = progress_handle {
+                let _ = h.await;
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.await;
+            }
+            let _ = tokio::fs::remove_file(&list_path).await;
             let _ = tokio::fs::remove_file(&tmp_out).await;
-            return Err(format!("Lỗi chờ FFmpeg ghép video: {}", e));
+            return Err("Đã hủy ghép video.".to_string());
         }
-        Err(_) => {
-            let _ = tokio::fs::remove_file(&tmp_out).await;
-            return Err("Quá thời gian ghép video (30 phút).".to_string());
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if last_size_check_at.elapsed() >= Duration::from_secs(5) {
+                    last_size_check_at = Instant::now();
+                    if let Ok(meta) = tokio::fs::metadata(&tmp_out).await {
+                        if meta.len() > last_file_size {
+                            last_file_size = meta.len();
+                            *last_progress_at.lock().await = Instant::now();
+                        }
+                    }
+                }
+                if last_progress_at.lock().await.elapsed()
+                    >= Duration::from_secs(MERGE_STALL_TIMEOUT_SECS)
+                {
+                    crate::tools::kill_process_tree(&mut child).await;
+                    if let Some(h) = progress_handle {
+                        let _ = h.await;
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.await;
+                    }
+                    let _ = tokio::fs::remove_file(&list_path).await;
+                    let _ = tokio::fs::remove_file(&tmp_out).await;
+                    return Err(
+                        "FFmpeg ghép video bị đứng quá 5 phút không ghi thêm dữ liệu.".to_string(),
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&list_path).await;
+                let _ = tokio::fs::remove_file(&tmp_out).await;
+                return Err(format!("Lỗi chờ FFmpeg ghép video: {}", e));
+            }
         }
     };
-    if !output.status.success() {
+
+    if let Some(h) = progress_handle {
+        let _ = h.await;
+    }
+    let stderr_msg = match stderr_handle {
+        Some(h) => h.await.unwrap_or_default(),
+        None => String::new(),
+    };
+    let _ = tokio::fs::remove_file(&list_path).await;
+    if !status.success() {
         let _ = tokio::fs::remove_file(&tmp_out).await;
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(format!(
             "Ghép nhanh thất bại (có thể các video khác codec/độ phân giải): {}",
-            err.lines().last().unwrap_or("Lỗi FFmpeg")
+            stderr_msg.lines().last().unwrap_or("Lỗi FFmpeg")
         ));
+    }
+
+    if let Some((mgr, jid)) = progress_ctx {
+        mgr.update_progress(
+            app,
+            jid,
+            QuickMergeStatus::Verifying,
+            97.0,
+            "Đang xác minh file ghép...",
+        )
+        .await;
     }
 
     // Verify merged output integrity before replacing/deleting sources
@@ -432,13 +1115,18 @@ pub async fn merge_recordings_lossless(
             if now_exports.contains(&src_key) || now_uploads.contains(&src_key) {
                 continue;
             }
+            let proxy_candidates = crate::editor::collect_proxy_candidates_in_roots(
+                &settings.all_temp_roots(),
+                src_path,
+            )
+            .await;
             if tokio::fs::remove_file(src_path).await.is_ok() {
                 let thumb = crate::preview_server::recording_thumbnail_path(
                     &core.app_data_dir,
                     &src_rec.id,
                 );
                 let _ = tokio::fs::remove_file(&thumb).await;
-                let _ = crate::editor::remove_proxy_for_source(&settings.save_dir, src_path).await;
+                crate::editor::remove_proxy_candidates(proxy_candidates).await;
                 let _ = core.db.delete_recording(&src_rec.id);
                 deleted_source_count += 1;
             }
@@ -1052,5 +1740,72 @@ mod tests {
             check_lossless_merge_compatibility(&f2, &f3),
             Some("khác tốc độ khung hình (FPS)")
         );
+    }
+
+    #[test]
+    fn faststart_disabled_above_2gb_and_ffmpeg_progress_parses() {
+        assert!(should_use_faststart_for_merge(500 * 1024 * 1024));
+        assert!(should_use_faststart_for_merge(2 * 1024 * 1024 * 1024));
+        assert!(!should_use_faststart_for_merge(2 * 1024 * 1024 * 1024 + 1));
+        assert!(should_use_faststart_for_merge_mode(
+            5 * 1024 * 1024 * 1024,
+            QuickMergeFaststartMode::Always
+        ));
+        assert!(!should_use_faststart_for_merge_mode(
+            100 * 1024 * 1024,
+            QuickMergeFaststartMode::Never
+        ));
+
+        assert_eq!(parse_ffmpeg_out_time_us("out_time_us=12500000"), Some(12.5));
+        assert_eq!(parse_ffmpeg_out_time_us("out_time_ms=3000000"), Some(3.0));
+        assert_eq!(parse_ffmpeg_out_time_us("out_time_us=-1"), None);
+        assert_eq!(parse_ffmpeg_out_time_us("progress=continue"), None);
+    }
+
+    #[tokio::test]
+    async fn quick_merge_manager_persists_and_restores_as_paused() {
+        let dir = std::env::temp_dir().join(format!("sv_qm_persist_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mgr = QuickMergeManager::new_with_persist(&dir);
+        let sample_item = PersistedQuickMergeItem {
+            job: QuickMergeJob {
+                job_id: "job-1".to_string(),
+                status: QuickMergeStatus::Queued,
+                percent: 0.0,
+                status_text: "Đang chờ...".to_string(),
+                output_file_name: "out.mp4".to_string(),
+                item_count: 2,
+                total_duration_secs: 3600,
+                total_size_bytes: 1_000_000,
+                faststart_mode: QuickMergeFaststartMode::Auto,
+                result: None,
+                error: None,
+                created_at: Utc::now().to_rfc3339(),
+                finished_at: None,
+            },
+            request: MergeRecordingsRequest {
+                recording_ids: vec!["r1".to_string(), "r2".to_string()],
+                output_title: Some("out".to_string()),
+                delete_sources_after_merge: false,
+                faststart_mode: QuickMergeFaststartMode::Auto,
+            },
+        };
+        mgr.write_persisted(&[sample_item]);
+
+        let reloaded = QuickMergeManager::new_with_persist(&dir);
+        let snap = reloaded.snapshot().await;
+        assert_eq!(snap.paused_count, 1);
+        assert_eq!(snap.queued_count, 0);
+        assert_eq!(snap.jobs[0].status, QuickMergeStatus::Paused);
+
+        // Cancel paused job removes it from persisted file
+        let _ = reloaded.cancel("job-1", None).await;
+        let snap2 = reloaded.snapshot().await;
+        assert_eq!(snap2.paused_count, 0);
+        assert_eq!(snap2.jobs[0].status, QuickMergeStatus::Cancelled);
+        assert!(!dir.join("quick_merge_queue.json").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

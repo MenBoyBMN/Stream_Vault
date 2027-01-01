@@ -304,10 +304,18 @@ export function SettingsView({
     const sameShallow =
       prev === settings ||
       (prev.saveDir === settings.saveDir &&
+        prev.scratchDir === settings.scratchDir &&
+        prev.scratchMinFreeGb === settings.scratchMinFreeGb &&
+        prev.proxyMaxCacheGb === settings.proxyMaxCacheGb &&
+        prev.maxConcurrentFinalizes === settings.maxConcurrentFinalizes &&
+        prev.internetSpeedMbps === settings.internetSpeedMbps &&
+        prev.minDurationSkipSplitAndRecovery ===
+          settings.minDurationSkipSplitAndRecovery &&
         prev.defaultResolution === settings.defaultResolution &&
         prev.defaultRecordMode === settings.defaultRecordMode &&
         prev.pollIntervalSecs === settings.pollIntervalSecs &&
         prev.gracePeriodSecs === settings.gracePeriodSecs &&
+        prev.minRecordingDurationSecs === settings.minRecordingDurationSecs &&
         prev.maxConcurrentRecordings === settings.maxConcurrentRecordings &&
         prev.minFreeDiskGb === settings.minFreeDiskGb &&
         prev.maxFolderSizeGb === settings.maxFolderSizeGb &&
@@ -639,20 +647,27 @@ export function SettingsView({
     key: "ytdlpPathOverride" | "ffmpegPathOverride" | "streamlinkPathOverride",
     nextPath: string | null
   ) => {
-    const prevDraft = draft;
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    const prevDraft = latestDraftRef.current;
     const normalized = nextPath?.trim() ? nextPath.trim() : null;
     const patch = { [key]: normalized };
-    setDraft((p) => ({ ...p, ...patch }));
+    const nextDraft: AppSettings = { ...prevDraft, ...patch };
+    const targetSeq = saveSeqRef.current + 1;
+    saveSeqRef.current = targetSeq;
+    latestDraftRef.current = nextDraft;
+    setDraft(nextDraft);
     setSavingToolOverride(key);
     setNotice(null);
 
-    const payload: AppSettings = dirtyRef.current
-      ? { ...settings, ...patch }
-      : { ...draft, ...patch };
-
     try {
-      lastSyncedJsonRef.current = JSON.stringify(payload);
-      await onSaveSettings(payload);
+      lastSyncedJsonRef.current = JSON.stringify(nextDraft);
+      await onSaveSettings(nextDraft);
+      if (saveSeqRef.current === targetSeq) {
+        dirtyRef.current = false;
+      }
       setLastEngineScanAt(new Date().toISOString());
       setEngineScanState("done");
       if (engineScanTimerRef.current !== null) {
@@ -663,6 +678,7 @@ export function SettingsView({
         engineScanTimerRef.current = null;
       }, 2500);
     } catch (err) {
+      latestDraftRef.current = prevDraft;
       setDraft(prevDraft);
       lastSyncedJsonRef.current = JSON.stringify(settings);
       setNotice({
@@ -1466,7 +1482,10 @@ export function SettingsView({
                       onChange={(e) =>
                         updateDraft((p) => ({
                           ...p,
-                          pollIntervalSecs: Number(e.target.value) || 45,
+                          pollIntervalSecs: Math.max(
+                            15,
+                            Math.min(3600, Math.floor(Number(e.target.value) || 45))
+                          ),
                         }))
                       }
                       className="sv-input w-full h-[32px] px-2.5 rounded-[9px] text-xs font-num tabular-nums"
@@ -1484,7 +1503,10 @@ export function SettingsView({
                       onChange={(e) =>
                         updateDraft((p) => ({
                           ...p,
-                          gracePeriodSecs: Number(e.target.value) || 240,
+                          gracePeriodSecs: Math.max(
+                            30,
+                            Math.min(1800, Math.floor(Number(e.target.value) || 240))
+                          ),
                         }))
                       }
                       className="sv-input w-full h-[32px] px-2.5 rounded-[9px] text-xs font-num tabular-nums"
@@ -1502,9 +1524,287 @@ export function SettingsView({
                       onChange={(e) =>
                         updateDraft((p) => ({
                           ...p,
-                          maxConcurrentRecordings: Number(e.target.value) || 5,
+                          maxConcurrentRecordings: Math.max(
+                            1,
+                            Math.min(60, Math.floor(Number(e.target.value) || 5))
+                          ),
                         }))
                       }
+                      className="sv-input w-full h-[32px] px-2.5 rounded-[9px] text-xs font-num tabular-nums"
+                    />
+                  </label>
+                </div>
+              </div>
+
+              <div className="rounded-[14px] sv-card p-4 space-y-3">
+                <div className="flex items-start justify-between gap-4 flex-wrap">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[13px] font-semibold text-[var(--sv-ink)]">
+                      Bỏ qua video ngắn (phút)
+                    </div>
+                    <div className="text-xs text-[var(--sv-ink-3)] mt-0.5">
+                      Tự động bỏ không lưu các clip ngắn hơn ngưỡng này khi live tự kết thúc, rớt luồng hoặc tự chia (mặc định 5 phút). Video bấm Dừng tay thủ công vẫn được giữ nguyên.
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <input
+                      type="number"
+                      min={0}
+                      max={60}
+                      aria-label="Ngưỡng bỏ qua video ngắn (phút)"
+                      value={Math.round((draft.minRecordingDurationSecs ?? 300) / 60)}
+                      onChange={(e) => {
+                        const mins = Math.max(
+                          0,
+                          Math.min(60, Math.floor(Number(e.target.value) || 0))
+                        );
+                        updateDraft((p) => ({
+                          ...p,
+                          minRecordingDurationSecs: mins * 60,
+                        }));
+                      }}
+                      className="sv-input w-[72px] h-[32px] px-2.5 rounded-[9px] text-xs font-num tabular-nums text-right"
+                    />
+                    <span className="text-xs text-[var(--sv-ink-3)]">phút</span>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {[
+                    { label: "Tắt (0p)", mins: 0 },
+                    { label: "1p", mins: 1 },
+                    { label: "3p", mins: 3 },
+                    { label: "5p", mins: 5 },
+                    { label: "10p", mins: 10 },
+                  ].map((preset) => {
+                    const active =
+                      Math.round((draft.minRecordingDurationSecs ?? 300) / 60) ===
+                      preset.mins;
+                    return (
+                      <button
+                        key={preset.mins}
+                        type="button"
+                        onClick={() =>
+                          updateDraft((p) => ({
+                            ...p,
+                            minRecordingDurationSecs: preset.mins * 60,
+                          }))
+                        }
+                        className={`px-2.5 py-1 rounded-[8px] border text-[11px] font-medium cursor-pointer transition-colors ${
+                          active
+                            ? "bg-[var(--sv-accent-soft)] border-[var(--sv-accent-line)] text-[var(--sv-accent)]"
+                            : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] text-[var(--sv-ink-2)] hover:border-[var(--sv-border-strong)]"
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <label className="flex items-start gap-2 pt-2 border-t border-[var(--sv-border)] text-[11.5px] text-[var(--sv-ink-2)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={draft.minDurationSkipSplitAndRecovery ?? true}
+                    onChange={(e) =>
+                      updateDraft((p) => ({
+                        ...p,
+                        minDurationSkipSplitAndRecovery: e.target.checked,
+                      }))
+                    }
+                    className="mt-0.5 accent-teal-500"
+                  />
+                  <span>
+                    Giữ lại phần đuôi Auto-Split &amp; phiên khôi phục sau crash dù ngắn hơn ngưỡng trên
+                  </span>
+                </label>
+              </div>
+
+              <div className="rounded-[14px] sv-card p-4 space-y-3">
+                <div className="flex items-start justify-between gap-3 flex-wrap">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[13px] font-semibold text-[var(--sv-ink)]">
+                      Thư mục tạm tốc độ cao (SSD / Scratch Dir)
+                    </div>
+                    <div className="text-xs text-[var(--sv-ink-3)] mt-0.5">
+                      Tách 20 luồng ghi tạm (`.tmp_sessions`) và Proxy/xuất tạm (`.tmp_editor`) sang SSD; ổ lưu chính (HDD) chỉ nhận file MP4 hoàn chỉnh ghi tuần tự.
+                    </div>
+                  </div>
+                  {engineStatus?.scratchDirActive &&
+                    (engineStatus.scratchDiskTotalBytes ?? 0) > 0 && (
+                      <span className="text-[11px] font-num tabular-nums text-[var(--sv-accent)] shrink-0">
+                        Trống{" "}
+                        {formatBytes(engineStatus.scratchDiskFreeBytes ?? 0)} /{" "}
+                        {formatBytes(engineStatus.scratchDiskTotalBytes ?? 0)}
+                      </span>
+                    )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={draft.scratchDir ?? ""}
+                    onChange={(e) =>
+                      updateDraft((p) => ({
+                        ...p,
+                        scratchDir: e.target.value.trim() ? e.target.value : null,
+                      }))
+                    }
+                    placeholder="Để trống = dùng chung thư mục lưu chính (vd: E:\StreamVault_Scratch)"
+                    className="sv-input flex-1 h-[34px] px-3 rounded-[9px] text-xs font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const selected = await openDialog({
+                          directory: true,
+                          multiple: false,
+                          defaultPath: draft.scratchDir ?? undefined,
+                          title: "Chọn thư mục tạm tốc độ cao trên SSD",
+                        });
+                        if (typeof selected === "string" && selected.trim()) {
+                          updateDraft((p) => ({ ...p, scratchDir: selected.trim() }));
+                        }
+                      } catch (err) {
+                        setNotice({
+                          type: "err",
+                          text: typeof err === "string" ? err : String(err),
+                        });
+                      }
+                    }}
+                    className="sv-btn h-[34px] px-3 rounded-[9px] text-xs shrink-0"
+                  >
+                    Chọn SSD
+                  </button>
+                  {draft.scratchDir && (
+                    <button
+                      type="button"
+                      onClick={() => updateDraft((p) => ({ ...p, scratchDir: null }))}
+                      className="sv-btn h-[34px] px-2.5 rounded-[9px] text-xs text-[var(--sv-ink-3)] hover:text-[var(--sv-rec)] shrink-0"
+                    >
+                      Xóa
+                    </button>
+                  )}
+                </div>
+
+                {Boolean(
+                  engineStatus?.scratchDirActive &&
+                    (engineStatus.scratchDiskTotalBytes ?? 0) > 0 &&
+                    (engineStatus.scratchDiskTotalBytes ?? 0) <
+                      180 * 1024 * 1024 * 1024
+                ) && (
+                  <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-3 flex items-center justify-between gap-3 flex-wrap">
+                    <div className="text-[11.5px] text-[var(--sv-ink)]">
+                      Phát hiện SSD dung lượng nhỏ (&lt;180 GB). Khuyên dùng preset chuẩn{" "}
+                      <strong className="text-[var(--sv-ok)]">SSD 120GB</strong>: Auto-Split 45p / 1500 MB, trống tối thiểu 18 GB, trần Proxy 12 GB, Finalize 1 luồng.
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateDraft((p) => ({
+                          ...p,
+                          autoSplitMaxMinutes: 45,
+                          autoSplitMaxMb: 1500,
+                          scratchMinFreeGb: 18,
+                          proxyMaxCacheGb: 12,
+                          maxConcurrentFinalizes: 1,
+                        }))
+                      }
+                      className="sv-btn sv-btn-primary h-[30px] px-3 rounded-[8px] text-[11px] font-semibold shrink-0"
+                    >
+                      Áp dụng thông số chuẩn SSD 120GB
+                    </button>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3 pt-1">
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-[var(--sv-ink-3)] block">
+                      Trống tối thiểu SSD (GB)
+                    </span>
+                    <input
+                      type="number"
+                      min={5}
+                      max={100}
+                      aria-label="Ngưỡng trống tối thiểu SSD (GB)"
+                      value={draft.scratchMinFreeGb ?? 15}
+                      onChange={(e) =>
+                        updateDraft((p) => ({
+                          ...p,
+                          scratchMinFreeGb: Math.max(
+                            5,
+                            Math.min(100, Math.floor(Number(e.target.value) || 15))
+                          ),
+                        }))
+                      }
+                      className="sv-input w-full h-[32px] px-2.5 rounded-[9px] text-xs font-num tabular-nums"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-[var(--sv-ink-3)] block">
+                      Trần cache Proxy (GB)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={200}
+                      aria-label="Giới hạn cache Proxy (GB)"
+                      value={draft.proxyMaxCacheGb ?? 12}
+                      onChange={(e) =>
+                        updateDraft((p) => ({
+                          ...p,
+                          proxyMaxCacheGb: Math.max(
+                            0,
+                            Math.min(200, Math.floor(Number(e.target.value) || 0))
+                          ),
+                        }))
+                      }
+                      className="sv-input w-full h-[32px] px-2.5 rounded-[9px] text-xs font-num tabular-nums"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-[var(--sv-ink-3)] block">
+                      Đóng gói MP4 song song
+                    </span>
+                    <select
+                      aria-label="Số luồng đóng gói MP4 đồng thời"
+                      value={draft.maxConcurrentFinalizes ?? 1}
+                      onChange={(e) =>
+                        updateDraft((p) => ({
+                          ...p,
+                          maxConcurrentFinalizes: Math.max(
+                            1,
+                            Math.min(4, Number(e.target.value) || 1)
+                          ),
+                        }))
+                      }
+                      className="sv-input w-full h-[32px] px-2 rounded-[9px] text-xs"
+                    >
+                      <option value={1}>1 luồng (khuyên dùng HDD)</option>
+                      <option value={2}>2 luồng</option>
+                      <option value={3}>3 luồng</option>
+                      <option value={4}>4 luồng</option>
+                    </select>
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-[var(--sv-ink-3)] block">
+                      Gói mạng Internet (Mbps)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100000}
+                      aria-label="Tốc độ gói mạng Internet (Mbps)"
+                      value={draft.internetSpeedMbps ?? 0}
+                      onChange={(e) =>
+                        updateDraft((p) => ({
+                          ...p,
+                          internetSpeedMbps: Math.max(
+                            0,
+                            Math.min(100000, Math.floor(Number(e.target.value) || 0))
+                          ),
+                        }))
+                      }
+                      placeholder="0 = theo card mạng"
                       className="sv-input w-full h-[32px] px-2.5 rounded-[9px] text-xs font-num tabular-nums"
                     />
                   </label>
@@ -1529,7 +1829,10 @@ export function SettingsView({
                     onChange={(e) =>
                       updateDraft((p) => ({
                         ...p,
-                        minFreeDiskGb: Number(e.target.value) || 5,
+                        minFreeDiskGb: Math.max(
+                          1,
+                          Math.min(500, Math.floor(Number(e.target.value) || 5))
+                        ),
                       }))
                     }
                     className="sv-input w-24 h-[32px] px-2.5 rounded-[9px] text-xs font-num tabular-nums"
@@ -1650,7 +1953,7 @@ export function SettingsView({
                   Đồng bộ Google Drive & Hậu kỳ
                 </h1>
                 <p className="text-xs text-[var(--sv-ink-3)] mt-1">
-                  Tự động đẩy video MP4 lên Google Drive (qua Rclone tích hợp hoặc ổ Drive Desktop) sau khi ghi hình / cắt ghép xong. Nhớ bấm &quot;Lưu thay đổi&quot; bên dưới sau khi chỉnh.
+                  Tự động đẩy video MP4 lên Google Drive (qua Rclone tích hợp hoặc ổ Drive Desktop) sau khi ghi hình / cắt ghép xong. Thay đổi được tự động lưu.
                 </p>
               </div>
               <CloudSyncSettingsSection
@@ -1808,15 +2111,17 @@ export function SettingsView({
                 <PrivacyBossPinSection
                   settings={draft}
                   onSettingsUpdated={(updated) => {
-                    // Merge only privacy/boss/PIN fields so concurrent unsaved edits elsewhere stay intact.
-                    setDraft((prev) => ({
+                    // Merge only privacy/boss/PIN fields and keep latestDraftRef in sync so auto-save won't revert them.
+                    const mergePrivacy = (prev: AppSettings): AppSettings => ({
                       ...prev,
                       bossKeyEnabled: updated.bossKeyEnabled,
                       bossKeyShortcut: updated.bossKeyShortcut,
                       appPinEnabled: updated.appPinEnabled,
                       pinIdleLockMinutes: updated.pinIdleLockMinutes,
                       pinLockOnBossKey: updated.pinLockOnBossKey,
-                    }));
+                    });
+                    latestDraftRef.current = mergePrivacy(latestDraftRef.current);
+                    setDraft((prev) => mergePrivacy(prev));
                     onSettingsUpdated?.(updated);
                   }}
                   onLockNow={onLockApp}

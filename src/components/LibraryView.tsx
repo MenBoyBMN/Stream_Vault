@@ -321,7 +321,7 @@ export function LibraryView({
 
   const toggleSelectId = (id: string) => {
     const target = recordings.find((r) => r.id === id);
-    if (target && getExportLock(target)) return;
+    if (target && (getExportLock(target) || activeUploadByRecId.has(target.id))) return;
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -331,8 +331,8 @@ export function LibraryView({
   };
 
   const selectableFiltered = useMemo(
-    () => filtered.filter((r) => !getExportLock(r)),
-    [filtered, getExportLock]
+    () => filtered.filter((r) => !getExportLock(r) && !activeUploadByRecId.has(r.id)),
+    [filtered, getExportLock, activeUploadByRecId]
   );
 
   const allFilteredSelected =
@@ -347,10 +347,26 @@ export function LibraryView({
     }
   };
 
+  // Scope bulk operations strictly to currently visible filtered items so hidden videos are never deleted accidentally.
   const selectedEntries = useMemo(
-    () => recordings.filter((r) => selectedIds.has(r.id) && !getExportLock(r)),
-    [recordings, selectedIds, getExportLock]
+    () =>
+      filtered.filter(
+        (r) => selectedIds.has(r.id) && !getExportLock(r) && !activeUploadByRecId.has(r.id)
+      ),
+    [filtered, selectedIds, getExportLock, activeUploadByRecId]
   );
+
+  useEffect(() => {
+    if (platformFilter !== "all" && !recordings.some((r) => r.platform === platformFilter)) {
+      setPlatformFilter("all");
+    }
+  }, [platformFilter, recordings]);
+
+  useEffect(() => {
+    if (playingEntry && !recordings.some((r) => r.id === playingEntry.id)) {
+      setPlayingEntry(null);
+    }
+  }, [playingEntry, recordings]);
 
   const selectedTotalBytes = useMemo(
     () => selectedEntries.reduce((sum, r) => sum + (r.fileSizeBytes || 0), 0),
@@ -369,6 +385,8 @@ export function LibraryView({
       await onBulkDelete(selectedEntries, true);
       setBulkConfirmOpen(false);
       exitSelectionMode();
+    } catch {
+      // Parent displays error banner; keep dialog/selection closed state safe.
     } finally {
       setBulkBusy(false);
     }
@@ -686,8 +704,15 @@ export function LibraryView({
                     key={entry.id}
                     style={
                       itemIdx < 8
-                        ? ({ "--sv-idx": itemIdx } as React.CSSProperties)
-                        : undefined
+                        ? ({
+                            "--sv-idx": itemIdx,
+                            contentVisibility: "auto",
+                            containIntrinsicSize: "auto 120px",
+                          } as React.CSSProperties)
+                        : {
+                            contentVisibility: "auto",
+                            containIntrinsicSize: "auto 120px",
+                          }
                     }
                     onClick={(e) => {
                       if (!selectionMode || exportLock) return;

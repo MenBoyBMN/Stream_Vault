@@ -9,6 +9,7 @@ use std::path::Path;
 #[derive(Debug, Clone)]
 pub struct AutoPruneContext {
     pub save_dir: String,
+    pub temp_roots: Vec<std::path::PathBuf>,
     pub app_data_dir: std::path::PathBuf,
     pub max_folder_size_gb: u64,
     pub target_percent: u8,
@@ -17,6 +18,8 @@ pub struct AutoPruneContext {
     pub active_write_paths: HashSet<String>,
     pub export_locked_paths: HashSet<String>,
     pub upload_locked_paths: HashSet<String>,
+    pub quick_merge_locked_paths: HashSet<String>,
+    pub editor_open_paths: HashSet<String>,
     pub starred_channel_ids: HashSet<String>,
 }
 
@@ -29,10 +32,13 @@ impl AutoPruneContext {
         active_write_paths: HashSet<String>,
         export_locked_paths: HashSet<String>,
         upload_locked_paths: HashSet<String>,
+        quick_merge_locked_paths: HashSet<String>,
+        editor_open_paths: HashSet<String>,
         starred_channel_ids: HashSet<String>,
     ) -> Self {
         Self {
             save_dir: settings.save_dir.clone(),
+            temp_roots: settings.all_temp_roots(),
             app_data_dir,
             max_folder_size_gb: settings.max_folder_size_gb,
             target_percent: settings.auto_prune_target_percent.clamp(50, 98),
@@ -41,6 +47,8 @@ impl AutoPruneContext {
             active_write_paths,
             export_locked_paths,
             upload_locked_paths,
+            quick_merge_locked_paths,
+            editor_open_paths,
             starred_channel_ids,
         }
     }
@@ -60,6 +68,8 @@ fn is_recording_eligible(rec: &RecordingEntry, ctx: &AutoPruneContext) -> bool {
         || ctx.active_write_paths.contains(&norm)
         || ctx.export_locked_paths.contains(&norm)
         || ctx.upload_locked_paths.contains(&norm)
+        || ctx.quick_merge_locked_paths.contains(&norm)
+        || ctx.editor_open_paths.contains(&norm)
     {
         return false;
     }
@@ -187,16 +197,39 @@ pub fn execute_prune_blocking(
     include_age: bool,
 ) -> Result<AutoPruneResult, String> {
     let recordings = db.list_recordings()?;
+    // Guard against unmounted external/NAS drives: never wipe DB metadata when save_dir is offline.
+    if ctx.save_dir.trim().is_empty() || !Path::new(&ctx.save_dir).is_dir() {
+        crate::logger::warn(&format!(
+            "Auto-Prune skipped because save_dir '{}' is not mounted or accessible.",
+            ctx.save_dir
+        ));
+        let preview = compute_preview(&recordings, ctx);
+        return Ok(AutoPruneResult {
+            deleted_count: 0,
+            freed_bytes: 0,
+            deleted_files: Vec::new(),
+            eligible_remaining_count: preview.eligible_count,
+            protected_bytes: preview.protected_bytes,
+        });
+    }
     let to_prune = select_recordings_to_prune(&recordings, ctx, Utc::now(), include_quota, include_age);
 
     let mut deleted_count = 0usize;
     let mut freed_bytes = 0u64;
     let mut deleted_files = Vec::new();
     let mut deleted_by_channel: HashMap<String, usize> = HashMap::new();
+    let roots_vec = if ctx.temp_roots.is_empty() {
+        vec![std::path::PathBuf::from(&ctx.save_dir)]
+    } else {
+        ctx.temp_roots.clone()
+    };
 
     for rec in to_prune {
         let video_path = Path::new(&rec.file_path);
         let mut actual_size = rec.file_size_bytes;
+        // Collect cached proxy paths BEFORE removing the video file (proxy hash uses size/mtime).
+        let proxy_candidates =
+            crate::editor::collect_proxy_candidates_in_roots_sync(&roots_vec, video_path);
         if video_path.exists() {
             if let Ok(meta) = std::fs::metadata(video_path) {
                 actual_size = meta.len();
@@ -211,7 +244,7 @@ pub fn execute_prune_blocking(
         }
         let thumb_path = recording_thumbnail_path(&ctx.app_data_dir, &rec.id);
         let _ = std::fs::remove_file(&thumb_path);
-        let _ = crate::editor::remove_proxy_for_source(&ctx.save_dir, video_path);
+        crate::editor::remove_proxy_candidates_sync(&proxy_candidates);
         if db.delete_recording(&rec.id).is_ok() {
             deleted_count += 1;
             freed_bytes = freed_bytes.saturating_add(actual_size);
@@ -253,6 +286,7 @@ mod tests {
     use super::*;
     use crate::models::Platform;
 
+    #[allow(clippy::too_many_arguments)]
     fn make_rec(
         id: &str,
         channel_id: &str,
@@ -300,13 +334,14 @@ mod tests {
             make_rec("external", "c1", &root, "2026-01-03T00:00:00Z", 2 * gib, false, false, true),
             make_rec("locked", "c1", &root, "2026-01-04T00:00:00Z", 2 * gib, false, false, false),
             make_rec("star_old", "star", &root, "2026-01-05T00:00:00Z", 2 * gib, false, false, false),
-            make_rec("norm_old", "norm", &root, "2026-02-01T00:00:00Z", 1 * gib, false, false, false),
-            make_rec("norm_new", "norm", &root, "2026-03-01T00:00:00Z", 1 * gib, false, false, false),
+            make_rec("norm_old", "norm", &root, "2026-02-01T00:00:00Z", gib, false, false, false),
+            make_rec("norm_new", "norm", &root, "2026-03-01T00:00:00Z", gib, false, false, false),
         ];
 
         let locked_key = normalize_path_key(&root.join("locked.mp4"));
         let ctx = AutoPruneContext {
             save_dir: root.to_string_lossy().to_string(),
+            temp_roots: vec![root.clone()],
             app_data_dir: root.clone(),
             max_folder_size_gb: 10,
             target_percent: 90, // target = 9 GiB
@@ -315,6 +350,8 @@ mod tests {
             active_write_paths: HashSet::new(),
             export_locked_paths: HashSet::from([locked_key]),
             upload_locked_paths: HashSet::new(),
+            quick_merge_locked_paths: HashSet::new(),
+            editor_open_paths: HashSet::new(),
             starred_channel_ids: HashSet::from(["star".to_string()]),
         };
 
@@ -355,6 +392,7 @@ mod tests {
 
         let ctx = AutoPruneContext {
             save_dir: save_dir.to_string_lossy().to_string(),
+            temp_roots: vec![save_dir.clone()],
             app_data_dir: app_data,
             max_folder_size_gb: 0,
             target_percent: 90,
@@ -363,6 +401,8 @@ mod tests {
             active_write_paths: HashSet::new(),
             export_locked_paths: HashSet::new(),
             upload_locked_paths: HashSet::new(),
+            quick_merge_locked_paths: HashSet::new(),
+            editor_open_paths: HashSet::new(),
             starred_channel_ids: HashSet::new(),
         };
 

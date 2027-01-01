@@ -63,12 +63,27 @@ export function MultiViewModal({
     };
   }, [open]);
 
+  const toastTimerRef = useRef<number | null>(null);
+  const replayBusyRef = useRef<Set<string>>(new Set());
+
   const showToast = (msg: string) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
     setToast(msg);
-    setTimeout(() => {
+    toastTimerRef.current = window.setTimeout(() => {
       setToast((curr) => (curr === msg ? null : curr));
+      toastTimerRef.current = null;
     }, 2400);
   };
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -206,12 +221,16 @@ export function MultiViewModal({
                 }
               }}
               onInstantReplay={async (secs) => {
+                if (replayBusyRef.current.has(ch.id)) return;
+                replayBusyRef.current.add(ch.id);
                 try {
                   showToast(`Đang cắt nóng ${secs}s cho ${ch.displayName}...`);
                   const rec = await api.createInstantReplayClip(ch.id, secs);
                   showToast(`Đã lưu clip: ${rec.fileName}`);
                 } catch (err) {
                   showToast(formatError(err));
+                } finally {
+                  replayBusyRef.current.delete(ch.id);
                 }
               }}
               onExpand={() => {
@@ -264,6 +283,7 @@ function MultiViewTile({
     )}/index.m3u8`;
 
     let hls: Hls | null = null;
+    let retryTimer: number | null = null;
     if (Hls.isSupported()) {
       hls = new Hls({
         enableWorker: true,
@@ -276,13 +296,23 @@ function MultiViewTile({
         video.play().catch(() => {});
       });
       let mediaRecoveries = 0;
+      let networkRetries = 0;
       hls.on(Hls.Events.ERROR, (_ev, data) => {
         if (!data.fatal || !hls) return;
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-          hls.startLoad();
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetries < 5) {
+          networkRetries += 1;
+          const delayMs = Math.min(8000, 1000 * 2 ** (networkRetries - 1));
+          if (retryTimer !== null) window.clearTimeout(retryTimer);
+          retryTimer = window.setTimeout(() => {
+            retryTimer = null;
+            hls?.startLoad();
+          }, delayMs);
         } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveries < 2) {
           mediaRecoveries += 1;
           hls.recoverMediaError();
+        } else {
+          hls.destroy();
+          hls = null;
         }
       });
     } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
@@ -290,6 +320,10 @@ function MultiViewTile({
       video.play().catch(() => {});
     }
     return () => {
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
       hls?.destroy();
       video.pause();
       video.removeAttribute("src");

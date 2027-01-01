@@ -63,7 +63,11 @@ import type {
   CloudUploadJob,
   EditorAnalysisProgress,
   MergeRecordingsRequest,
+  PendingLocalDelete,
+  QuickMergeQueueSnapshot,
   MergeRecordingsResult,
+  QuickMergeJob,
+  SystemPerfMetrics,
   RcloneAuthStatus,
   SessionBookmark,
   VodDownloadJob,
@@ -74,6 +78,7 @@ import type {
   EditorImageInfo,
   EditorMediaInfo,
   EditorProxyInfo,
+  EditorProxyProgress,
   FolderLayoutPreset,
   NotificationSettings,
   VideoAnalysisResult,
@@ -287,6 +292,34 @@ export const api = {
 
   createEditorPreviewProxy: (filePath: string) =>
     invoke<EditorProxyInfo>("create_editor_preview_proxy", { filePath }),
+
+  cancelEditorPreviewProxy: (filePath: string) =>
+    isBrowserDevPreview()
+      ? Promise.resolve()
+      : invoke<void>("cancel_editor_preview_proxy", { filePath }),
+
+  onEditorProxyProgress: (cb: (progress: EditorProxyProgress) => void) =>
+    isBrowserDevPreview()
+      ? Promise.resolve(() => {})
+      : listen<EditorProxyProgress>("editor-proxy-progress", (e) =>
+          cb(e.payload)
+        ),
+
+  getSystemPerfMetrics: (): Promise<SystemPerfMetrics> =>
+    isBrowserDevPreview()
+      ? Promise.resolve({
+          cpuPercent: 38,
+          gpuPercent: 24,
+          diskPercent: 18,
+          netPercent: 4.2,
+          netRxBps: 5.1 * 1024 * 1024,
+          netTxBps: 420 * 1024,
+          netLinkBps: 1_000_000_000,
+          ramPercent: 54,
+          ramUsedBytes: 6.5 * 1024 * 1024 * 1024,
+          ramTotalBytes: 12 * 1024 * 1024 * 1024,
+        })
+      : invoke<SystemPerfMetrics>("get_system_perf_metrics"),
 
   getEditorVideoEncoders: async () =>
     isBrowserDevPreview()
@@ -960,6 +993,95 @@ export const api = {
             : 0,
         })
       : invoke<MergeRecordingsResult>("merge_recordings_lossless_cmd", { request }),
+
+  startQuickMerge: (request: MergeRecordingsRequest): Promise<QuickMergeJob> =>
+    isBrowserDevPreview()
+      ? Promise.resolve({
+          jobId: `mock-merge-${Date.now()}`,
+          status: "done",
+          percent: 100,
+          statusText: "Đã ghép xong (dev preview)",
+          outputFileName: `${request.outputTitle || "merged_video"}.mp4`,
+          itemCount: request.recordingIds.length,
+          totalDurationSecs: 3600,
+          totalSizeBytes: 1024 * 1024 * 1024,
+          result: {
+            recording: {
+              ...(getMockRecordings()[0]),
+              id: `mock-merged-${Date.now()}`,
+              fileName: `${request.outputTitle || "merged_video"}.mp4`,
+              isEdited: true,
+            },
+            deletedSourceCount: 0,
+          },
+          error: null,
+          createdAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+        })
+      : invoke<QuickMergeJob>("start_quick_merge_cmd", { request }),
+
+  getQuickMergeStatus: (): Promise<QuickMergeJob | null> =>
+    isBrowserDevPreview()
+      ? Promise.resolve(null)
+      : invoke<QuickMergeJob | null>("get_quick_merge_status_cmd"),
+
+  cancelQuickMerge: (jobId: string): Promise<QuickMergeJob | null> =>
+    isBrowserDevPreview()
+      ? Promise.resolve(null)
+      : invoke<QuickMergeJob | null>("cancel_quick_merge_cmd", { jobId }),
+
+  clearQuickMergeStatus: (): Promise<QuickMergeJob | null> =>
+    isBrowserDevPreview()
+      ? Promise.resolve(null)
+      : invoke<QuickMergeJob | null>("clear_quick_merge_status_cmd"),
+
+  onQuickMergeUpdated: (cb: (job: QuickMergeJob | null) => void) =>
+    isBrowserDevPreview()
+      ? Promise.resolve(() => {})
+      : listen<QuickMergeJob | null>("quick-merge-updated", (e) => cb(e.payload)),
+
+  getQuickMergeQueue: (): Promise<QuickMergeQueueSnapshot> =>
+    isBrowserDevPreview()
+      ? Promise.resolve({ activeJob: null, jobs: [], queuedCount: 0, pausedCount: 0 })
+      : invoke<QuickMergeQueueSnapshot>("get_quick_merge_queue_cmd"),
+
+  resumeQuickMergeQueue: (): Promise<QuickMergeQueueSnapshot> =>
+    isBrowserDevPreview()
+      ? Promise.resolve({ activeJob: null, jobs: [], queuedCount: 0, pausedCount: 0 })
+      : invoke<QuickMergeQueueSnapshot>("resume_quick_merge_queue_cmd"),
+
+  onQuickMergeQueueUpdated: (
+    cb: (snap: QuickMergeQueueSnapshot) => void
+  ): Promise<UnlistenFn> =>
+    isBrowserDevPreview()
+      ? Promise.resolve(() => {})
+      : listen<QuickMergeQueueSnapshot>("quick-merge-queue-updated", (e) =>
+          cb(e.payload)
+        ),
+
+  listPendingLocalDeletes: (): Promise<PendingLocalDelete[]> =>
+    isBrowserDevPreview()
+      ? Promise.resolve([])
+      : invoke<PendingLocalDelete[]>("list_pending_local_deletes_cmd"),
+
+  cancelPendingLocalDelete: (id: string): Promise<PendingLocalDelete[]> =>
+    isBrowserDevPreview()
+      ? Promise.resolve([])
+      : invoke<PendingLocalDelete[]>("cancel_pending_local_delete_cmd", { id }),
+
+  cancelAllPendingLocalDeletes: (): Promise<PendingLocalDelete[]> =>
+    isBrowserDevPreview()
+      ? Promise.resolve([])
+      : invoke<PendingLocalDelete[]>("cancel_all_pending_local_deletes_cmd"),
+
+  onPendingLocalDeletesUpdated: (
+    cb: (items: PendingLocalDelete[]) => void
+  ): Promise<UnlistenFn> =>
+    isBrowserDevPreview()
+      ? Promise.resolve(() => {})
+      : listen<PendingLocalDelete[]>("pending-local-deletes-updated", (e) =>
+          cb(e.payload)
+        ),
 
   enqueueVodDownloads: (
     urls: string[],

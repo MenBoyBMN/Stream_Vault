@@ -110,7 +110,7 @@ export function PlatformLoginModal({
   });
 
   const handleComplete = async () => {
-    if (!platform) return;
+    if (!platform || saving) return;
     setSaving(true);
     setError(null);
     try {
@@ -169,9 +169,10 @@ export function PlatformLoginModal({
               </div>
               <button
                 type="button"
+                disabled={saving}
                 onClick={() => void handleCancel()}
                 aria-label="Đóng"
-                className="w-7 h-7 rounded-[8px] flex items-center justify-center text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] hover:bg-[var(--sv-bg-well)] cursor-pointer transition-colors"
+                className="w-7 h-7 rounded-[8px] flex items-center justify-center text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] hover:bg-[var(--sv-bg-well)] cursor-pointer transition-colors disabled:opacity-40"
               >
                 <SvCloseIcon className="w-4 h-4" />
               </button>

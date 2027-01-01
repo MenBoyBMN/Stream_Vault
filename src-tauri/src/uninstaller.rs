@@ -217,9 +217,18 @@ fn parse_uninstall_exe_from_value(raw: &str) -> Option<PathBuf> {
 
 pub fn find_nsis_uninstaller(exe_path: &Path) -> Option<PathBuf> {
     if let Some(parent) = exe_path.parent() {
-        let sibling = parent.join("uninstall.exe");
-        if sibling.is_file() {
-            return Some(sibling);
+        let parent_name = parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_ascii_lowercase())
+            .unwrap_or_default();
+        // Only treat a sibling uninstall.exe as ours if its folder clearly belongs to StreamVault;
+        // otherwise require a matching HKCU Uninstall registry entry with DisplayName == "StreamVault".
+        if parent_name.contains("streamvault") {
+            let sibling = parent.join("uninstall.exe");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
         }
     }
 
@@ -241,29 +250,24 @@ pub fn find_nsis_uninstaller(exe_path: &Path) -> Option<PathBuf> {
             let display_name: String = sub.get_value("DisplayName").unwrap_or_default();
             let install_loc: String = sub.get_value("InstallLocation").unwrap_or_default();
             let name_matches = display_name.trim().eq_ignore_ascii_case("StreamVault");
+            if !name_matches {
+                continue;
+            }
             let loc_matches = !install_loc.trim().is_empty()
                 && exe_dir_key
                     .as_deref()
                     .map(|k| normalize_path_key(Path::new(install_loc.trim())) == k)
                     .unwrap_or(false);
-            if loc_matches {
-                if let Ok(uninst_str) = sub.get_value::<String, _>("UninstallString") {
-                    if let Some(p) = parse_uninstall_exe_from_value(&uninst_str) {
+            if let Ok(uninst_str) = sub.get_value::<String, _>("UninstallString") {
+                if let Some(p) = parse_uninstall_exe_from_value(&uninst_str) {
+                    let uninst_dir_matches = p
+                        .parent()
+                        .map(normalize_path_key)
+                        .zip(exe_dir_key.as_deref())
+                        .map(|(a, b)| a.as_str() == b)
+                        .unwrap_or(false);
+                    if loc_matches || uninst_dir_matches {
                         return Some(p);
-                    }
-                }
-            } else if name_matches {
-                if let Ok(uninst_str) = sub.get_value::<String, _>("UninstallString") {
-                    if let Some(p) = parse_uninstall_exe_from_value(&uninst_str) {
-                        let uninst_dir_matches = p
-                            .parent()
-                            .map(normalize_path_key)
-                            .zip(exe_dir_key.as_deref())
-                            .map(|(a, b)| a.as_str() == b)
-                            .unwrap_or(false);
-                        if uninst_dir_matches {
-                            return Some(p);
-                        }
                     }
                 }
             }
@@ -275,6 +279,7 @@ pub fn find_nsis_uninstaller(exe_path: &Path) -> Option<PathBuf> {
 
 fn collect_app_data_dirs(app_data_dir: &Path) -> (PathBuf, Option<PathBuf>) {
     let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .filter(|base| !base.is_empty())
         .map(|base| PathBuf::from(base).join(APP_IDENTIFIER))
         .filter(|p| normalize_path_key(p) != normalize_path_key(app_data_dir));
     (app_data_dir.to_path_buf(), local_app_data)
@@ -286,10 +291,10 @@ fn collect_shortcut_candidates() -> (Vec<PathBuf>, Option<PathBuf>) {
 
     #[cfg(windows)]
     {
-        if let Some(profile) = std::env::var_os("USERPROFILE") {
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
             files.push(PathBuf::from(profile).join("Desktop").join("StreamVault.lnk"));
         }
-        if let Some(roaming) = std::env::var_os("APPDATA") {
+        if let Some(roaming) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
             let programs = PathBuf::from(roaming)
                 .join("Microsoft")
                 .join("Windows")
@@ -357,7 +362,17 @@ fn collect_video_temp_targets(video_roots: &[PathBuf]) -> (Vec<PathBuf>, Vec<Pat
 }
 
 pub fn escape_ps_single_quoted(value: &str) -> String {
-    value.replace('\'', "''")
+    let mut out = String::with_capacity(value.len() + 8);
+    for ch in value.chars() {
+        // Windows PowerShell 5.1 treats ASCII `'` and Unicode curly/low single quotes as delimiters.
+        if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(ch);
+            out.push(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 pub fn build_cleanup_powershell_script(cfg: &UninstallScriptConfig) -> String {
@@ -524,9 +539,30 @@ if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {{
     )
 }
 
+#[cfg(test)]
 pub fn build_uninstall_preview(
     app_data_dir: &Path,
     save_dir: &str,
+    default_video_dir: Option<&Path>,
+    current_exe_path: &Path,
+    blockers: UninstallActiveBlocker,
+    channel_count: usize,
+) -> (UninstallPreviewReport, UninstallScriptConfig) {
+    build_uninstall_preview_with_extra_roots(
+        app_data_dir,
+        save_dir,
+        &[],
+        default_video_dir,
+        current_exe_path,
+        blockers,
+        channel_count,
+    )
+}
+
+pub fn build_uninstall_preview_with_extra_roots(
+    app_data_dir: &Path,
+    save_dir: &str,
+    extra_temp_roots: &[PathBuf],
     default_video_dir: Option<&Path>,
     current_exe_path: &Path,
     blockers: UninstallActiveBlocker,
@@ -536,7 +572,17 @@ pub fn build_uninstall_preview(
     let install_kind = detect_install_kind(current_exe_path, uninstaller_path.as_deref());
     let (roaming_dir, local_dir_opt) = collect_app_data_dirs(app_data_dir);
     let video_roots = collect_video_roots(save_dir, default_video_dir);
-    let (temp_dirs, temp_files) = collect_video_temp_targets(&video_roots);
+    let mut temp_roots = video_roots.clone();
+    for er in extra_temp_roots {
+        let key = crate::library_sync::normalize_path_key(er);
+        if !temp_roots
+            .iter()
+            .any(|existing| crate::library_sync::normalize_path_key(existing) == key)
+        {
+            temp_roots.push(er.clone());
+        }
+    }
+    let (temp_dirs, temp_files) = collect_video_temp_targets(&temp_roots);
     let (shortcut_candidates, start_menu_dir) = collect_shortcut_candidates();
 
     let mut remove_items: Vec<UninstallItem> = Vec::new();
@@ -838,6 +884,10 @@ mod tests {
         assert_eq!(
             escape_ps_single_quoted(r"C:\Users\O'Brien\StreamVault"),
             r"C:\Users\O''Brien\StreamVault"
+        );
+        assert_eq!(
+            escape_ps_single_quoted("John\u{2019}s \u{2018}Clips\u{201A}\u{201B}"),
+            "John\u{2019}\u{2019}s \u{2018}\u{2018}Clips\u{201A}\u{201A}\u{201B}\u{201B}"
         );
 
         let cfg = UninstallScriptConfig {

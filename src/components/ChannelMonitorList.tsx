@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { Check, FolderPlus, X } from "lucide-react";
 import {
   assignChannelToGroup,
@@ -106,9 +106,16 @@ export function ChannelMonitorList({
     onUpdateGroups((prev) => assignChannelToGroup(prev, channelId, groupId));
   };
 
-  const handleRemoveFromGroup = (channelId: string) => {
-    onUpdateGroups((prev) => assignChannelToGroup(prev, channelId, null));
-  };
+  const handleRemoveFromGroup = useCallback(
+    (channelId: string) => {
+      onUpdateGroups((prev) => assignChannelToGroup(prev, channelId, null));
+    },
+    [onUpdateGroups]
+  );
+
+  const handleDragEndChannel = useCallback(() => {
+    setDraggingChannelId(null);
+  }, []);
 
   const handleUngroupDragOver = (e: DragEvent<HTMLDivElement>) => {
     const hasChannel =
@@ -246,13 +253,19 @@ export function ChannelMonitorList({
                     <div
                       key={ch.id}
                       className="sv-stagger-item"
-                      style={{ "--sv-idx": cIdx } as React.CSSProperties}
+                      style={
+                        {
+                          "--sv-idx": cIdx,
+                          contentVisibility: "auto",
+                          containIntrinsicSize: "auto 120px",
+                        } as React.CSSProperties
+                      }
                     >
                       {renderChannelCard(ch, {
                         inGroup: true,
                         onRemoveFromGroup: handleRemoveFromGroup,
                         onDragStartChannel: setDraggingChannelId,
-                        onDragEndChannel: () => setDraggingChannelId(null),
+                        onDragEndChannel: handleDragEndChannel,
                       })}
                     </div>
                   ))}
@@ -289,12 +302,18 @@ export function ChannelMonitorList({
                 <div
                   key={ch.id}
                   className="sv-stagger-item"
-                  style={{ "--sv-idx": uIdx } as React.CSSProperties}
+                  style={
+                    {
+                      "--sv-idx": uIdx,
+                      contentVisibility: "auto",
+                      containIntrinsicSize: "auto 120px",
+                    } as React.CSSProperties
+                  }
                 >
                   {renderChannelCard(ch, {
                     inGroup: false,
                     onDragStartChannel: setDraggingChannelId,
-                    onDragEndChannel: () => setDraggingChannelId(null),
+                    onDragEndChannel: handleDragEndChannel,
                   })}
                 </div>
               ))}

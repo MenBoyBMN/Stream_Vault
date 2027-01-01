@@ -45,6 +45,7 @@ interface ChannelDetailInspectorProps {
   defaultScreenshotIntervalSecs: number;
   approvalBusy?: boolean;
   inGroup?: boolean;
+  escapeDisabled?: boolean;
   onClose: () => void;
   onWatch: (channel: Channel) => void;
   onStop: (id: string) => void;
@@ -84,6 +85,7 @@ export function ChannelDetailInspector({
   defaultScreenshotIntervalSecs,
   approvalBusy = false,
   inGroup = false,
+  escapeDisabled = false,
   onClose,
   onWatch,
   onStop,
@@ -135,7 +137,10 @@ export function ChannelDetailInspector({
     text: string;
   } | null>(null);
 
-  useEscapeKey(true, onClose);
+  useEscapeKey(!escapeDisabled, onClose);
+
+  const incKey = (channel.titleIncludeKeywords ?? []).join("\0");
+  const excKey = (channel.titleExcludeKeywords ?? []).join("\0");
 
   useEffect(() => {
     setDraftName(channel.displayName);
@@ -149,11 +154,13 @@ export function ChannelDetailInspector({
       channel.autoSplitMaxMbOverride ? String(channel.autoSplitMaxMbOverride) : ""
     );
     setAutomationNotice(null);
+    // Use stable primitive keys so ~180ms state-updated broadcasts with fresh array refs do not wipe drafts.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     channel.id,
     channel.displayName,
-    channel.titleIncludeKeywords,
-    channel.titleExcludeKeywords,
+    incKey,
+    excKey,
     channel.autoSplitMaxMinutesOverride,
     channel.autoSplitMaxMbOverride,
   ]);
@@ -166,17 +173,20 @@ export function ChannelDetailInspector({
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
-    const parseNum = (raw: string) => {
-      const n = Number(raw.trim());
-      return raw.trim() && Number.isFinite(n) && n > 0 ? Math.round(n) : null;
+    const parseClampedInt = (raw: string, max: number) => {
+      const t = raw.trim();
+      if (!t) return null;
+      const n = Number(t);
+      if (!Number.isFinite(n) || n <= 0) return null;
+      return Math.max(1, Math.min(max, Math.floor(n)));
     };
     try {
       await api.updateChannelAutomation(
         channel.id,
         parseKw(incKeywordsDraft),
         parseKw(excKeywordsDraft),
-        parseNum(splitMinsDraft),
-        parseNum(splitMbDraft)
+        parseClampedInt(splitMinsDraft, 1440),
+        parseClampedInt(splitMbDraft, 102400)
       );
       setAutomationNotice({ type: "ok", text: "Đã lưu tự động hóa kênh." });
     } catch (err) {
@@ -225,6 +235,7 @@ export function ChannelDetailInspector({
   const images = (channel.avatarImages ?? []).slice(0, 3);
 
   const commitName = async () => {
+    if (savingName) return;
     const trimmed = draftName.trim();
     if (!trimmed || trimmed === channel.displayName) {
       setDraftName(channel.displayName);

@@ -50,7 +50,6 @@ impl RelayTlsProfile {
 #[derive(Debug, Clone)]
 pub struct HlsRelayEntry {
     pub origin: String,
-    pub base_dir: String,
     pub playlist_url: String,
     pub headers: HashMap<String, String>,
     pub proxy_url: Option<String>,
@@ -196,16 +195,8 @@ impl HlsRelayEntry {
             Some(p) => format!("{}://{}:{}", scheme, host, p),
             None => format!("{}://{}", scheme, host),
         };
-        let path = parsed.path();
-        let dir_path = match path.rfind('/') {
-            Some(idx) => &path[..=idx],
-            None => "/",
-        };
-        let base_dir = format!("{}{}", origin, dir_path);
-
         Some(Self {
             origin,
-            base_dir,
             playlist_url: playlist_url.to_string(),
             headers,
             proxy_url,
@@ -313,6 +304,24 @@ fn is_valid_hls_filename(name: &str) -> bool {
         .is_match(name)
 }
 
+fn resolve_live_session_file(
+    settings: &crate::models::AppSettings,
+    session_id: &str,
+    filename: &str,
+) -> PathBuf {
+    let roots = settings.all_temp_roots();
+    for root in &roots {
+        let candidate = root.join(".tmp_sessions").join(session_id).join(filename);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    PathBuf::from(settings.effective_scratch_dir())
+        .join(".tmp_sessions")
+        .join(session_id)
+        .join(filename)
+}
+
 async fn serve_live_snapshot(
     State(state): State<PreviewServerState>,
     AxumPath(session_id): AxumPath<String>,
@@ -321,15 +330,8 @@ async fn serve_live_snapshot(
         return (StatusCode::BAD_REQUEST, "Invalid session id").into_response();
     }
 
-    let save_dir = {
-        let s = state.settings.read_unpoisoned();
-        s.save_dir.clone()
-    };
-
-    let file_path = PathBuf::from(save_dir)
-        .join(".tmp_sessions")
-        .join(&session_id)
-        .join("live_snapshot.jpg");
+    let settings = state.settings.read_unpoisoned().clone();
+    let file_path = resolve_live_session_file(&settings, &session_id, "live_snapshot.jpg");
 
     let bytes = match read_live_hls_file_with_retry(&file_path).await {
         Ok(b) => b,
@@ -447,15 +449,8 @@ async fn serve_live_hls(
         return (StatusCode::BAD_REQUEST, "Invalid segment path").into_response();
     }
 
-    let save_dir = {
-        let s = state.settings.read_unpoisoned();
-        s.save_dir.clone()
-    };
-
-    let file_path = PathBuf::from(save_dir)
-        .join(".tmp_sessions")
-        .join(&session_id)
-        .join(&filename);
+    let settings = state.settings.read_unpoisoned().clone();
+    let file_path = resolve_live_session_file(&settings, &session_id, &filename);
 
     if filename != "index.m3u8" {
         if !tokio::fs::try_exists(&file_path).await.unwrap_or(false) {
@@ -463,12 +458,14 @@ async fn serve_live_hls(
         }
         return match ServeFile::new(file_path).oneshot(req).await {
             Ok(mut res) => {
-                res.headers_mut()
-                    .insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp2t"));
-                res.headers_mut().insert(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("public, max-age=3600"),
-                );
+                if res.status().is_success() || res.status() == StatusCode::PARTIAL_CONTENT {
+                    res.headers_mut()
+                        .insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp2t"));
+                    res.headers_mut().insert(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("public, max-age=3600"),
+                    );
+                }
                 res.into_response()
             }
             Err(_) => (StatusCode::NOT_FOUND, "Not found").into_response(),
@@ -565,14 +562,16 @@ async fn serve_video_file(path: PathBuf, req: Request) -> Response {
     let explicit_ct = guess_video_content_type(&path);
     match ServeFile::new(path).oneshot(req).await {
         Ok(mut res) => {
-            if let Some(ct) = explicit_ct {
-                res.headers_mut()
-                    .insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+            if res.status().is_success() || res.status() == StatusCode::PARTIAL_CONTENT {
+                if let Some(ct) = explicit_ct {
+                    res.headers_mut()
+                        .insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+                }
+                res.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, max-age=3600"),
+                );
             }
-            res.headers_mut().insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, max-age=3600"),
-            );
             res.into_response()
         }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to serve file").into_response(),
@@ -649,14 +648,16 @@ async fn serve_editor_analysis_asset(
 
     match ServeFile::new(path).oneshot(req).await {
         Ok(mut res) => {
-            res.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("image/jpeg"),
-            );
-            res.headers_mut().insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=86400"),
-            );
+            if res.status().is_success() || res.status() == StatusCode::PARTIAL_CONTENT {
+                res.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("image/jpeg"),
+                );
+                res.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=86400"),
+                );
+            }
             res.into_response()
         }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to serve sprite").into_response(),
@@ -694,10 +695,12 @@ async fn serve_channel_image(
 
     match ServeFile::new(path).oneshot(req).await {
         Ok(mut res) => {
-            res.headers_mut().insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=86400"),
-            );
+            if res.status().is_success() || res.status() == StatusCode::PARTIAL_CONTENT {
+                res.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=86400"),
+                );
+            }
             res.into_response()
         }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to serve image").into_response(),
@@ -876,10 +879,12 @@ async fn serve_recording_thumbnail(
 
     match ServeFile::new(thumb_path).oneshot(req).await {
         Ok(mut res) => {
-            res.headers_mut().insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=86400"),
-            );
+            if res.status().is_success() || res.status() == StatusCode::PARTIAL_CONTENT {
+                res.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=86400"),
+                );
+            }
             res.into_response()
         }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to serve thumbnail").into_response(),
@@ -1111,10 +1116,39 @@ fn is_same_registrable_site(origin_url: &reqwest::Url, target_url: &reqwest::Url
     let (Some(oh), Some(th)) = (origin_url.host_str(), target_url.host_str()) else {
         return false;
     };
-    let ol = oh.to_ascii_lowercase();
-    let tl = th.to_ascii_lowercase();
+    let ol = oh.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
+    let tl = th.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
     if ol == tl {
         return true;
+    }
+    // Never treat two different IP literals as same-site (e.g. 1.2.3.4 vs 9.8.3.4).
+    if ol.parse::<std::net::IpAddr>().is_ok() || tl.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    // Never share cookies/auth headers across unrelated tenants on shared CDN/cloud domains.
+    const SHARED_MULTI_TENANT_SUFFIXES: &[&str] = &[
+        "cloudfront.net",
+        "akamaized.net",
+        "amazonaws.com",
+        "workers.dev",
+        "googleapis.com",
+        "fastly.net",
+        "azureedge.net",
+        "edgesuite.net",
+        "b-cdn.net",
+        "r2.dev",
+        "pages.dev",
+        "vercel.app",
+        "netlify.app",
+    ];
+    for shared in SHARED_MULTI_TENANT_SUFFIXES {
+        if ol == *shared
+            || tl == *shared
+            || ol.ends_with(&format!(".{}", shared))
+            || tl.ends_with(&format!(".{}", shared))
+        {
+            return false;
+        }
     }
     const MULTI_LABEL_SUFFIXES: &[&str] = &[
         "co.uk", "org.uk", "gov.uk", "ac.uk", "com.vn", "net.vn", "org.vn", "edu.vn", "gov.vn",
@@ -1734,59 +1768,6 @@ async fn serve_hls_relay_encoded_with_hint(
     forward_relay_upstream_url(state, token, upstream_url, &file_hint, Some(&incoming_headers)).await
 }
 
-async fn serve_hls_relay_asset(
-    state: PreviewServerState,
-    token: String,
-    rel_path: String,
-    incoming_headers: axum::http::HeaderMap,
-    uri: Uri,
-    is_root: bool,
-) -> Response {
-    if !is_valid_session_id(&token) {
-        return (StatusCode::BAD_REQUEST, "Invalid relay token").into_response();
-    }
-    if !is_safe_relay_rel_path(&rel_path) {
-        return (StatusCode::BAD_REQUEST, "Invalid relay asset path").into_response();
-    }
-    let entry_opt = {
-        let map = state.hls_relays.read_unpoisoned();
-        map.get(&token).cloned()
-    };
-    let Some(entry) = entry_opt else {
-        return (StatusCode::NOT_FOUND, "Relay not found").into_response();
-    };
-
-    let base = if is_root {
-        format!("{}/{}", entry.origin, rel_path.trim_start_matches('/'))
-    } else {
-        format!("{}{}", entry.base_dir, rel_path.trim_start_matches('/'))
-    };
-    let upstream_url = match uri.query() {
-        Some(q) if !q.is_empty() => format!("{}?{}", base, q),
-        _ => base,
-    };
-
-    forward_relay_upstream_url(state, token, upstream_url, &rel_path, Some(&incoming_headers)).await
-}
-
-async fn serve_hls_relay_root(
-    State(state): State<PreviewServerState>,
-    AxumPath((token, rel_path)): AxumPath<(String, String)>,
-    incoming_headers: axum::http::HeaderMap,
-    uri: Uri,
-) -> Response {
-    serve_hls_relay_asset(state, token, rel_path, incoming_headers, uri, true).await
-}
-
-async fn serve_hls_relay_rel(
-    State(state): State<PreviewServerState>,
-    AxumPath((token, rel_path)): AxumPath<(String, String)>,
-    incoming_headers: axum::http::HeaderMap,
-    uri: Uri,
-) -> Response {
-    serve_hls_relay_asset(state, token, rel_path, incoming_headers, uri, false).await
-}
-
 fn xml_unescape_attr(raw: &str) -> String {
     raw.replace("&amp;", "&")
         .replace("&lt;", "<")
@@ -2069,10 +2050,10 @@ fn parse_dash_adaptation_blocks(mpd_xml: &str) -> (Vec<(usize, usize)>, Vec<Dash
     (ranges, blocks)
 }
 
-fn select_best_dash_video_rep<'a>(
-    blocks: &'a [DashAdaptationBlock],
+fn select_best_dash_video_rep(
+    blocks: &[DashAdaptationBlock],
     max_height: u32,
-) -> Option<&'a DashRepInfo> {
+) -> Option<&DashRepInfo> {
     let videos: Vec<&DashRepInfo> = blocks
         .iter()
         .flat_map(|b| b.reps.iter())
@@ -2461,14 +2442,22 @@ async fn serve_dash_relay_segment(
 }
 
 pub fn build_router(state: PreviewServerState) -> Router {
+    #[cfg(debug_assertions)]
+    let allowed_origins = vec![
+        HeaderValue::from_static("http://tauri.localhost"),
+        HeaderValue::from_static("https://tauri.localhost"),
+        HeaderValue::from_static("tauri://localhost"),
+        HeaderValue::from_static("http://localhost:1420"),
+        HeaderValue::from_static("http://127.0.0.1:1420"),
+    ];
+    #[cfg(not(debug_assertions))]
+    let allowed_origins = vec![
+        HeaderValue::from_static("http://tauri.localhost"),
+        HeaderValue::from_static("https://tauri.localhost"),
+        HeaderValue::from_static("tauri://localhost"),
+    ];
     let cors = CorsLayer::new()
-        .allow_origin(AllowOrigin::list([
-            HeaderValue::from_static("http://tauri.localhost"),
-            HeaderValue::from_static("https://tauri.localhost"),
-            HeaderValue::from_static("tauri://localhost"),
-            HeaderValue::from_static("http://localhost:1420"),
-            HeaderValue::from_static("http://127.0.0.1:1420"),
-        ]))
+        .allow_origin(AllowOrigin::list(allowed_origins))
         .allow_methods([Method::GET, Method::HEAD, Method::OPTIONS])
         .allow_headers([header::RANGE, header::CONTENT_TYPE, header::ACCEPT]);
 
@@ -2479,8 +2468,6 @@ pub fn build_router(state: PreviewServerState) -> Router {
             "/hls-relay/{token}/u/{encoded_url}/{file_hint}",
             get(serve_hls_relay_encoded_hint),
         )
-        .route("/hls-relay/{token}/root/{*rel_path}", get(serve_hls_relay_root))
-        .route("/hls-relay/{token}/rel/{*rel_path}", get(serve_hls_relay_rel))
         .route(
             "/dash-relay/{token}/manifest.mpd",
             get(serve_dash_relay_manifest),
@@ -2549,6 +2536,31 @@ mod tests {
         assert!(is_valid_hls_filename("seg_00001.ts"));
         assert!(!is_valid_hls_filename("../index.m3u8"));
         assert!(!is_valid_hls_filename("secret.txt"));
+    }
+
+    #[test]
+    fn same_registrable_site_rejects_distinct_ips_and_shared_cdns() {
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        assert!(is_same_registrable_site(
+            &u("https://a.example.com/1"),
+            &u("https://b.example.com/2")
+        ));
+        assert!(is_same_registrable_site(
+            &u("http://1.2.3.4/a"),
+            &u("http://1.2.3.4/b")
+        ));
+        assert!(!is_same_registrable_site(
+            &u("http://1.2.3.4/a"),
+            &u("http://9.8.3.4/b")
+        ));
+        assert!(!is_same_registrable_site(
+            &u("https://d1.cloudfront.net/a"),
+            &u("https://d2.cloudfront.net/b")
+        ));
+        assert!(!is_same_registrable_site(
+            &u("https://tenant1.akamaized.net/a"),
+            &u("https://tenant2.akamaized.net/b")
+        ));
     }
 
     #[test]

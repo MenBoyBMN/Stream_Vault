@@ -16,7 +16,7 @@ pub fn select_replay_segments(
         return Vec::new();
     }
     let seg_dur = seg_duration_secs.max(1);
-    let needed = ((window_secs.max(1) + seg_dur - 1) / seg_dur + 1) as usize;
+    let needed = (window_secs.max(1).div_ceil(seg_dur) + 1) as usize;
     let start = segments.len().saturating_sub(needed);
     segments[start..].iter().map(|(_, p)| p.clone()).collect()
 }
@@ -44,6 +44,10 @@ pub fn collect_closed_ts_segments(session_dir: &Path) -> Vec<(u64, PathBuf)> {
         }
     }
     out.sort_by_key(|(n, _)| *n);
+    // Drop the newest segment when >1 exist so we never read/remux a segment FFmpeg is still writing.
+    if out.len() > 1 {
+        out.pop();
+    }
     out
 }
 
@@ -155,24 +159,36 @@ pub async fn create_instant_replay_clip(
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .collect();
     let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
-    let file_name = format!(
-        "{}_{}_replay{}s.mp4",
+    let stem_base = format!(
+        "{}_{}_replay{}s",
         if safe_slug.is_empty() { "clip" } else { &safe_slug },
         stamp,
         clamped_secs
     );
-    let out_path = clips_dir.join(&file_name);
+    let mut file_name = format!("{}.mp4", stem_base);
+    let mut out_path = clips_dir.join(&file_name);
+    if out_path.exists() {
+        file_name = format!("{}_{}.mp4", stem_base, &Uuid::new_v4().simple().to_string()[..6]);
+        out_path = clips_dir.join(&file_name);
+    }
     let mkv_fallback = out_path.with_extension("mkv");
     let mut write_guard = crate::library_sync::ActiveWriteGuard::new(
         Arc::clone(&core.active_write_paths),
         &[&out_path, &mkv_fallback],
     );
 
-    // Stage picked segments via hard-link/copy into an isolated temp dir so Auto-Split cannot
-    // delete them mid-remux, then reuse the full A/V-safe recorder finalize pipeline.
-    let staging_dir = PathBuf::from(&settings.save_dir)
-        .join(".tmp_sessions")
-        .join(format!("replay_{}", Uuid::new_v4()));
+    // Stage picked segments via hard-link/copy into an isolated temp dir registered in
+    // `finalizing_sessions` so recovery/cleaner cannot touch it mid-remux.
+    let replay_sid = format!("replay_{}", Uuid::new_v4());
+    core.finalizing_sessions.lock().await.insert(replay_sid.clone());
+    let staging_dir = session_dir
+        .parent()
+        .map(|p| p.join(&replay_sid))
+        .unwrap_or_else(|| {
+            PathBuf::from(settings.effective_scratch_dir())
+                .join(".tmp_sessions")
+                .join(&replay_sid)
+        });
     let staging_clone = staging_dir.clone();
     let picked_clone = picked.clone();
     let staged_ok = tokio::task::spawn_blocking(move || -> Result<usize, String> {
@@ -184,20 +200,31 @@ pub async fn create_instant_replay_clip(
                 continue;
             };
             let dst = staging_clone.join(fname);
-            if std::fs::hard_link(&src, &dst).is_err() {
-                if std::fs::copy(&src, &dst).is_err() {
-                    continue;
-                }
+            if std::fs::hard_link(&src, &dst).is_err() && std::fs::copy(&src, &dst).is_err() {
+                continue;
             }
             count += 1;
         }
         Ok(count)
     })
     .await
-    .map_err(|e| format!("Lỗi tác vụ chuẩn bị replay: {}", e))??;
+    .map_err(|e| format!("Lỗi tác vụ chuẩn bị replay: {}", e));
+
+    let staged_ok = match staged_ok {
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => {
+            core.finalizing_sessions.lock().await.remove(&replay_sid);
+            return Err(e);
+        }
+        Err(e) => {
+            core.finalizing_sessions.lock().await.remove(&replay_sid);
+            return Err(e);
+        }
+    };
 
     if staged_ok == 0 {
         let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+        core.finalizing_sessions.lock().await.remove(&replay_sid);
         return Err("Không thể đọc phân đoạn nào để cắt nóng (Auto-Split có thể vừa xoay vòng).".to_string());
     }
 
@@ -212,54 +239,56 @@ pub async fn create_instant_replay_clip(
     )
     .await;
     let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+    core.finalizing_sessions.lock().await.remove(&replay_sid);
 
     let items = finalize_res
         .map_err(|_| "Quá thời gian đóng gói clip Instant Replay (90s).".to_string())??;
-    let Some(finalized) = items.into_iter().next() else {
+    if items.is_empty() {
         return Err("Cắt nóng thất bại: không tạo được clip video hợp lệ.".to_string());
-    };
-    let final_path = finalized.path;
-    let final_file_name = final_path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or(file_name);
-    let file_size_bytes = finalized.file_size_bytes;
-    let duration_secs = finalized.duration_secs.max(1);
-    let actual_res = (finalized.height > 0)
-        .then(|| format!("{}p", finalized.height))
-        .or(res_label);
-    let now_str = Utc::now().to_rfc3339();
-    let entry = RecordingEntry {
-        id: Uuid::new_v4().to_string(),
-        channel_id: channel_id.to_string(),
-        channel_name: ch_name.clone(),
-        platform,
-        streamer_slug: slug,
-        file_path: final_path.to_string_lossy().to_string(),
-        file_name: final_file_name.clone(),
-        part_number: 1,
-        duration_secs,
-        file_size_bytes,
-        resolution: actual_res,
-        started_at: now_str.clone(),
-        ended_at: now_str,
-        is_edited: true,
-        is_external: false,
-        is_pinned: false,
-        stream_title: Some(format!("Instant Replay {}s", clamped_secs)),
-        peak_viewers: None,
-        cloud_synced_at: None,
-        cloud_remote_path: None,
-    };
+    }
 
-    core.db.insert_recording(&entry)?;
-    {
+    let now_str = Utc::now().to_rfc3339();
+    let mut created_entries: Vec<RecordingEntry> = Vec::with_capacity(items.len());
+    for (idx, finalized) in items.into_iter().enumerate() {
+        let final_path = finalized.path;
+        let final_file_name = final_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| file_name.clone());
+        let file_size_bytes = finalized.file_size_bytes;
+        let duration_secs = finalized.duration_secs.max(1);
+        let actual_res = (finalized.height > 0)
+            .then(|| format!("{}p", finalized.height))
+            .or_else(|| res_label.clone());
+        let entry = RecordingEntry {
+            id: Uuid::new_v4().to_string(),
+            channel_id: channel_id.to_string(),
+            channel_name: ch_name.clone(),
+            platform,
+            streamer_slug: slug.clone(),
+            file_path: final_path.to_string_lossy().to_string(),
+            file_name: final_file_name,
+            part_number: (idx + 1) as u32,
+            duration_secs,
+            file_size_bytes,
+            resolution: actual_res,
+            started_at: now_str.clone(),
+            ended_at: now_str.clone(),
+            is_edited: true,
+            is_external: false,
+            is_pinned: false,
+            stream_title: Some(format!("Instant Replay {}s", clamped_secs)),
+            peak_viewers: None,
+            cloud_synced_at: None,
+            cloud_remote_path: None,
+        };
+        core.db.insert_recording(&entry)?;
         let app_data_dir = core.app_data_dir.clone();
         let ff = ffmpeg.clone();
         let sem = Arc::clone(&core.thumb_semaphore);
         let locks = Arc::clone(&core.thumb_locks);
         let rid = entry.id.clone();
-        let vp = final_path.clone();
+        let vp = final_path;
         let dur = entry.duration_secs;
         tokio::spawn(async move {
             let _ = crate::preview_server::ensure_recording_thumbnail(
@@ -273,15 +302,20 @@ pub async fn create_instant_replay_clip(
             )
             .await;
         });
+        created_entries.push(entry);
     }
 
     drop(write_guard);
     core.emit_recordings(app);
-    crate::cloud_sync::maybe_trigger_post_recording_pipeline(
-        Arc::clone(core),
-        app.clone(),
-        entry.clone(),
-    );
+    for rec in &created_entries {
+        crate::cloud_sync::maybe_trigger_post_recording_pipeline(
+            Arc::clone(core),
+            app.clone(),
+            rec.clone(),
+        );
+    }
+    let entry = created_entries.remove(0);
+    let final_file_name = entry.file_name.clone();
 
     crate::activity_log::record(
         crate::activity_log::ActivityLogInput::new(

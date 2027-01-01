@@ -229,12 +229,17 @@ export function ActivityLogView({
     }
   }, []);
 
+  const loadLogsSeqRef = useRef(0);
+
   const loadLogs = useCallback(
     async (queryOverride?: ActivityLogQuery) => {
+      const seq = loadLogsSeqRef.current + 1;
+      loadLogsSeqRef.current = seq;
       setLoading(true);
       setErrorBanner(null);
       try {
         const page = await api.queryActivityLogs(queryOverride ?? currentQuery);
+        if (loadLogsSeqRef.current !== seq) return;
         setEntries(page.entries);
         setTotalMatched(page.totalMatched);
         setHasMore(page.hasMore);
@@ -245,9 +250,12 @@ export function ActivityLogView({
           return page.entries[0]?.id ?? null;
         });
       } catch (err) {
+        if (loadLogsSeqRef.current !== seq) return;
         setErrorBanner(formatError(err));
       } finally {
-        setLoading(false);
+        if (loadLogsSeqRef.current === seq) {
+          setLoading(false);
+        }
       }
     },
     [currentQuery]
@@ -312,9 +320,11 @@ export function ActivityLogView({
         const existingIds = new Set(prev.map((e) => e.id));
         const unique = incomingDesc.filter((e) => !existingIds.has(e.id));
         if (unique.length === 0) return prev;
-        return [...unique, ...prev].slice(0, 500);
+        setTotalMatched((tm) => tm + unique.length);
+        // Only cap to 500 when not already expanded with older paginated history.
+        const combined = [...unique, ...prev];
+        return prev.length <= 500 ? combined.slice(0, 500) : combined;
       });
-      setTotalMatched((prev) => prev + matching.length);
     });
 
     return () => {
@@ -524,6 +534,21 @@ export function ActivityLogView({
             if (!ch) {
               throw new Error("Kênh này không còn trong danh sách theo dõi.");
             }
+            const noStreamlink = [
+              "tiktok",
+              "facebook",
+              "directStream",
+              "myFreeCams",
+              "sinParty",
+            ];
+            if (
+              ch.engineOverride !== "streamlink" &&
+              noStreamlink.includes(ch.platform)
+            ) {
+              throw new Error(
+                `Nền tảng ${ch.platform} không hỗ trợ Streamlink — tiếp tục dùng yt-dlp.`
+              );
+            }
             const nextEngine =
               ch.engineOverride === "streamlink" ? "ytDlp" : "streamlink";
             await api.updateChannel(
@@ -544,7 +569,8 @@ export function ActivityLogView({
               onOpenSettings?.("network");
               return;
             }
-            const nextSecs = Math.min(300, (settings.pollIntervalSecs || 45) + 15);
+            const curPoll = settings.pollIntervalSecs || 45;
+            const nextSecs = Math.min(3600, Math.max(curPoll, curPoll + 15));
             const updated = await api.updateSettings({
               ...settings,
               pollIntervalSecs: nextSecs,

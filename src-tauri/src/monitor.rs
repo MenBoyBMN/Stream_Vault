@@ -55,6 +55,153 @@ pub struct PendingApprovalEntry {
     pub last_verified_at: DateTime<Utc>,
 }
 
+pub struct DynamicConcurrencyGate {
+    limit: std::sync::atomic::AtomicUsize,
+    active_count: std::sync::atomic::AtomicUsize,
+    active: std::sync::Mutex<usize>,
+    notify: Notify,
+}
+
+pub struct DynamicConcurrencyPermit<'a> {
+    gate: &'a DynamicConcurrencyGate,
+}
+
+impl Drop for DynamicConcurrencyPermit<'_> {
+    fn drop(&mut self) {
+        {
+            let mut active = self.gate.active.lock().unwrap_or_else(|e| e.into_inner());
+            *active = active.saturating_sub(1);
+            self.gate
+                .active_count
+                .store(*active, std::sync::atomic::Ordering::Release);
+        }
+        self.gate.notify.notify_one();
+    }
+}
+
+impl DynamicConcurrencyGate {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit: std::sync::atomic::AtomicUsize::new(limit.max(1)),
+            active_count: std::sync::atomic::AtomicUsize::new(0),
+            active: std::sync::Mutex::new(0),
+            notify: Notify::new(),
+        }
+    }
+
+    pub fn set_limit(&self, new_limit: usize) {
+        self.limit
+            .store(new_limit.max(1), std::sync::atomic::Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub fn available_permits(&self) -> usize {
+        let lim = self.limit.load(std::sync::atomic::Ordering::Acquire);
+        let act = self.active_count.load(std::sync::atomic::Ordering::Acquire);
+        lim.saturating_sub(act)
+    }
+
+    pub async fn acquire(&self) -> DynamicConcurrencyPermit<'_> {
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+                let lim = self.limit.load(std::sync::atomic::Ordering::Acquire);
+                if *active < lim {
+                    *active += 1;
+                    self.active_count
+                        .store(*active, std::sync::atomic::Ordering::Release);
+                    return DynamicConcurrencyPermit { gate: self };
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+const SCRATCH_CRITICAL_FREE_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
+
+pub(crate) fn compute_staggered_split_secs(session_id: &str, max_mins: u64) -> u64 {
+    if max_mins == 0 {
+        return 0;
+    }
+    let base = max_mins.saturating_mul(60);
+    if max_mins < 20 {
+        return base;
+    }
+    let mut hash: u64 = 14695981039346656037;
+    for b in session_id.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    let max_jitter = (base / 10).min(300) as i64; // ±10%, capped at ±5 minutes
+    if max_jitter <= 0 {
+        return base;
+    }
+    let span = (max_jitter as u64).saturating_mul(2).saturating_add(1);
+    let offset = (hash % span) as i64 - max_jitter;
+    (base as i64 + offset).max(60) as u64
+}
+
+async fn resolve_new_session_temp_root(settings: &AppSettings) -> (PathBuf, bool) {
+    if !settings.has_distinct_scratch_dir() {
+        return (PathBuf::from(&settings.save_dir), false);
+    }
+    let scratch_str = settings.effective_scratch_dir().to_string();
+    let (mut free_bytes, total_bytes) = query_disk_space_async(&scratch_str).await;
+    if total_bytes > 0 && free_bytes < SCRATCH_CRITICAL_FREE_BYTES {
+        let scratch_prune = scratch_str.clone();
+        let freed = tokio::task::spawn_blocking(move || {
+            crate::editor::prune_proxy_cache_lru(&scratch_prune, 0, &[])
+        })
+        .await
+        .unwrap_or(0);
+        if freed > 0 {
+            crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+                crate::activity_log::LogLevel::Info,
+                crate::activity_log::LogCategory::Library,
+                "scratch_proxy_prune",
+                format!(
+                    "SSD tạm sắp đầy — đã tự động dọn {:.1} MB cache Proxy để mở phiên ghi mới",
+                    freed as f64 / (1024.0 * 1024.0)
+                ),
+            ));
+        }
+        let (recheck_free, _) = query_disk_space_async(&scratch_str).await;
+        free_bytes = recheck_free;
+    }
+    if total_bytes > 0 && free_bytes < SCRATCH_CRITICAL_FREE_BYTES {
+        crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+            crate::activity_log::LogLevel::Warn,
+            crate::activity_log::LogCategory::Library,
+            "scratch_spillover_hdd",
+            format!(
+                "SSD tạm còn trống {:.1} GB (< 8 GB) — tạm thời chuyển phiên ghi mới về HDD để không rớt hình",
+                free_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            ),
+        ));
+        return (PathBuf::from(&settings.save_dir), true);
+    }
+    let tmp_sessions_dir = PathBuf::from(&scratch_str).join(".tmp_sessions");
+    if let Err(e) = tokio::fs::create_dir_all(&tmp_sessions_dir).await {
+        crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+            crate::activity_log::LogLevel::Warn,
+            crate::activity_log::LogCategory::Library,
+            "scratch_spillover_hdd",
+            format!(
+                "Không thể tạo thư mục tạm trên SSD ({}) — tạm thời ghi về HDD: {}",
+                scratch_str, e
+            ),
+        ));
+        return (PathBuf::from(&settings.save_dir), true);
+    }
+    (PathBuf::from(&scratch_str), false)
+}
+
+type AnalysisCancelMap =
+    Arc<Mutex<HashMap<String, (String, tokio::sync::watch::Sender<bool>)>>>;
+type PendingPostFinalizeMap = Arc<Mutex<HashMap<String, (ChannelStatus, Option<String>)>>>;
+
 pub struct AppCore {
     pub db: Arc<Database>,
     pub app_data_dir: PathBuf,
@@ -65,6 +212,8 @@ pub struct AppCore {
     pub starting_session_ids: Arc<Mutex<HashSet<String>>>,
     pub polling_in_flight: Arc<Mutex<HashSet<String>>>,
     pub is_shutting_down: Arc<std::sync::atomic::AtomicBool>,
+    pub shutdown_started: Arc<std::sync::atomic::AtomicBool>,
+    pub boss_key_hidden: Arc<std::sync::atomic::AtomicBool>,
     pub recovery_done: Arc<Notify>,
     pub recovery_completed: Arc<std::sync::atomic::AtomicBool>,
     pub pending_approvals: Arc<Mutex<HashMap<String, PendingApprovalEntry>>>,
@@ -77,6 +226,7 @@ pub struct AppCore {
     pub preview_port: u16,
     pub engine_status: Arc<RwLock<EngineStatus>>,
     pub wake_notify: Arc<Notify>,
+    pub notif_wake_notify: Arc<Notify>,
     pub state_dirty: Arc<std::sync::atomic::AtomicBool>,
     pub state_emit_notify: Arc<Notify>,
     pub save_dir_bytes_cache: Arc<Mutex<Option<(std::time::Instant, u64)>>>,
@@ -84,7 +234,10 @@ pub struct AppCore {
     pub editor_export_queue: Arc<crate::editor::EditorExportQueue>,
     pub cloud_upload_queue: Arc<crate::cloud_sync::CloudUploadQueue>,
     pub vod_download_queue: Arc<crate::vod_tools::VodDownloadQueue>,
-    pub editor_analysis_cancels: Arc<Mutex<HashMap<String, (String, tokio::sync::watch::Sender<bool>)>>>,
+    pub quick_merge_manager: Arc<crate::vod_tools::QuickMergeManager>,
+    pub pending_local_deletes: Arc<crate::cloud_sync::PendingLocalDeleteStore>,
+    pub system_perf_sampler: Arc<std::sync::Mutex<crate::system_perf::SystemPerfSampler>>,
+    pub editor_analysis_cancels: AnalysisCancelMap,
     pub editor_analysis_semaphore: Arc<Semaphore>,
     pub thumb_semaphore: Arc<Semaphore>,
     pub thumb_locks: ThumbLockMap,
@@ -95,9 +248,9 @@ pub struct AppCore {
     pub consecutive_record_failures: Arc<Mutex<HashMap<String, u32>>>,
     pub library_sync_lock: Arc<Mutex<()>>,
     pub recovery_lock: Arc<Mutex<()>>,
-    pub finalize_semaphore: Arc<Semaphore>,
+    pub finalize_gate: Arc<DynamicConcurrencyGate>,
     pub finalizing_sessions: Arc<Mutex<HashSet<String>>>,
-    pub pending_post_finalize_status: Arc<Mutex<HashMap<String, (ChannelStatus, Option<String>)>>>,
+    pub pending_post_finalize_status: PendingPostFinalizeMap,
     pub relay_verify_in_flight: Arc<Mutex<HashSet<String>>>,
     pub channels_needing_cookies: Arc<Mutex<HashSet<String>>>,
     pub tool_update_lock: Arc<Mutex<()>>,
@@ -712,6 +865,30 @@ impl AppCore {
         let active_write_paths = self.active_write_paths.read_unpoisoned().clone();
         let export_locked_paths = self.editor_export_queue.active_source_path_keys().await;
         let upload_locked_paths = self.cloud_upload_queue.active_upload_path_keys().await;
+        let merge_ids = self.quick_merge_manager.active_source_recording_ids().await;
+        let quick_merge_locked_paths: HashSet<String> = if merge_ids.is_empty() {
+            HashSet::new()
+        } else {
+            let db = Arc::clone(&self.db);
+            tokio::task::spawn_blocking(move || {
+                db.list_recordings()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|r| merge_ids.contains(&r.id))
+                    .map(|r| crate::library_sync::normalize_path_key(std::path::Path::new(&r.file_path)))
+                    .filter(|k| !k.is_empty())
+                    .collect()
+            })
+            .await
+            .unwrap_or_default()
+        };
+        let editor_open_paths: HashSet<String> = self
+            .editor_media
+            .read_unpoisoned()
+            .values()
+            .map(|p| crate::library_sync::normalize_path_key(p))
+            .filter(|k| !k.is_empty())
+            .collect();
         let starred_channel_ids: HashSet<String> = {
             let map = self.channels.read_unpoisoned();
             map.values()
@@ -726,6 +903,8 @@ impl AppCore {
             active_write_paths,
             export_locked_paths,
             upload_locked_paths,
+            quick_merge_locked_paths,
+            editor_open_paths,
             starred_channel_ids,
         )
     }
@@ -794,6 +973,8 @@ impl AppCore {
                             duration_secs: None,
                             file_size_bytes: Some(res.freed_bytes),
                             snapshot_path: None,
+                            snapshot_fallback_path: None,
+                            snapshot_wait_secs: 0,
                             actions: NotificationActionMode::None,
                         },
                     );
@@ -902,8 +1083,18 @@ impl AppCore {
                 .cloned()
                 .ok_or_else(|| "Không tìm thấy kênh.".to_string())?
         };
-        if matches!(ch.status, ChannelStatus::Recording | ChannelStatus::Finalizing) {
+        if matches!(
+            ch.status,
+            ChannelStatus::Recording | ChannelStatus::Finalizing | ChannelStatus::GraceWait
+        ) {
             return Ok(());
+        }
+        if ch.status == ChannelStatus::PausedByUser {
+            self.update_channel_state(id, |c| {
+                c.status = ChannelStatus::Checking;
+                c.status_detail = Some("Đang kiểm tra để ghi lại...".to_string());
+            });
+            self.emit_state(app);
         }
         {
             let mut ds = self.declined_offline_streak.lock().await;
@@ -959,8 +1150,11 @@ impl AppCore {
             .max_height();
         let effective_proxy = resolve_effective_proxy(&settings, ch.platform);
 
-        let probe = self
-            .probe_channel_with_smart_cookies(
+        let probe = {
+            let Ok(_priority_permit) = self.priority_probe_semaphore.acquire().await else {
+                return Err("Hệ thống đang dừng.".to_string());
+            };
+            self.probe_channel_with_smart_cookies(
                 app,
                 ytdlp_path.as_deref(),
                 streamlink_path.as_deref(),
@@ -970,7 +1164,8 @@ impl AppCore {
                 effective_proxy.as_deref(),
                 settings.force_ipv4,
             )
-            .await;
+            .await
+        };
         let probe = if ch.platform == Platform::Stripchat
             && matches!(probe, ProbeResult::AwayOrPrivate(_))
         {
@@ -1342,7 +1537,9 @@ impl AppCore {
                                             resolution: None,
                                             duration_secs: None,
                                             file_size_bytes: None,
-                                            snapshot_path: None,
+                                            snapshot_path: self.resolve_channel_avatar_path(&channel.id),
+                                            snapshot_fallback_path: None,
+                                            snapshot_wait_secs: 0,
                                             actions: NotificationActionMode::None,
                                         },
                                     );
@@ -1354,30 +1551,35 @@ impl AppCore {
                     last_login_err = Some(msg);
                 }
                 other => {
-                    {
-                        let mut cache = self.channels_needing_cookies.lock().await;
-                        cache.insert(channel.id.clone());
-                    }
-                    if cand.kind == CookieSourceKind::InAppSession {
-                        let mut updated_to_save: Option<AppSettings> = None;
+                    // Only cache cookie necessity and reset auth-session health on an actual Live hit;
+                    // Offline/Error must not permanently stick cookie probing or clear Expired warnings.
+                    if matches!(other, ProbeResult::Live(_)) {
                         {
-                            let mut lock = self.settings.write_unpoisoned();
-                            if let Some(sess) = lock.platform_auth_sessions.get_mut(&channel.platform)
+                            let mut cache = self.channels_needing_cookies.lock().await;
+                            cache.insert(channel.id.clone());
+                        }
+                        if cand.kind == CookieSourceKind::InAppSession {
+                            let mut updated_to_save: Option<AppSettings> = None;
                             {
-                                if sess.consecutive_auth_failures != 0
-                                    || sess.status != AuthSessionStatus::Active
-                                    || sess.last_error.is_some()
+                                let mut lock = self.settings.write_unpoisoned();
+                                if let Some(sess) =
+                                    lock.platform_auth_sessions.get_mut(&channel.platform)
                                 {
-                                    sess.consecutive_auth_failures = 0;
-                                    sess.status = AuthSessionStatus::Active;
-                                    sess.last_error = None;
-                                    updated_to_save = Some(lock.clone());
+                                    if sess.consecutive_auth_failures != 0
+                                        || sess.status != AuthSessionStatus::Active
+                                        || sess.last_error.is_some()
+                                    {
+                                        sess.consecutive_auth_failures = 0;
+                                        sess.status = AuthSessionStatus::Active;
+                                        sess.last_error = None;
+                                        updated_to_save = Some(lock.clone());
+                                    }
                                 }
                             }
-                        }
-                        if let Some(s) = updated_to_save {
-                            let _ = self.db.save_settings(&s);
-                            self.emit_state(app);
+                            if let Some(s) = updated_to_save {
+                                let _ = self.db.save_settings(&s);
+                                self.emit_state(app);
+                            }
                         }
                     }
                     return match other {
@@ -1998,9 +2200,9 @@ impl AppCore {
         .ok_or_else(|| "Không tìm thấy kênh.".to_string())?;
 
         // Disk space guard before starting recording
-        let (free_bytes, _) = query_disk_space_async(&settings.save_dir).await;
+        let (free_bytes, total_bytes) = query_disk_space_async(&settings.save_dir).await;
         let min_bytes = settings.min_free_disk_gb.saturating_mul(1024 * 1024 * 1024);
-        if free_bytes > 0 && free_bytes < min_bytes {
+        if total_bytes > 0 && free_bytes < min_bytes {
             let msg = format!("Ổ cứng còn dưới {} GB", settings.min_free_disk_gb);
             self.update_channel_state(channel_id, |c| {
                 c.status = ChannelStatus::DiskFull;
@@ -2056,6 +2258,8 @@ impl AppCore {
                         duration_secs: None,
                         file_size_bytes: Some(used_bytes),
                         snapshot_path: None,
+                        snapshot_fallback_path: None,
+                        snapshot_wait_secs: 0,
                         actions: NotificationActionMode::None,
                     },
                 );
@@ -2137,7 +2341,8 @@ impl AppCore {
                 let mut ssid = self.starting_session_ids.lock().await;
                 ssid.insert(session_id.clone());
             }
-            let session_dir = PathBuf::from(&settings.save_dir)
+            let (session_temp_root, _spilled_to_hdd) = resolve_new_session_temp_root(&settings).await;
+            let session_dir = session_temp_root
                 .join(".tmp_sessions")
                 .join(&session_id);
             let provisional_part = current_ch.current_part.saturating_add(1);
@@ -2198,10 +2403,27 @@ impl AppCore {
                                 session_id, err
                             ));
                         }
+                        // Re-check channel state AFTER async write_session_meta so a concurrent
+                        // delete/disable/pause cannot produce an orphaned ghost recording.
+                        let still_allowed_after_meta = !self
+                            .is_shutting_down
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            && {
+                                let map = self.channels.read_unpoisoned();
+                                map.get(channel_id)
+                                    .map(|c| c.enabled && c.status != ChannelStatus::PausedByUser)
+                                    .unwrap_or(false)
+                            };
+                        if !still_allowed_after_meta {
+                            graceful_stop_session_processes(child, stdin, feeder_child).await;
+                            self.release_hls_relays(&relay_tokens);
+                            let _ = tokio::fs::remove_dir_all(&session_dir).await;
+                            return Ok(());
+                        }
                         let active = ActiveSession {
                             session_id: session_id.clone(),
                             channel_id: channel_id.to_string(),
-                            session_dir,
+                            session_dir: session_dir.clone(),
                             part_number: provisional_part,
                             part_committed: false,
                             started_at,
@@ -2288,6 +2510,15 @@ impl AppCore {
                             .session(session_id.clone()),
                         );
                         if let Some(core_state) = app.try_state::<Arc<AppCore>>() {
+                            let avatar_snap = self.resolve_channel_avatar_path(&current_ch.id);
+                            let ss_enabled = current_ch
+                                .screenshot_enabled_override
+                                .unwrap_or(settings.live_screenshot_enabled);
+                            let (primary_snap, fallback_snap, wait_secs) = if ss_enabled {
+                                (Some(session_dir.join("live_snapshot.jpg")), avatar_snap, 6)
+                            } else {
+                                (avatar_snap, None, 0)
+                            };
                             dispatch_notification(
                                 core_state.inner().clone(),
                                 NotificationPayload {
@@ -2302,7 +2533,9 @@ impl AppCore {
                                     resolution: stream.resolution_label.clone(),
                                     duration_secs: None,
                                     file_size_bytes: None,
-                                    snapshot_path: None,
+                                    snapshot_path: primary_snap,
+                                    snapshot_fallback_path: fallback_snap,
+                                    snapshot_wait_secs: wait_secs,
                                     actions: NotificationActionMode::ActiveRecording {
                                         channel_id: current_ch.id.clone(),
                                     },
@@ -2450,7 +2683,7 @@ impl AppCore {
             let mut finalize_err_msg: Option<String> = None;
 
             if let (Some(ffmpeg), Some(ch)) = (ffmpeg_opt, channel_snap.as_ref()) {
-                if core.finalize_semaphore.available_permits() == 0 {
+                if core.finalize_gate.available_permits() == 0 {
                     let mut updated = false;
                     core.update_channel_state(&channel_id_owned, |c| {
                         if c.status == ChannelStatus::Finalizing {
@@ -2465,7 +2698,7 @@ impl AppCore {
                     }
                 }
 
-                let _finalize_permit = core.finalize_semaphore.acquire().await;
+                let _finalize_permit = core.finalize_gate.acquire().await;
                 {
                     let mut updated = false;
                     core.update_channel_state(&channel_id_owned, |c| {
@@ -2531,6 +2764,8 @@ impl AppCore {
                         bytes_before,
                         Utc::now().to_rfc3339(),
                         progress_cb,
+                        !session.stop_requested_by_user,
+                        true,
                     )
                     .await
                 {
@@ -2697,7 +2932,11 @@ impl AppCore {
                     .contains(&crate::library_sync::normalize_path_key(&mkv))
         };
 
-        let base_stem = crate::filename_template::render_filename_stem(template, &tpl_ctx);
+        let base_stem = crate::filename_template::clamp_stem_for_max_path(
+            &out_dir,
+            &crate::filename_template::render_filename_stem(template, &tpl_ctx),
+            ".mp4",
+        );
         let candidate = out_dir.join(format!("{}.mp4", base_stem));
         if is_free(&candidate) {
             return candidate;
@@ -2714,6 +2953,23 @@ impl AppCore {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn resolve_channel_avatar_path(&self, channel_id: &str) -> Option<PathBuf> {
+        let first_img = {
+            let map = self.channels.read_unpoisoned();
+            map.get(channel_id)
+                .and_then(|c| c.avatar_images.first())
+                .cloned()?
+        };
+        let ch_dir = crate::security::safe_join_under(
+            &self.app_data_dir.join("channel_images"),
+            channel_id,
+        )
+        .ok()?;
+        let img_path = crate::security::safe_join_under(&ch_dir, &first_img).ok()?;
+        img_path.is_file().then_some(img_path)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn finalize_session_dir_and_record(
         &self,
         app: Option<&AppHandle>,
@@ -2725,6 +2981,8 @@ impl AppCore {
         bytes_hint: u64,
         ended_at_iso: String,
         on_progress: Option<crate::recorder::FinalizeProgressCallback>,
+        enforce_min_duration: bool,
+        emit_finished_notification: bool,
     ) -> Result<Vec<RecordingEntry>, String> {
         let started_inst = std::time::Instant::now();
         let (preset, template) = {
@@ -2784,6 +3042,8 @@ impl AppCore {
             return Ok(Vec::new());
         }
 
+        let min_dur_secs = self.settings.read_unpoisoned().min_recording_duration_secs;
+        let mut discarded_short_count = 0usize;
         let mut inserted = Vec::with_capacity(final_items.len());
         for (idx, item) in final_items.into_iter().enumerate() {
             let final_path = item.path;
@@ -2806,6 +3066,25 @@ impl AppCore {
             } else {
                 dur_secs_hint.max(1)
             };
+            if enforce_min_duration && min_dur_secs > 0 && duration_secs < min_dur_secs {
+                let _ = tokio::fs::remove_file(&final_path).await;
+                discarded_short_count += 1;
+                let min_mins = (min_dur_secs as f64 / 60.0).ceil() as u64;
+                crate::activity_log::record(
+                    crate::activity_log::ActivityLogInput::new(
+                        crate::activity_log::LogLevel::Info,
+                        crate::activity_log::LogCategory::Finalize,
+                        "finalize_discard_short",
+                        format!(
+                            "Đã bỏ qua video ngắn {}s (< ngưỡng {} phút): {}",
+                            duration_secs, min_mins, final_name
+                        ),
+                    )
+                    .channel(meta.channel_id.clone(), meta.channel_name.clone(), meta.platform.as_str())
+                    .session(meta.session_id.clone()),
+                );
+                continue;
+            }
             let resolution = (item.height > 0)
                 .then(|| format!("{}p", item.height))
                 .or_else(|| meta.resolved_resolution.clone());
@@ -2874,6 +3153,10 @@ impl AppCore {
             self.emit_recordings(a);
         }
 
+        if inserted.is_empty() && discarded_short_count > 0 {
+            return Ok(Vec::new());
+        }
+
         let total_out_bytes: u64 = inserted.iter().map(|r| r.file_size_bytes).sum();
         let file_names = inserted
             .iter()
@@ -2897,10 +3180,14 @@ impl AppCore {
             .duration_ms(started_inst.elapsed().as_millis() as i64),
         );
 
-        if meta.channel_id != "recovered" && !inserted.is_empty() {
+        if emit_finished_notification && meta.channel_id != "recovered" && !inserted.is_empty() {
             if let Some(a) = app {
                 if let Some(core_state) = a.try_state::<Arc<AppCore>>() {
                     let total_dur: u64 = inserted.iter().map(|r| r.duration_secs).sum();
+                    let primary_snap = inserted.first().map(|r| {
+                        crate::preview_server::recording_thumbnail_path(&self.app_data_dir, &r.id)
+                    });
+                    let fallback_snap = self.resolve_channel_avatar_path(&meta.channel_id);
                     dispatch_notification(
                         core_state.inner().clone(),
                         NotificationPayload {
@@ -2915,7 +3202,9 @@ impl AppCore {
                             resolution: inserted.first().and_then(|r| r.resolution.clone()),
                             duration_secs: Some(total_dur),
                             file_size_bytes: Some(total_out_bytes),
-                            snapshot_path: None,
+                            snapshot_path: primary_snap,
+                            snapshot_fallback_path: fallback_snap,
+                            snapshot_wait_secs: 5,
                             actions: NotificationActionMode::None,
                         },
                     );
@@ -2929,8 +3218,25 @@ impl AppCore {
     pub async fn recover_orphaned_sessions(&self, app: Option<&AppHandle>) -> usize {
         let _recovery_guard = self.recovery_lock.lock().await;
         let settings = self.settings.read_unpoisoned().clone();
-        let tmp_root = PathBuf::from(&settings.save_dir).join(".tmp_sessions");
-        if !tmp_root.is_dir() {
+        let temp_roots = settings.all_temp_roots();
+        let mut candidate_dirs: Vec<(String, PathBuf)> = Vec::new();
+        for root in &temp_roots {
+            let tmp_root = root.join(".tmp_sessions");
+            if !tmp_root.is_dir() {
+                continue;
+            }
+            if let Ok(entries) = std::fs::read_dir(&tmp_root) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let session_id = entry.file_name().to_string_lossy().to_string();
+                    candidate_dirs.push((session_id, path));
+                }
+            }
+        }
+        if candidate_dirs.is_empty() {
             return 0;
         }
 
@@ -2951,22 +3257,7 @@ impl AppCore {
             active_session_ids.extend(starting.iter().cloned());
         }
 
-        let Ok(entries) = std::fs::read_dir(&tmp_root) else {
-            return 0;
-        };
-        let mut candidate_dirs: Vec<(String, PathBuf)> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let session_id = entry.file_name().to_string_lossy().to_string();
-            if active_session_ids.contains(&session_id) {
-                continue;
-            }
-            candidate_dirs.push((session_id, path));
-        }
-
+        candidate_dirs.retain(|(sid, _)| !active_session_ids.contains(sid));
         if candidate_dirs.is_empty() {
             return 0;
         }
@@ -3001,7 +3292,7 @@ impl AppCore {
                 continue;
             }
 
-            let _finalize_permit = self.finalize_semaphore.acquire().await;
+            let _finalize_permit = self.finalize_gate.acquire().await;
             let dur_secs = read_playlist_duration_secs(&session_dir).max(est_dur);
 
             let (earliest_utc, latest_utc) = infer_session_time_bounds(&session_dir);
@@ -3043,6 +3334,8 @@ impl AppCore {
                     bytes_before,
                     latest_utc.to_rfc3339(),
                     None,
+                    !settings.min_duration_skip_split_and_recovery,
+                    false,
                 )
                 .await
             {
@@ -3106,9 +3399,9 @@ impl AppCore {
     }
 
     pub async fn build_cleaner_context(&self) -> CleanerContext {
-        let save_dir = {
+        let (save_dir, temp_roots) = {
             let s = self.settings.read_unpoisoned();
-            s.save_dir.clone()
+            (s.save_dir.clone(), s.all_temp_roots())
         };
         let mut active_session_ids: HashSet<String> = {
             let lock = self.sessions.lock().await;
@@ -3134,6 +3427,7 @@ impl AppCore {
 
         CleanerContext {
             save_dir,
+            temp_roots,
             app_data_dir: self.app_data_dir.clone(),
             active_session_ids,
             export_active,
@@ -3290,6 +3584,13 @@ impl AppCore {
     pub async fn shutdown_everything(&self) {
         self.is_shutting_down
             .store(true, std::sync::atomic::Ordering::Release);
+        if self
+            .shutdown_started
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        self.notif_wake_notify.notify_waiters();
         self.editor_export_queue.cancel_all().await;
         {
             let map = self.editor_analysis_cancels.lock().await;
@@ -3297,9 +3598,10 @@ impl AppCore {
                 let _ = tx.send(true);
             }
         }
-        let (_, _) = tokio::join!(
+        let (_, _, _) = tokio::join!(
             self.cloud_upload_queue.cancel_all_and_wait(3_500),
             self.vod_download_queue.cancel_all_and_wait(3_500),
+            self.quick_merge_manager.cancel_all_and_wait(3_500),
         );
         self.shutdown_all_recordings().await;
         let export_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -3464,6 +3766,7 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
         let mut last_disk_check_at = std::time::Instant::now();
         let mut last_folder_check_at = std::time::Instant::now();
         let mut last_library_sync_at = std::time::Instant::now();
+        let mut last_scratch_guard_at = std::time::Instant::now();
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
@@ -3517,7 +3820,19 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                     .collect()
             };
             let mut due_screenshots: Vec<String> = Vec::new();
-            let mut due_splits: Vec<(String, String, PathBuf, u32, u32, u32, DateTime<Utc>, Option<String>, Option<String>, Option<u64>)> = Vec::new();
+            type DueAutoSplit = (
+                String,
+                String,
+                PathBuf,
+                u32,
+                u32,
+                u32,
+                DateTime<Utc>,
+                Option<String>,
+                Option<String>,
+                Option<u64>,
+            );
+            let mut due_splits: Vec<DueAutoSplit> = Vec::new();
             let now = Utc::now();
 
             let (global_split_mins, global_split_mb) = {
@@ -3809,7 +4124,8 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                                         if let Some(&(max_mins, max_mb)) = channel_split_prefs.get(cid) {
                                             if max_mins > 0 || max_mb > 0 {
                                                 let part_dur_secs = (now - sess.split_started_at).num_seconds().max(0) as u64;
-                                                let dur_hit = max_mins > 0 && part_dur_secs >= max_mins.saturating_mul(60);
+                                                let target_split_secs = compute_staggered_split_secs(&sess.session_id, max_mins);
+                                                let dur_hit = max_mins > 0 && part_dur_secs >= target_split_secs;
                                                 let mb_hit = max_mb > 0
                                                     && sess.metrics_tracker.current_part_bytes
                                                         >= max_mb.saturating_mul(1024 * 1024);
@@ -4021,7 +4337,9 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                         resolution: None,
                         duration_secs: None,
                         file_size_bytes: None,
-                        snapshot_path: None,
+                        snapshot_path: core.resolve_channel_avatar_path(&cid),
+                        snapshot_fallback_path: None,
+                        snapshot_wait_secs: 0,
                         actions: NotificationActionMode::None,
                     },
                 );
@@ -4170,6 +4488,145 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                 .await;
             }
 
+            // 1b. SSD 120GB scratch anti-overflow guard (~15s while recording on distinct scratch_dir)
+            if last_scratch_guard_at.elapsed() >= std::time::Duration::from_secs(15) {
+                last_scratch_guard_at = std::time::Instant::now();
+                let settings = core.settings.read_unpoisoned().clone();
+                if settings.has_distinct_scratch_dir() {
+                    let scratch_str = settings.effective_scratch_dir().to_string();
+                    let scratch_root = PathBuf::from(&scratch_str);
+                    let scratch_norm = crate::library_sync::normalize_path_key(&scratch_root);
+                    let has_scratch_session = {
+                        let lock = core.sessions.lock().await;
+                        lock.values().any(|s| {
+                            crate::library_sync::normalize_path_key(&s.session_dir)
+                                .starts_with(&scratch_norm)
+                        })
+                    };
+                    if has_scratch_session {
+                        let min_scratch_bytes =
+                            settings.scratch_min_free_gb.max(5).saturating_mul(1024 * 1024 * 1024);
+                        let (mut free_bytes, _) = query_disk_space_async(&scratch_str).await;
+                        if free_bytes > 0 && free_bytes < min_scratch_bytes {
+                            // Tier 1: Evict cached preview proxies (oldest first)
+                            let scratch_prune = scratch_str.clone();
+                            let freed = tokio::task::spawn_blocking(move || {
+                                crate::editor::prune_proxy_cache_lru(&scratch_prune, 0, &[])
+                            })
+                            .await
+                            .unwrap_or(0);
+                            if freed > 0 {
+                                crate::activity_log::record(
+                                    crate::activity_log::ActivityLogInput::new(
+                                        crate::activity_log::LogLevel::Info,
+                                        crate::activity_log::LogCategory::Library,
+                                        "scratch_proxy_prune",
+                                        format!(
+                                            "SSD tạm còn trống {:.1} GB (< {} GB) — đã tự động dọn {:.1} MB cache Proxy",
+                                            free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                                            settings.scratch_min_free_gb.max(5),
+                                            freed as f64 / (1024.0 * 1024.0)
+                                        ),
+                                    ),
+                                );
+                                free_bytes = query_disk_space_async(&scratch_str).await.0;
+                            }
+                            // Tier 2: Emergency Early Rollover on the largest active session on SSD
+                            if free_bytes > 0 && free_bytes < min_scratch_bytes {
+                                let candidate = {
+                                    let mut lock = core.sessions.lock().await;
+                                    let best_cid = lock
+                                        .iter()
+                                        .filter(|(_, s)| {
+                                            !s.split_in_flight
+                                                && !s.stop_requested_by_user
+                                                && crate::library_sync::normalize_path_key(&s.session_dir)
+                                                    .starts_with(&scratch_norm)
+                                                && s.metrics_tracker
+                                                    .highest_seg_num
+                                                    .is_some_and(|h| h > s.split_start_seg.saturating_add(1))
+                                        })
+                                        .max_by_key(|(_, s)| s.metrics_tracker.current_part_bytes)
+                                        .map(|(cid, _)| cid.clone());
+                                    best_cid.and_then(|cid| {
+                                        let sess = lock.get_mut(&cid)?;
+                                        let highest = sess.metrics_tracker.highest_seg_num?;
+                                        sess.split_in_flight = true;
+                                        Some((
+                                            cid,
+                                            sess.session_id.clone(),
+                                            sess.session_dir.clone(),
+                                            sess.part_number,
+                                            sess.split_start_seg,
+                                            highest,
+                                            sess.split_started_at,
+                                            sess.resolved_resolution.clone(),
+                                            sess.stream_title.clone(),
+                                            sess.peak_viewers,
+                                            sess.metrics_tracker.current_part_bytes,
+                                        ))
+                                    })
+                                };
+                                if let Some((
+                                    cid,
+                                    active_sid,
+                                    session_dir,
+                                    part_num,
+                                    start_seg,
+                                    cut_end,
+                                    part_started_at,
+                                    res_label,
+                                    stream_title,
+                                    peak_viewers,
+                                    part_bytes,
+                                )) = candidate
+                                {
+                                    let (ch_name_log, ch_plat_log) = {
+                                        let map = core.channels.read_unpoisoned();
+                                        map.get(&cid)
+                                            .map(|c| (c.display_name.clone(), c.platform.as_str().to_string()))
+                                            .unwrap_or_else(|| (cid.clone(), "unknown".to_string()))
+                                    };
+                                    crate::activity_log::record(
+                                        crate::activity_log::ActivityLogInput::new(
+                                            crate::activity_log::LogLevel::Warn,
+                                            crate::activity_log::LogCategory::Library,
+                                            "scratch_emergency_split",
+                                            format!(
+                                                "SSD tạm còn trống {:.1} GB (< {} GB) — tự động tách sớm phiên {:.0} MB để giải phóng SSD",
+                                                free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                                                settings.scratch_min_free_gb.max(5),
+                                                part_bytes as f64 / (1024.0 * 1024.0)
+                                            ),
+                                        )
+                                        .channel(cid.clone(), ch_name_log, ch_plat_log),
+                                    );
+                                    let core_cloned = Arc::clone(&core);
+                                    let app_cloned = app.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        run_auto_split_rollover(
+                                            core_cloned,
+                                            app_cloned,
+                                            cid,
+                                            active_sid,
+                                            session_dir,
+                                            part_num,
+                                            start_seg,
+                                            cut_end,
+                                            part_started_at,
+                                            res_label,
+                                            stream_title,
+                                            peak_viewers,
+                                        )
+                                        .await;
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // 2. Disk space guard (~14s while recording) & folder usage refresh (~28s)
             if last_disk_check_at.elapsed() >= std::time::Duration::from_secs(14) {
                 last_disk_check_at = std::time::Instant::now();
@@ -4184,20 +4641,38 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                     last_folder_check_at = std::time::Instant::now();
                     let (free_bytes, total_bytes) = query_disk_space_async(&settings.save_dir).await;
                     let used_bytes = query_save_dir_video_bytes_async(&settings.save_dir).await;
+                    let scratch_active = settings.has_distinct_scratch_dir();
+                    let (scratch_free, scratch_total) = if scratch_active {
+                        query_disk_space_async(settings.effective_scratch_dir()).await
+                    } else {
+                        (0, 0)
+                    };
                     {
                         let mut eng = core.engine_status.write_unpoisoned();
                         if eng.disk_free_bytes != free_bytes
                             || eng.disk_total_bytes != total_bytes
                             || eng.save_dir_used_bytes != used_bytes
+                            || eng.scratch_dir_active != scratch_active
+                            || eng.scratch_disk_free_bytes != scratch_free
+                            || eng.scratch_disk_total_bytes != scratch_total
                         {
                             changed = true;
                         }
                         eng.disk_free_bytes = free_bytes;
                         eng.disk_total_bytes = total_bytes;
                         eng.save_dir_used_bytes = used_bytes;
+                        eng.scratch_dir_active = scratch_active;
+                        eng.scratch_disk_free_bytes = scratch_free;
+                        eng.scratch_disk_total_bytes = scratch_total;
                     }
                     let min_bytes = settings.min_free_disk_gb.saturating_mul(1024 * 1024 * 1024);
-                    if !active_ids.is_empty() && free_bytes > 0 && free_bytes < min_bytes {
+                    let scratch_critical_hard_stop = scratch_active
+                        && scratch_total > 0
+                        && scratch_free < (2 * 1024 * 1024 * 1024u64);
+                    if !active_ids.is_empty()
+                        && ((total_bytes > 0 && free_bytes < min_bytes)
+                            || scratch_critical_hard_stop)
+                    {
                         crate::activity_log::record(
                             crate::activity_log::ActivityLogInput::new(
                                 crate::activity_log::LogLevel::Error,
@@ -4230,6 +4705,8 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                                 duration_secs: None,
                                 file_size_bytes: Some(free_bytes),
                                 snapshot_path: None,
+                                snapshot_fallback_path: None,
+                                snapshot_wait_secs: 0,
                                 actions: NotificationActionMode::None,
                             },
                         );
@@ -4392,6 +4869,7 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_auto_split_rollover(
     core: Arc<AppCore>,
     app: AppHandle,
@@ -4432,9 +4910,14 @@ async fn run_auto_split_rollover(
     };
 
     let split_sid = format!("{}_split_p{}", expected_session_id, part_number);
-    let staging_dir = PathBuf::from(&settings.save_dir)
-        .join(".tmp_sessions")
-        .join(&split_sid);
+    let staging_dir = session_dir
+        .parent()
+        .map(|p| p.join(&split_sid))
+        .unwrap_or_else(|| {
+            PathBuf::from(settings.effective_scratch_dir())
+                .join(".tmp_sessions")
+                .join(&split_sid)
+        });
     {
         let mut fin = core.finalizing_sessions.lock().await;
         fin.insert(split_sid.clone());
@@ -4549,7 +5032,12 @@ async fn run_auto_split_rollover(
         return;
     };
     // Persist new min_segment_num BEFORE clearing split_in_flight so any subsequent finalize sees it.
-    let _ = write_session_meta(&session_dir, &updated_active_meta).await;
+    if let Err(e) = write_session_meta(&session_dir, &updated_active_meta).await {
+        crate::logger::warn(&format!(
+            "Failed to persist updated session_meta.json after Auto-Split for '{}': {}",
+            channel_id, e
+        ));
+    }
     {
         let mut sessions = core.sessions.lock().await;
         if let Some(sess) = sessions.get_mut(&channel_id) {
@@ -4571,7 +5059,7 @@ async fn run_auto_split_rollover(
 
     let est_dur_secs = (staged_count as u64) * 4;
     let finalize_res = {
-        let _permit = core.finalize_semaphore.acquire().await;
+        let _permit = core.finalize_gate.acquire().await;
         core.finalize_session_dir_and_record(
             Some(&app),
             &ffmpeg,
@@ -4582,6 +5070,8 @@ async fn run_auto_split_rollover(
             staged_bytes,
             split_now.to_rfc3339(),
             None,
+            !settings.min_duration_skip_split_and_recovery,
+            false,
         )
         .await
     };
@@ -4595,7 +5085,23 @@ async fn run_auto_split_rollover(
                     rec.clone(),
                 );
             }
-            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            // finalize_session_to_mp4_with_progress_from removes staging_dir on full success and
+            // intentionally preserves it when a resolution/codec sub-group fails to remux.
+            if staging_dir.exists() {
+                crate::activity_log::record(
+                    crate::activity_log::ActivityLogInput::new(
+                        crate::activity_log::LogLevel::Warn,
+                        crate::activity_log::LogCategory::Recording,
+                        "auto_split_partial_preserve",
+                        format!(
+                            "Auto-Split Part #{} chỉ đóng gói một phần — giữ nguyên thư mục tạm '{}' để khôi phục an toàn.",
+                            part_number,
+                            staging_dir.display()
+                        ),
+                    )
+                    .channel(channel_id.clone(), ch.display_name.clone(), ch.platform.as_str()),
+                );
+            }
             for orig in original_paths {
                 let _ = tokio::fs::remove_file(orig).await;
             }
@@ -4615,6 +5121,30 @@ async fn run_auto_split_rollover(
                 .channel(ch.id.clone(), ch.display_name.clone(), ch.platform.as_str())
                 .session(expected_session_id),
             );
+            let real_dur_secs: u64 = if !entries.is_empty() {
+                entries.iter().map(|r| r.duration_secs).sum()
+            } else {
+                est_dur_secs
+            };
+            let real_size_bytes: u64 = if !entries.is_empty() {
+                entries.iter().map(|r| r.file_size_bytes).sum()
+            } else {
+                staged_bytes
+            };
+            let split_file_names = entries
+                .iter()
+                .map(|r| r.file_name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let primary_snap = entries.first().map(|r| {
+                crate::preview_server::recording_thumbnail_path(&core.app_data_dir, &r.id)
+            });
+            let live_snap = session_dir.join("live_snapshot.jpg");
+            let fallback_snap = if live_snap.is_file() {
+                Some(live_snap)
+            } else {
+                core.resolve_channel_avatar_path(&ch.id)
+            };
             dispatch_notification(
                 Arc::clone(&core),
                 NotificationPayload {
@@ -4624,12 +5154,21 @@ async fn run_auto_split_rollover(
                     platform: Some(ch.platform),
                     is_adult: ch.platform.is_adult(),
                     headline: format!("Đã tự chia Part #{} (tiếp tục Part #{})", part_number, next_part_num),
-                    body: format!("Đã cắt liền mạch {} phân đoạn.", staged_count),
+                    body: if split_file_names.is_empty() {
+                        format!("Đã cắt liền mạch {} phân đoạn.", staged_count)
+                    } else {
+                        split_file_names
+                    },
                     stream_title,
-                    resolution: resolved_resolution,
-                    duration_secs: Some(est_dur_secs),
-                    file_size_bytes: Some(staged_bytes),
-                    snapshot_path: None,
+                    resolution: entries
+                        .first()
+                        .and_then(|r| r.resolution.clone())
+                        .or(resolved_resolution),
+                    duration_secs: Some(real_dur_secs),
+                    file_size_bytes: Some(real_size_bytes),
+                    snapshot_path: primary_snap,
+                    snapshot_fallback_path: fallback_snap,
+                    snapshot_wait_secs: 5,
                     actions: NotificationActionMode::None,
                 },
             );
@@ -4809,9 +5348,9 @@ async fn verify_active_recording_on_relay_denied_inner(
                 FinalizeNow,
                 EnterGrace {
                     deadline: DateTime<Utc>,
-                    child: Option<tokio::process::Child>,
+                    child: Box<Option<tokio::process::Child>>,
                     stdin: Option<tokio::process::ChildStdin>,
-                    feeder: Option<tokio::process::Child>,
+                    feeder: Box<Option<tokio::process::Child>>,
                     relay_tokens: Vec<String>,
                 },
             }
@@ -4841,9 +5380,9 @@ async fn verify_active_recording_on_relay_denied_inner(
                             sess.stop_in_flight = child.is_some() || feeder.is_some();
                             RelayConfirmAction::EnterGrace {
                                 deadline,
-                                child,
+                                child: Box::new(child),
                                 stdin,
-                                feeder,
+                                feeder: Box::new(feeder),
                                 relay_tokens,
                             }
                         }
@@ -4899,9 +5438,9 @@ async fn verify_active_recording_on_relay_denied_inner(
                     core.emit_state(app);
 
                     core.cancel_hls_relays(&relay_tokens);
-                    if let Some(child_proc) = child {
-                        graceful_stop_session_processes(child_proc, stdin, feeder).await;
-                    } else if let Some(mut feeder_proc) = feeder {
+                    if let Some(child_proc) = *child {
+                        graceful_stop_session_processes(child_proc, stdin, *feeder).await;
+                    } else if let Some(mut feeder_proc) = *feeder {
                         crate::tools::kill_process_tree(&mut feeder_proc).await;
                     }
                     {
@@ -5262,11 +5801,15 @@ async fn poll_single_channel_inner(core: Arc<AppCore>, app: AppHandle, channel_i
 
     match probe {
         ProbeResult::Live(stream) => {
+            // Reset global yt-dlp parse-fail self-heal streak on any successful Live probe.
+            if let Ok(mut streak) = core.self_heal_parse_fail_streak.try_lock() {
+                *streak = 0;
+            }
             if was_grace {
                 // Check disk guard before reconnecting
-                let (free_bytes, _) = query_disk_space_async(&settings.save_dir).await;
+                let (free_bytes, total_bytes) = query_disk_space_async(&settings.save_dir).await;
                 let min_bytes = settings.min_free_disk_gb.saturating_mul(1024 * 1024 * 1024);
-                if free_bytes > 0 && free_bytes < min_bytes {
+                if total_bytes > 0 && free_bytes < min_bytes {
                     core.enqueue_finalize_session(
                         Some(app.clone()),
                         &channel_id,
@@ -5422,8 +5965,10 @@ async fn poll_single_channel_inner(core: Arc<AppCore>, app: AppHandle, channel_i
                                         sess.last_relay_verify_at = None;
                                         sess.pipeline_generation = sess.pipeline_generation.wrapping_add(1);
                                         sess.metrics_tracker.last_full_scan_at = None;
-                                        sess.last_recorded_bytes = cur_bytes;
-                                        sess.last_progress_bytes = cur_bytes;
+                                        let monotonic_bytes = cur_bytes
+                                            .saturating_add(sess.metrics_tracker.pruned_bytes);
+                                        sess.last_recorded_bytes = monotonic_bytes;
+                                        sess.last_progress_bytes = monotonic_bytes;
                                         sess.last_progress_at = Utc::now();
                                         if sess.resolved_resolution.is_none() {
                                             sess.resolved_resolution =
@@ -5617,6 +6162,8 @@ async fn poll_single_channel_inner(core: Arc<AppCore>, app: AppHandle, channel_i
                         duration_secs: None,
                         file_size_bytes: Some(used_bytes),
                         snapshot_path: None,
+                        snapshot_fallback_path: None,
+                        snapshot_wait_secs: 0,
                         actions: NotificationActionMode::None,
                     },
                 );
@@ -5719,7 +6266,9 @@ async fn poll_single_channel_inner(core: Arc<AppCore>, app: AppHandle, channel_i
                         resolution: stream.resolution_label.clone(),
                         duration_secs: None,
                         file_size_bytes: None,
-                        snapshot_path: None,
+                        snapshot_path: core.resolve_channel_avatar_path(&current_ch.id),
+                        snapshot_fallback_path: None,
+                        snapshot_wait_secs: 0,
                         actions: NotificationActionMode::Approval {
                             channel_id: current_ch.id.clone(),
                         },
@@ -6205,6 +6754,12 @@ impl AppCore {
                 .error_code("SELF_HEAL_YTDLP_UPDATE"),
             );
             let _guard = core.tool_update_lock.lock().await;
+            // Re-check long-running busy state after acquiring lock so we don't overwrite yt-dlp mid-record.
+            if core.tools_update_long_busy_reason().await.is_some()
+                || !core.starting_channels.lock().await.is_empty()
+            {
+                return;
+            }
             let proxy = {
                 let s = core.settings.read_unpoisoned();
                 resolve_effective_proxy(&s, Platform::Generic)
@@ -6305,11 +6860,7 @@ impl AppCore {
     }
 
     pub async fn count_orphaned_sessions(&self) -> usize {
-        let save_dir = self.settings.read_unpoisoned().save_dir.clone();
-        let tmp_root = PathBuf::from(&save_dir).join(".tmp_sessions");
-        if !tmp_root.is_dir() {
-            return 0;
-        }
+        let temp_roots = self.settings.read_unpoisoned().all_temp_roots();
         let mut active_ids: HashSet<String> = {
             let lock = self.sessions.lock().await;
             lock.values().map(|s| s.session_id.clone()).collect()
@@ -6322,20 +6873,27 @@ impl AppCore {
             let starting = self.starting_session_ids.lock().await;
             active_ids.extend(starting.iter().cloned());
         }
-        let Ok(entries) = std::fs::read_dir(&tmp_root) else {
-            return 0;
-        };
-        entries
-            .flatten()
-            .filter(|e| {
-                let p = e.path();
-                if !p.is_dir() {
-                    return false;
-                }
-                let sid = e.file_name().to_string_lossy().to_string();
-                !active_ids.contains(&sid)
-            })
-            .count()
+        let mut count = 0usize;
+        for root in temp_roots {
+            let tmp_root = root.join(".tmp_sessions");
+            if !tmp_root.is_dir() {
+                continue;
+            }
+            if let Ok(entries) = std::fs::read_dir(&tmp_root) {
+                count += entries
+                    .flatten()
+                    .filter(|e| {
+                        let p = e.path();
+                        if !p.is_dir() {
+                            return false;
+                        }
+                        let sid = e.file_name().to_string_lossy().to_string();
+                        !active_ids.contains(&sid)
+                    })
+                    .count();
+            }
+        }
+        count
     }
 
     pub async fn run_system_health_check(&self, check_network: bool) -> SystemHealthReport {
@@ -6397,9 +6955,8 @@ impl AppCore {
         }
 
         // 2. Storage check
-        let min_free_bytes = (settings.min_free_disk_gb as u64).saturating_mul(1024 * 1024 * 1024);
-        let max_folder_bytes =
-            (settings.max_folder_size_gb as u64).saturating_mul(1024 * 1024 * 1024);
+        let min_free_bytes = settings.min_free_disk_gb.saturating_mul(1024 * 1024 * 1024);
+        let max_folder_bytes = settings.max_folder_size_gb.saturating_mul(1024 * 1024 * 1024);
         let near_quota = max_folder_bytes > 0
             && eng.save_dir_used_bytes.saturating_mul(100) >= max_folder_bytes.saturating_mul(90);
 
@@ -6891,5 +7448,50 @@ mod tests {
             priv_probe,
         );
         assert!(matches!(cb_res, ProbeResult::AwayOrPrivate(_)));
+    }
+
+    #[test]
+    fn compute_staggered_split_secs_is_deterministic_and_bounded() {
+        assert_eq!(compute_staggered_split_secs("s1", 0), 0);
+        // Under 20 min: no jitter
+        assert_eq!(compute_staggered_split_secs("s1", 10), 600);
+        assert_eq!(compute_staggered_split_secs("s2", 15), 900);
+        // 45 min (2700s): ±10% = ±270s
+        let v1 = compute_staggered_split_secs("session-alpha", 45);
+        let v1_again = compute_staggered_split_secs("session-alpha", 45);
+        assert_eq!(v1, v1_again);
+        assert!((2430..=2970).contains(&v1));
+        // 120 min (7200s): capped at ±300s (5 min)
+        let v2 = compute_staggered_split_secs("session-beta", 120);
+        assert!((6900..=7500).contains(&v2));
+    }
+
+    #[tokio::test]
+    async fn dynamic_concurrency_gate_enforces_and_updates_limits() {
+        let gate = Arc::new(DynamicConcurrencyGate::new(1));
+        assert_eq!(gate.available_permits(), 1);
+        let p1 = gate.acquire().await;
+        assert_eq!(gate.available_permits(), 0);
+
+        let g2 = Arc::clone(&gate);
+        let waiter = tokio::spawn(async move {
+            let _p = g2.acquire().await;
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+
+        // Raising limit to 2 wakes the waiter immediately
+        gate.set_limit(2);
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter should acquire after set_limit(2)")
+            .expect("waiter task ok");
+        assert_eq!(gate.available_permits(), 1);
+
+        // Lowering limit back to 1 while p1 is still held leaves 0 permits and doesn't deadlock
+        gate.set_limit(1);
+        assert_eq!(gate.available_permits(), 0);
+        drop(p1);
+        assert_eq!(gate.available_permits(), 1);
     }
 }

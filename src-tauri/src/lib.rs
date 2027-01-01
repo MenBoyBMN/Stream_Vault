@@ -22,6 +22,7 @@ mod recorder;
 mod resolver;
 mod security;
 mod sinparty;
+mod system_perf;
 mod tools;
 mod uninstaller;
 mod vod_tools;
@@ -75,6 +76,15 @@ pub(crate) fn position_and_show_alert_window(
     pending_count: usize,
     trigger_payload: Option<(String, bool)>,
 ) {
+    if pending_count == 0 {
+        hide_alert_window(app);
+        return;
+    }
+    if let Some(core) = app.try_state::<Arc<AppCore>>() {
+        if core.boss_key_hidden.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+    }
     if let Some(win) = app.get_webview_window("live-alert") {
         let width = 380.0_f64;
         let count_clamped = pending_count.clamp(1, 3) as f64;
@@ -124,8 +134,16 @@ pub(crate) fn toggle_boss_key_windows(app: &tauri::AppHandle, core: &Arc<AppCore
     if let Some(main_win) = app.get_webview_window("main") {
         let is_visible = main_win.is_visible().unwrap_or(false);
         if is_visible {
+            core.boss_key_hidden
+                .store(true, std::sync::atomic::Ordering::Release);
             let _ = main_win.hide();
             hide_alert_window(app);
+            // Hide any open platform login WebView2 windows as well.
+            for (label, w) in app.webview_windows() {
+                if label.starts_with("auth-login-") {
+                    let _ = w.hide();
+                }
+            }
             let _ = app.emit(
                 "boss-key-triggered",
                 serde_json::json!({
@@ -134,6 +152,8 @@ pub(crate) fn toggle_boss_key_windows(app: &tauri::AppHandle, core: &Arc<AppCore
                 }),
             );
         } else {
+            core.boss_key_hidden
+                .store(false, std::sync::atomic::Ordering::Release);
             show_main_window(app);
             let _ = app.emit(
                 "boss-key-triggered",
@@ -151,21 +171,28 @@ pub(crate) fn register_boss_key_shortcut(
     core: &Arc<AppCore>,
 ) -> Result<(), String> {
     use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
-    let gs = app.global_shortcut();
-    let _ = gs.unregister_all();
-
     let (enabled, shortcut_str) = {
         let s = core.settings.read_unpoisoned();
         (s.boss_key_enabled, s.boss_key_shortcut.clone())
     };
-    if !enabled || shortcut_str.trim().is_empty() {
-        return Ok(());
-    }
+    let parsed_opt: Option<Shortcut> = if !enabled || shortcut_str.trim().is_empty() {
+        None
+    } else {
+        // Parse & validate BEFORE unregistering the existing working shortcut.
+        Some(
+            shortcut_str
+                .trim()
+                .parse()
+                .map_err(|e| format!("Tổ hợp phím Boss Key không hợp lệ '{}': {}", shortcut_str, e))?,
+        )
+    };
 
-    let parsed: Shortcut = shortcut_str
-        .trim()
-        .parse()
-        .map_err(|e| format!("Tổ hợp phím Boss Key không hợp lệ '{}': {}", shortcut_str, e))?;
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+
+    let Some(parsed) = parsed_opt else {
+        return Ok(());
+    };
 
     let app_clone = app.clone();
     let core_clone = Arc::clone(core);
@@ -196,7 +223,34 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if !args.iter().any(|a| a == "--minimized") {
-                show_main_window(app);
+                if let Some(core) = app.try_state::<Arc<AppCore>>() {
+                    let (ghost, lock_on_boss) = {
+                        let s = core.settings.read_unpoisoned();
+                        (s.ghost_mode, s.app_pin_enabled && s.pin_lock_on_boss_key)
+                    };
+                    if ghost {
+                        return;
+                    }
+                    let was_hidden = app
+                        .get_webview_window("main")
+                        .and_then(|w| w.is_visible().ok())
+                        .map(|v| !v)
+                        .unwrap_or(false);
+                    core.boss_key_hidden
+                        .store(false, std::sync::atomic::Ordering::Release);
+                    show_main_window(app);
+                    if was_hidden && lock_on_boss {
+                        let _ = app.emit(
+                            "boss-key-triggered",
+                            serde_json::json!({
+                                "hidden": true,
+                                "lockPin": true,
+                            }),
+                        );
+                    }
+                } else {
+                    show_main_window(app);
+                }
             }
         }))
         .plugin(tauri_plugin_dialog::init())
@@ -338,6 +392,12 @@ pub fn run() {
                 }
             });
 
+            let quick_merge_manager = Arc::new(vod_tools::QuickMergeManager::new_with_persist(&app_data_dir));
+            let pending_local_deletes = Arc::new(cloud_sync::PendingLocalDeleteStore::load(&app_data_dir));
+            let finalize_gate = Arc::new(monitor::DynamicConcurrencyGate::new(
+                settings.max_concurrent_finalizes.clamp(1, 4) as usize,
+            ));
+
             let core = Arc::new(AppCore {
                 db,
                 app_data_dir,
@@ -348,6 +408,8 @@ pub fn run() {
                 starting_session_ids: Arc::new(Mutex::new(HashSet::new())),
                 polling_in_flight: Arc::new(Mutex::new(HashSet::new())),
                 is_shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                shutdown_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                boss_key_hidden: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 recovery_done: Arc::new(Notify::new()),
                 recovery_completed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 pending_approvals: Arc::new(Mutex::new(HashMap::new())),
@@ -365,6 +427,7 @@ pub fn run() {
                 preview_port,
                 engine_status: Arc::new(RwLock::new(EngineStatus::default())),
                 wake_notify: Arc::new(Notify::new()),
+                notif_wake_notify: Arc::new(Notify::new()),
                 state_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 state_emit_notify: Arc::new(Notify::new()),
                 save_dir_bytes_cache: Arc::new(Mutex::new(None)),
@@ -372,6 +435,11 @@ pub fn run() {
                 editor_export_queue: Arc::new(editor::EditorExportQueue::new()),
                 cloud_upload_queue: Arc::new(cloud_sync::CloudUploadQueue::new()),
                 vod_download_queue: Arc::new(vod_tools::VodDownloadQueue::new()),
+                quick_merge_manager,
+                pending_local_deletes,
+                system_perf_sampler: Arc::new(std::sync::Mutex::new(
+                    system_perf::SystemPerfSampler::new(),
+                )),
                 editor_analysis_cancels: Arc::new(Mutex::new(HashMap::new())),
                 editor_analysis_semaphore: Arc::new(Semaphore::new(2)),
                 thumb_semaphore,
@@ -383,12 +451,7 @@ pub fn run() {
                 consecutive_record_failures: Arc::new(Mutex::new(HashMap::new())),
                 library_sync_lock: Arc::new(Mutex::new(())),
                 recovery_lock: Arc::new(Mutex::new(())),
-                finalize_semaphore: Arc::new(Semaphore::new(
-                    std::thread::available_parallelism()
-                        .map(|n| n.get() / 2)
-                        .unwrap_or(2)
-                        .clamp(2, 6),
-                )),
+                finalize_gate,
                 finalizing_sessions: Arc::new(Mutex::new(HashSet::new())),
                 pending_post_finalize_status: Arc::new(Mutex::new(HashMap::new())),
                 relay_verify_in_flight: Arc::new(Mutex::new(HashSet::new())),
@@ -540,6 +603,11 @@ pub fn run() {
                 }
             }
 
+            cloud_sync::spawn_pending_local_deletes_sweeper(
+                Arc::clone(&core),
+                app.handle().clone(),
+            );
+
             // Coalesced state emitter task (~180ms debounce) prevents IPC storms at 100+ channels.
             {
                 let core_emit = Arc::clone(&core);
@@ -653,9 +721,22 @@ pub fn run() {
                 if window.label() == "main" {
                     let core = window.state::<Arc<AppCore>>();
                     let minimize_to_tray = core.settings.read_unpoisoned().minimize_to_tray;
+                    api.prevent_close();
                     if minimize_to_tray {
-                        api.prevent_close();
                         let _ = window.hide();
+                    } else {
+                        let app_handle = window.app_handle().clone();
+                        let core_cloned = Arc::clone(core.inner());
+                        let _ = window.hide();
+                        hide_alert_window(&app_handle);
+                        tauri::async_runtime::spawn(async move {
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(20),
+                                core_cloned.shutdown_everything(),
+                            )
+                            .await;
+                            app_handle.exit(0);
+                        });
                     }
                 }
             }
@@ -707,6 +788,15 @@ pub fn run() {
             commands::retry_cloud_upload_job_cmd,
             commands::clear_finished_cloud_upload_jobs_cmd,
             commands::merge_recordings_lossless_cmd,
+            commands::start_quick_merge_cmd,
+            commands::get_quick_merge_status_cmd,
+            commands::cancel_quick_merge_cmd,
+            commands::clear_quick_merge_status_cmd,
+            commands::get_quick_merge_queue_cmd,
+            commands::resume_quick_merge_queue_cmd,
+            commands::list_pending_local_deletes_cmd,
+            commands::cancel_pending_local_delete_cmd,
+            commands::cancel_all_pending_local_deletes_cmd,
             commands::enqueue_vod_downloads_cmd,
             commands::list_vod_download_queue_cmd,
             commands::cancel_vod_download_job_cmd,
@@ -724,6 +814,8 @@ pub fn run() {
             commands::probe_and_register_editor_media,
             commands::register_editor_image,
             commands::create_editor_preview_proxy,
+            commands::cancel_editor_preview_proxy,
+            commands::get_system_perf_metrics,
             commands::get_editor_video_encoders,
             commands::get_cached_editor_analysis,
             commands::analyze_editor_media,

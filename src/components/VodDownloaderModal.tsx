@@ -55,13 +55,25 @@ export function VodDownloaderModal({
   };
 
   const handleSubmit = async () => {
-    const urls = urlText
+    const rawLines = urlText
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter(Boolean);
-    if (urls.length === 0) {
+    if (rawLines.length === 0) {
       setError("Vui lòng dán ít nhất 1 đường dẫn video/VOD.");
       return;
+    }
+    const seen = new Set<string>();
+    const urls: string[] = [];
+    for (const line of rawLines) {
+      if (!/^https?:\/\/\S+/i.test(line)) {
+        setError(`URL không hợp lệ (chỉ hỗ trợ http:// hoặc https://): ${line}`);
+        return;
+      }
+      if (!seen.has(line)) {
+        seen.add(line);
+        urls.push(line);
+      }
     }
     setBusy(true);
     setError(null);
@@ -203,13 +215,32 @@ export function VodDownloaderModal({
                         </button>
                       )}
                     </div>
+                    {job.status === "queued" && (
+                      <div className="text-[11px] text-[var(--sv-ink-3)]">
+                        Đang chờ trong hàng đợi...
+                      </div>
+                    )}
+                    {job.status === "cancelled" && (
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--sv-ink-3)]">
+                        <span>Đã hủy tải</span>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleRetryUrl(job.url)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-line)] text-[10px] text-[var(--sv-accent)] shrink-0 cursor-pointer disabled:opacity-45"
+                        >
+                          <RotateCcw className="w-2.5 h-2.5" />
+                          <span>Tải lại</span>
+                        </button>
+                      </div>
+                    )}
                     {(job.status === "downloading" ||
                       job.status === "processing") && (
                       <div className="space-y-1">
                         <div className="h-1.5 rounded-full bg-black/30 overflow-hidden">
                           <div
                             className="h-full bg-[var(--sv-accent)]"
-                            style={{ width: `${Math.min(100, job.percent)}%` }}
+                            style={{ width: `${Math.max(0, Math.min(100, job.percent))}%` }}
                           />
                         </div>
                         <div className="flex justify-between text-[10px] font-mono text-[var(--sv-ink-3)]">

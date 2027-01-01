@@ -1321,6 +1321,118 @@ static PROXY_DEDUP_LOCKS: std::sync::OnceLock<
     tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 > = std::sync::OnceLock::new();
 
+static PROXY_CANCEL_FLAGS: std::sync::OnceLock<
+    tokio::sync::Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
+> = std::sync::OnceLock::new();
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorProxyProgress {
+    pub file_path: String,
+    pub percent: f64,
+    pub encoder_used: String,
+    pub status_text: String,
+}
+
+pub async fn cancel_preview_proxy_for_file(file_path: &Path) {
+    let key = normalize_path_key(file_path);
+    if key.is_empty() {
+        return;
+    }
+    let map = PROXY_CANCEL_FLAGS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
+    let guard = map.lock().await;
+    if let Some(flag) = guard.get(&key) {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn select_proxy_encoder(available: &[AvailableVideoEncoder]) -> ExportEncoder {
+    for candidate in [ExportEncoder::Amf, ExportEncoder::Nvenc, ExportEncoder::Qsv] {
+        if available.iter().any(|e| e.id == candidate) {
+            return candidate;
+        }
+    }
+    ExportEncoder::Cpu
+}
+
+fn build_proxy_encoder_args(encoder: ExportEncoder) -> Vec<String> {
+    let raw: &[&str] = match encoder {
+        ExportEncoder::Amf => &[
+            "-c:v",
+            "h264_amf",
+            "-usage",
+            "transcoding",
+            "-quality",
+            "speed",
+            "-rc",
+            "cqp",
+            "-qp_i",
+            "26",
+            "-qp_p",
+            "26",
+            "-g",
+            "15",
+            "-bf",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+        ],
+        ExportEncoder::Nvenc => &[
+            "-c:v",
+            "h264_nvenc",
+            "-preset",
+            "p1",
+            "-rc",
+            "vbr",
+            "-cq",
+            "28",
+            "-b:v",
+            "0",
+            "-g",
+            "15",
+            "-bf",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+        ],
+        ExportEncoder::Qsv => &[
+            "-c:v",
+            "h264_qsv",
+            "-preset",
+            "veryfast",
+            "-global_quality",
+            "27",
+            "-g",
+            "15",
+            "-bf",
+            "0",
+            "-pix_fmt",
+            "nv12",
+        ],
+        ExportEncoder::Cpu | ExportEncoder::Auto => &[
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "fastdecode",
+            "-crf",
+            "27",
+            "-g",
+            "15",
+            "-keyint_min",
+            "15",
+            "-bf",
+            "0",
+            "-sc_threshold",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+        ],
+    };
+    raw.iter().map(|s| (*s).to_string()).collect()
+}
+
 fn encoder_short_name(encoder: ExportEncoder) -> &'static str {
     match encoder {
         ExportEncoder::Amf => "amf",
@@ -1786,7 +1898,7 @@ async fn run_ffmpeg_with_progress(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    apply_no_window_tokio(&mut cmd);
+    crate::tools::apply_low_priority_no_window_tokio(&mut cmd);
 
     let mut child = cmd
         .spawn()
@@ -1917,10 +2029,51 @@ async fn run_ffmpeg_with_progress(
         return Err("FFmpeg không phản hồi trong 5 phút và đã bị dừng.".to_string());
     }
 
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| format!("Lỗi chờ tiến trình FFmpeg: {}", e))?;
+    let wait_timeout = if saw_progress_end {
+        STALL_TIMEOUT
+    } else {
+        std::time::Duration::from_secs(60)
+    };
+    let wait_deadline = tokio::time::Instant::now() + wait_timeout;
+    let status = if let Some(ref mut rx) = cancel_rx {
+        loop {
+            if *rx.borrow() {
+                crate::tools::kill_process_tree(&mut child).await;
+                let _ = stderr_handle.await;
+                return Err("Đã hủy xuất video.".to_string());
+            }
+            tokio::select! {
+                _ = rx.changed() => {
+                    if *rx.borrow() {
+                        crate::tools::kill_process_tree(&mut child).await;
+                        let _ = stderr_handle.await;
+                        return Err("Đã hủy xuất video.".to_string());
+                    }
+                }
+                res = tokio::time::timeout_at(wait_deadline, child.wait()) => {
+                    match res {
+                        Ok(Ok(s)) => break s,
+                        Ok(Err(e)) => return Err(format!("Lỗi chờ tiến trình FFmpeg: {}", e)),
+                        Err(_) => {
+                            crate::tools::kill_process_tree(&mut child).await;
+                            let _ = stderr_handle.await;
+                            return Err("FFmpeg không thoát sau khi xử lý xong và đã bị dừng.".to_string());
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        match tokio::time::timeout_at(wait_deadline, child.wait()).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(format!("Lỗi chờ tiến trình FFmpeg: {}", e)),
+            Err(_) => {
+                crate::tools::kill_process_tree(&mut child).await;
+                let _ = stderr_handle.await;
+                return Err("FFmpeg không thoát sau khi xử lý xong và đã bị dừng.".to_string());
+            }
+        }
+    };
     let stderr_tail = stderr_handle.await.unwrap_or_default();
 
     if !status.success() {
@@ -1990,8 +2143,13 @@ pub fn proxy_cache_dir(save_dir: &str) -> PathBuf {
     }
 }
 
-fn compute_proxy_hash(source_path: &Path, file_len: u64, modified_secs: u64, legacy_v1: bool) -> u64 {
-    let key_str = if legacy_v1 {
+fn compute_proxy_hash_with_version(
+    source_path: &Path,
+    file_len: u64,
+    modified_secs: u64,
+    version_prefix: &str,
+) -> u64 {
+    let key_str = if version_prefix.is_empty() {
         format!(
             "{}|{}|{}",
             source_path.to_string_lossy().to_lowercase(),
@@ -2000,7 +2158,8 @@ fn compute_proxy_hash(source_path: &Path, file_len: u64, modified_secs: u64, leg
         )
     } else {
         format!(
-            "v2|{}|{}|{}",
+            "{}|{}|{}|{}",
+            version_prefix,
             source_path.to_string_lossy().to_lowercase(),
             file_len,
             modified_secs
@@ -2014,10 +2173,11 @@ fn compute_proxy_hash(source_path: &Path, file_len: u64, modified_secs: u64, leg
     hash
 }
 
-/// Removes any cached preview proxy (v2 or legacy v1) associated with `source_path`.
-pub async fn remove_proxy_for_source(save_dir: &str, source_path: &Path) {
-    let Ok(meta) = tokio::fs::metadata(source_path).await else {
-        return;
+/// Computes existing cached preview proxy file paths for `source_path` BEFORE deleting `source_path`.
+/// Necessary because the proxy cache key depends on `source_path`'s size and mtime.
+pub fn collect_proxy_candidates_in_roots_sync(roots: &[PathBuf], source_path: &Path) -> Vec<PathBuf> {
+    let Ok(meta) = std::fs::metadata(source_path) else {
+        return Vec::new();
     };
     let modified_secs = meta
         .modified()
@@ -2025,24 +2185,142 @@ pub async fn remove_proxy_for_source(save_dir: &str, source_path: &Path) {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let base_dir = proxy_cache_dir(save_dir);
-    if !base_dir.is_dir() {
-        return;
+    let mut out = Vec::new();
+    for root in roots {
+        let root_str = root.to_string_lossy();
+        let base_dir = proxy_cache_dir(&root_str);
+        if !base_dir.is_dir() {
+            continue;
+        }
+        for prefix in ["v3_480p_scrub", "v2", ""] {
+            let hash =
+                compute_proxy_hash_with_version(source_path, meta.len(), modified_secs, prefix);
+            let candidate = base_dir.join(format!("proxy_{:016x}.mp4", hash));
+            if candidate.is_file() {
+                out.push(candidate);
+            }
+        }
     }
-    for legacy_v1 in [false, true] {
-        let hash = compute_proxy_hash(source_path, meta.len(), modified_secs, legacy_v1);
-        let candidate = base_dir.join(format!("proxy_{:016x}.mp4", hash));
+    out
+}
+
+/// Removes previously collected proxy candidate files (safe to call after source file deletion).
+pub fn remove_proxy_candidates_sync(candidates: &[PathBuf]) {
+    for candidate in candidates {
         if candidate.is_file() {
-            let _ = tokio::fs::remove_file(&candidate).await;
+            let _ = std::fs::remove_file(candidate);
         }
     }
 }
 
-pub async fn create_preview_proxy_file(
+/// Removes any cached preview proxy (v3_480p_scrub, v2, or legacy v1) associated with `source_path`
+/// across all provided temp roots (e.g. SSD scratch dir and HDD save dir).
+/// Note: Call while `source_path` still exists, or use `collect_proxy_candidates_in_roots_sync` before delete.
+pub fn remove_proxy_for_source_in_roots_sync(roots: &[PathBuf], source_path: &Path) {
+    let candidates = collect_proxy_candidates_in_roots_sync(roots, source_path);
+    remove_proxy_candidates_sync(&candidates);
+}
+
+pub async fn remove_proxy_candidates(candidates: Vec<PathBuf>) {
+    if candidates.is_empty() {
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        remove_proxy_candidates_sync(&candidates);
+    })
+    .await;
+}
+
+pub async fn collect_proxy_candidates_in_roots(roots: &[PathBuf], source_path: &Path) -> Vec<PathBuf> {
+    let roots_owned = roots.to_vec();
+    let src_owned = source_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        collect_proxy_candidates_in_roots_sync(&roots_owned, &src_owned)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+pub async fn remove_proxy_for_source_in_roots(roots: &[PathBuf], source_path: &Path) {
+    let roots_owned = roots.to_vec();
+    let src_owned = source_path.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        remove_proxy_for_source_in_roots_sync(&roots_owned, &src_owned);
+    })
+    .await;
+}
+
+/// Evicts oldest cached preview proxy files (`proxy_*.mp4`) until total cache size is `<= max_bytes`.
+/// Skips files in `protected_paths`, files modified less than 60s ago, and files currently locked.
+/// Returns total bytes freed.
+pub fn prune_proxy_cache_lru(temp_root: &str, max_bytes: u64, protected_paths: &[PathBuf]) -> u64 {
+    let base_dir = proxy_cache_dir(temp_root);
+    if !base_dir.is_dir() {
+        return 0;
+    }
+    let protected_keys: HashSet<String> = protected_paths
+        .iter()
+        .map(|p| normalize_path_key(p))
+        .collect();
+    let now = std::time::SystemTime::now();
+    let mut entries: Vec<(PathBuf, u64, std::time::SystemTime, bool)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    let Ok(rd) = std::fs::read_dir(&base_dir) else {
+        return 0;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !name.starts_with("proxy_") || !name.ends_with(".mp4") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let len = meta.len();
+        total_bytes = total_bytes.saturating_add(len);
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let is_recent = now
+            .duration_since(mtime)
+            .map(|d| d < std::time::Duration::from_secs(60))
+            .unwrap_or(false);
+        let is_protected = is_recent || protected_keys.contains(&normalize_path_key(&path));
+        entries.push((path, len, mtime, is_protected));
+    }
+
+    if total_bytes <= max_bytes {
+        return 0;
+    }
+
+    entries.sort_by_key(|(_, _, mtime, _)| *mtime);
+    let mut freed: u64 = 0;
+    for (path, len, _, is_protected) in entries {
+        if total_bytes <= max_bytes {
+            break;
+        }
+        if is_protected {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+            freed = freed.saturating_add(len);
+        }
+    }
+    freed
+}
+
+pub async fn create_preview_proxy_file_with_limit(
     ffmpeg_path: &Path,
-    save_dir: &str,
+    temp_root: &str,
     source_path: &Path,
+    proxy_max_cache_gb: u64,
+    app: Option<&AppHandle>,
 ) -> Result<PathBuf, String> {
+    let save_dir = temp_root;
     if !source_path.is_file() {
         return Err(format!("Không tìm thấy file nguồn: {}", source_path.display()));
     }
@@ -2057,7 +2335,12 @@ pub async fn create_preview_proxy_file(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let hash = compute_proxy_hash(source_path, meta.len(), modified_secs, false);
+    let hash = compute_proxy_hash_with_version(
+        source_path,
+        meta.len(),
+        modified_secs,
+        "v3_480p_scrub",
+    );
 
     // Deduplicate concurrent proxy generation requests for the same source hash.
     let dedup_key = format!("{:016x}", hash);
@@ -2106,111 +2389,234 @@ pub async fn create_preview_proxy_file(
         ));
     }
 
-    let source_has_audio = probe_media_file(ffmpeg_path, source_path)
-        .await
-        .map(|p| p.has_audio)
-        .unwrap_or(true);
+    let probed = probe_media_file(ffmpeg_path, source_path).await.ok();
+    let source_has_audio = probed.as_ref().map(|p| p.has_audio).unwrap_or(true);
+    let total_dur_secs = probed
+        .as_ref()
+        .map(|p| p.duration_secs.max(1.0))
+        .unwrap_or(1.0);
+
+    let cancel_key = normalize_path_key(source_path);
+    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let map = PROXY_CANCEL_FLAGS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
+        map.lock().await.insert(cancel_key.clone(), Arc::clone(&cancel_flag));
+    }
+
+    struct ProxyCancelCleanup(String);
+    impl Drop for ProxyCancelCleanup {
+        fn drop(&mut self) {
+            let key = self.0.clone();
+            if let Some(map) = PROXY_CANCEL_FLAGS.get() {
+                if let Ok(mut guard) = map.try_lock() {
+                    guard.remove(&key);
+                }
+            }
+        }
+    }
+    let _cancel_cleanup = ProxyCancelCleanup(cancel_key.clone());
+
+    let available_encoders = detect_available_video_encoders(ffmpeg_path).await;
+    let preferred_encoder = select_proxy_encoder(&available_encoders);
+    let attempt_order = if preferred_encoder == ExportEncoder::Cpu {
+        vec![ExportEncoder::Cpu]
+    } else {
+        vec![preferred_encoder, ExportEncoder::Cpu]
+    };
 
     let tmp_path = base_dir.join(format!("proxy_{:016x}_{}.tmp.mp4", hash, Uuid::new_v4()));
-    let mut cmd = tokio::process::Command::new(ffmpeg_path);
-    cmd.args([
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-threads",
-        "2",
-        "-i",
-    ])
-    .arg(source_path)
-    .args([
-        "-vf",
-        "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=30",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-tune",
-        "fastdecode",
-        "-crf",
-        "26",
-        "-g",
-        "6",
-        "-keyint_min",
-        "6",
-        "-bf",
-        "0",
-        "-sc_threshold",
-        "0",
-        "-pix_fmt",
-        "yuv420p",
-    ]);
-    if source_has_audio {
-        cmd.args([
-            "-af",
-            "aresample=async=1",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-        ]);
-    } else {
-        cmd.arg("-an");
-    }
-    cmd.args(["-movflags", "+faststart"])
-        .arg(&tmp_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    crate::tools::apply_low_priority_no_window_tokio(&mut cmd);
+    let src_path_str = source_path.to_string_lossy().to_string();
+    let mut last_err = String::new();
+    let mut succeeded = false;
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Không chạy được FFmpeg tạo proxy: {}", e))?;
-    crate::tools::assign_child_to_app_job(&child);
-    let stderr_handle = child.stderr.take().map(|err| {
-        tokio::spawn(async move {
-            let mut lines = Vec::new();
-            let mut reader = BufReader::new(err).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                if lines.len() >= 20 {
-                    lines.remove(0);
-                }
-                lines.push(line);
-            }
-            lines.join("\n")
-        })
-    });
-
-    let wait_res = tokio::time::timeout(
-        std::time::Duration::from_secs(300),
-        child.wait(),
-    )
-    .await;
-    let status = match wait_res {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
+    for (attempt_idx, enc) in attempt_order.into_iter().enumerate() {
+        if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
             let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(format!("Lỗi chờ tiến trình FFmpeg tạo proxy: {}", e));
+            return Err("Đã hủy tạo bản xem trước mượt.".to_string());
         }
-        Err(_) => {
-            crate::tools::kill_process_tree(&mut child).await;
-            if let Some(h) = stderr_handle {
-                let _ = h.await;
-            }
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err("Tạo bản xem trước mượt quá thời gian chờ (5 phút).".to_string());
-        }
-    };
-    let err_msg = match stderr_handle {
-        Some(h) => h.await.unwrap_or_default(),
-        None => String::new(),
-    };
-
-    if !status.success() || !tmp_path.is_file() {
         let _ = tokio::fs::remove_file(&tmp_path).await;
-        return Err(format!("Tạo bản xem trước mượt thất bại: {}", err_msg.trim()));
+        let enc_label = encoder_short_name(enc).to_string();
+
+        if let Some(a) = app {
+            let _ = a.emit(
+                "editor-proxy-progress",
+                EditorProxyProgress {
+                    file_path: src_path_str.clone(),
+                    percent: 0.0,
+                    encoder_used: enc_label.clone(),
+                    status_text: if attempt_idx == 0 {
+                        format!("Đang tạo Proxy 480p ({})...", enc_label.to_uppercase())
+                    } else {
+                        "GPU không khả dụng, đang thử lại bằng CPU...".to_string()
+                    },
+                },
+            );
+        }
+
+        let mut cmd = tokio::process::Command::new(ffmpeg_path);
+        cmd.args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-progress",
+            "pipe:1",
+            "-nostats",
+        ]);
+        if enc == ExportEncoder::Cpu {
+            cmd.args(["-threads", "2"]);
+        }
+        cmd.arg("-i").arg(source_path).args([
+            "-vf",
+            "scale='min(854,iw)':'min(480,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=24",
+        ]);
+        cmd.args(build_proxy_encoder_args(enc));
+        if source_has_audio {
+            cmd.args(["-af", "aresample=async=1", "-c:a", "aac", "-b:a", "96k"]);
+        } else {
+            cmd.arg("-an");
+        }
+        cmd.args(["-movflags", "+faststart"])
+            .arg(&tmp_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        crate::tools::apply_low_priority_no_window_tokio(&mut cmd);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = format!("Không chạy được FFmpeg tạo proxy ({}): {}", enc_label, e);
+                continue;
+            }
+        };
+        crate::tools::assign_child_to_app_job(&child);
+
+        let stderr_handle = child.stderr.take().map(|err| {
+            tokio::spawn(async move {
+                let mut lines = Vec::new();
+                let mut reader = BufReader::new(err).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    if lines.len() >= 20 {
+                        lines.remove(0);
+                    }
+                    lines.push(line);
+                }
+                lines.join("\n")
+            })
+        });
+
+        let last_progress_at = Arc::new(tokio::sync::Mutex::new(std::time::Instant::now()));
+        let progress_handle = child.stdout.take().map(|stdout| {
+            let app_opt = app.cloned();
+            let sp = src_path_str.clone();
+            let el = enc_label.clone();
+            let lpa = Arc::clone(&last_progress_at);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stdout).lines();
+                let mut last_emit =
+                    std::time::Instant::now() - std::time::Duration::from_secs(2);
+                while let Ok(Some(line)) = reader.next_line().await {
+                    *lpa.lock().await = std::time::Instant::now();
+                    if let Some(out_secs) = crate::vod_tools::parse_ffmpeg_out_time_us(&line) {
+                        if last_emit.elapsed() >= std::time::Duration::from_millis(500) {
+                            last_emit = std::time::Instant::now();
+                            let pct = ((out_secs / total_dur_secs) * 99.0).clamp(0.0, 99.0);
+                            if let Some(ref a) = app_opt {
+                                let _ = a.emit(
+                                    "editor-proxy-progress",
+                                    EditorProxyProgress {
+                                        file_path: sp.clone(),
+                                        percent: pct,
+                                        encoder_used: el.clone(),
+                                        status_text: format!(
+                                            "Đang tạo Proxy 480p ({})... {}%",
+                                            el.to_uppercase(),
+                                            pct.round()
+                                        ),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            })
+        });
+
+        const PROXY_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+        let status = loop {
+            if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                crate::tools::kill_process_tree(&mut child).await;
+                if let Some(h) = progress_handle {
+                    let _ = h.await;
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.await;
+                }
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err("Đã hủy tạo bản xem trước mượt.".to_string());
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break Ok(st),
+                Ok(None) => {
+                    if last_progress_at.lock().await.elapsed() >= PROXY_STALL_TIMEOUT {
+                        crate::tools::kill_process_tree(&mut child).await;
+                        break Err(
+                            "Tạo bản xem trước mượt bị đứng quá 3 phút không có tiến trình."
+                                .to_string(),
+                        );
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                Err(e) => break Err(format!("Lỗi chờ tiến trình FFmpeg tạo proxy: {}", e)),
+            }
+        };
+
+        if let Some(h) = progress_handle {
+            let _ = h.await;
+        }
+        let err_msg = match stderr_handle {
+            Some(h) => h.await.unwrap_or_default(),
+            None => String::new(),
+        };
+
+        match status {
+            Ok(st) if st.success() && tmp_path.is_file() => {
+                succeeded = true;
+                if let Some(a) = app {
+                    let _ = a.emit(
+                        "editor-proxy-progress",
+                        EditorProxyProgress {
+                            file_path: src_path_str.clone(),
+                            percent: 100.0,
+                            encoder_used: enc_label,
+                            status_text: "Đã tạo xong bản xem trước mượt!".to_string(),
+                        },
+                    );
+                }
+                break;
+            }
+            Ok(_) => {
+                last_err = format!(
+                    "Tạo bản xem trước mượt thất bại ({}): {}",
+                    enc_label,
+                    err_msg.trim()
+                );
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+
+    if !succeeded {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(if last_err.is_empty() {
+            "Tạo bản xem trước mượt thất bại.".to_string()
+        } else {
+            last_err
+        });
     }
 
     if tokio::fs::rename(&tmp_path, &proxy_path).await.is_err() {
@@ -2222,9 +2628,20 @@ pub async fn create_preview_proxy_file(
         return Err("Không lưu được file proxy xem trước.".to_string());
     }
 
+    if proxy_max_cache_gb > 0 {
+        let root_owned = temp_root.to_string();
+        let max_bytes = proxy_max_cache_gb.saturating_mul(1024 * 1024 * 1024);
+        let keep = vec![proxy_path.clone()];
+        let _ = tokio::task::spawn_blocking(move || {
+            prune_proxy_cache_lru(&root_owned, max_bytes, &keep)
+        })
+        .await;
+    }
+
     Ok(proxy_path)
 }
 
+#[cfg(test)]
 pub async fn run_editor_export(
     ffmpeg_path: &Path,
     save_dir: &str,
@@ -2245,9 +2662,11 @@ pub async fn run_editor_export(
     .await
 }
 
-pub async fn run_editor_export_with_queue(
+#[allow(clippy::too_many_arguments)]
+pub async fn run_editor_export_with_temp_root(
     ffmpeg_path: &Path,
     save_dir: &str,
+    temp_root: &str,
     req: &EditorExportRequest,
     app: Option<&AppHandle>,
     cancel_rx: Option<&mut watch::Receiver<bool>>,
@@ -2258,6 +2677,7 @@ pub async fn run_editor_export_with_queue(
     run_editor_export_inner(
         ffmpeg_path,
         save_dir,
+        Some(temp_root),
         req,
         app,
         cancel_rx,
@@ -2809,6 +3229,7 @@ async fn encode_segment_batch(
     .await
 }
 
+#[cfg(test)]
 pub async fn run_editor_export_with_job_id(
     ffmpeg_path: &Path,
     save_dir: &str,
@@ -2821,6 +3242,7 @@ pub async fn run_editor_export_with_job_id(
     run_editor_export_inner(
         ffmpeg_path,
         save_dir,
+        None,
         req,
         app,
         cancel_rx,
@@ -2835,6 +3257,7 @@ pub async fn run_editor_export_with_job_id(
 async fn run_editor_export_inner(
     ffmpeg_path: &Path,
     save_dir: &str,
+    temp_root_override: Option<&str>,
     req: &EditorExportRequest,
     app: Option<&AppHandle>,
     mut cancel_rx: Option<&mut watch::Receiver<bool>>,
@@ -2908,8 +3331,27 @@ async fn run_editor_export_inner(
         .ok_or_else(|| "Thiếu thông tin video đầu tiên.".to_string())?;
     let multi_clip = probed_cache.len() > 1;
     let first_sar = normalized_sar(first_info.sar.as_deref());
-    let all_same_format = (!multi_clip
-        || probed_cache.values().all(|m| !m.used_fallback_defaults))
+    let first_ext = flat_segments
+        .first()
+        .and_then(|s| s.file_path.extension())
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let all_same_container = !multi_clip
+        || flat_segments.iter().all(|s| {
+            let ext = s
+                .file_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            let a_adts = matches!(first_ext.as_str(), "ts" | "flv");
+            let b_adts = matches!(ext.as_str(), "ts" | "flv");
+            a_adts == b_adts
+        });
+    let all_same_format = all_same_container
+        && (!multi_clip
+            || probed_cache.values().all(|m| !m.used_fallback_defaults))
         && probed_cache.values().all(|m| {
             is_mp4_safe_vcodec(m.vcodec.as_deref())
                 && (!m.has_audio || is_mp4_safe_acodec(m.acodec.as_deref()))
@@ -2959,7 +3401,10 @@ async fn run_editor_export_inner(
     let logo_active = req
         .logo_overlay
         .as_ref()
-        .map(|l| l.enabled && Path::new(&l.image_path).is_file())
+        .map(|l| {
+            let p = Path::new(&l.image_path);
+            l.enabled && p.is_file() && crate::security::is_allowed_image_extension(p)
+        })
         .unwrap_or(false);
 
     // Multi-segment stream-copy with non-keyframe trims causes severe A/V desync when
@@ -2968,10 +3413,16 @@ async fn run_editor_export_inner(
     let has_multi_segment_trim =
         flat_segments.len() > 1 && flat_segments.iter().any(FlatSegment::is_trimmed);
 
+    let normalized_rotate = ((req.rotate_deg % 360) + 360) % 360;
+    let effective_rotate = if matches!(normalized_rotate, 90 | 180 | 270) {
+        normalized_rotate
+    } else {
+        0
+    };
     let can_fast_copy = !req.frame_accurate
         && !has_multi_segment_trim
         && req.crop.is_none()
-        && req.rotate_deg.is_multiple_of(360)
+        && effective_rotate == 0
         && !req.flip_h
         && !req.flip_v
         && (speed - 1.0).abs() < 0.001
@@ -3009,14 +3460,19 @@ async fn run_editor_export_inner(
             min_required_bytes as f64 / (1024.0 * 1024.0)
         ));
     }
-    if is_chunked_reencode && !save_dir.trim().is_empty() {
-        let save_dir_norm = normalize_path_key(Path::new(save_dir));
+    let effective_temp_root = temp_root_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(save_dir);
+    if is_chunked_reencode && !effective_temp_root.trim().is_empty() {
+        let tmp_root_norm = normalize_path_key(Path::new(effective_temp_root));
         let out_dir_norm = normalize_path_key(&out_dir);
-        if save_dir_norm != out_dir_norm {
-            let (tmp_free_bytes, _) = crate::tools::query_disk_space_async(save_dir).await;
+        if tmp_root_norm != out_dir_norm {
+            let (tmp_free_bytes, _) =
+                crate::tools::query_disk_space_async(effective_temp_root).await;
             if tmp_free_bytes > 0 && tmp_free_bytes < min_required_bytes {
                 return Err(format!(
-                    "Không đủ dung lượng tạm trên thư mục lưu để xuất nhiều đoạn (còn {:.1} MB, cần tối thiểu {:.1} MB).",
+                    "Không đủ dung lượng tạm để xuất nhiều đoạn (còn {:.1} MB, cần tối thiểu {:.1} MB).",
                     tmp_free_bytes as f64 / (1024.0 * 1024.0),
                     min_required_bytes as f64 / (1024.0 * 1024.0)
                 ));
@@ -3036,7 +3492,9 @@ async fn run_editor_export_inner(
         .unwrap_or("edited");
     let tmp_out_path = out_dir.join(format!(".{}.{}.tmp.mp4", out_stem, short_id));
     let _ = tokio::fs::remove_file(&tmp_out_path).await;
-    let tmp_dir = PathBuf::from(save_dir).join(".tmp_editor").join(&job_id);
+    let tmp_dir = PathBuf::from(effective_temp_root)
+        .join(".tmp_editor")
+        .join(&job_id);
     tokio::fs::create_dir_all(&tmp_dir)
         .await
         .map_err(|e| format!("Không tạo được thư mục tạm: {}", e))?;
@@ -3063,13 +3521,21 @@ async fn run_editor_export_inner(
             if seg.start_secs > 0.05 {
                 args.push("-ss".to_string());
                 args.push(format!("{:.3}", seg.start_secs));
+                if seg.is_trimmed() {
+                    // Keep input timestamps with -to so keyframe snap does not truncate the tail.
+                    args.push("-copyts".to_string());
+                }
             }
             args.push("-i".to_string());
             args.push(seg.file_path.to_string_lossy().to_string());
             if seg.is_trimmed() {
-                // Place -t AFTER -i as an output option so video and audio stop cleanly together.
-                args.push("-t".to_string());
-                args.push(format!("{:.3}", seg.duration_secs));
+                if seg.start_secs > 0.05 {
+                    args.push("-to".to_string());
+                    args.push(format!("{:.3}", seg.start_secs + seg.duration_secs));
+                } else {
+                    args.push("-t".to_string());
+                    args.push(format!("{:.3}", seg.duration_secs));
+                }
             }
             args.extend([
                 "-map".to_string(),
@@ -3450,7 +3916,7 @@ async fn run_editor_export_inner(
                             progress_range: (91.0, 99.0),
                             progress_queue,
                         },
-                        cancel_rx.as_deref_mut(),
+                        cancel_rx,
                     )
                     .await
                 }
@@ -4514,5 +4980,75 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn proxy_encoder_prefers_amf_and_uses_fast_scrub_keyframes() {
+        let with_amf = vec![
+            AvailableVideoEncoder {
+                id: ExportEncoder::Amf,
+                label: "GPU AMD (AMF)".to_string(),
+                codec: "h264_amf".to_string(),
+                hardware: true,
+            },
+            AvailableVideoEncoder {
+                id: ExportEncoder::Cpu,
+                label: "CPU (libx264)".to_string(),
+                codec: "libx264".to_string(),
+                hardware: false,
+            },
+        ];
+        assert_eq!(select_proxy_encoder(&with_amf), ExportEncoder::Amf);
+
+        let amf_args = build_proxy_encoder_args(ExportEncoder::Amf);
+        assert!(amf_args.contains(&"h264_amf".to_string()));
+        assert!(amf_args.contains(&"-g".to_string()));
+        assert!(amf_args.contains(&"15".to_string()));
+        assert!(amf_args.contains(&"-bf".to_string()));
+        assert!(amf_args.contains(&"0".to_string()));
+
+        let cpu_only = vec![AvailableVideoEncoder {
+            id: ExportEncoder::Cpu,
+            label: "CPU (libx264)".to_string(),
+            codec: "libx264".to_string(),
+            hardware: false,
+        }];
+        assert_eq!(select_proxy_encoder(&cpu_only), ExportEncoder::Cpu);
+    }
+
+    #[test]
+    fn prune_proxy_cache_lru_evicts_oldest_and_respects_protected() {
+        let root = std::env::temp_dir().join(format!("sv_lru_test_{}", Uuid::new_v4()));
+        let proxies = proxy_cache_dir(&root.to_string_lossy());
+        std::fs::create_dir_all(&proxies).unwrap();
+
+        let p_old = proxies.join("proxy_0000000000000001.mp4");
+        let p_prot = proxies.join("proxy_0000000000000002.mp4");
+        let p_mid = proxies.join("proxy_0000000000000003.mp4");
+        std::fs::write(&p_old, vec![0u8; 4000]).unwrap();
+        std::fs::write(&p_prot, vec![0u8; 4000]).unwrap();
+        std::fs::write(&p_mid, vec![0u8; 4000]).unwrap();
+
+        let now = std::time::SystemTime::now();
+        let set_age = |p: &Path, secs: u64| {
+            let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+            f.set_modified(now - std::time::Duration::from_secs(secs)).unwrap();
+        };
+        set_age(&p_old, 600);
+        set_age(&p_prot, 500);
+        set_age(&p_mid, 300);
+
+        // Max 4500 bytes, protect p_prot -> p_old (4000) and p_mid (4000) evicted, p_prot kept (4000 <= 4500).
+        let freed = prune_proxy_cache_lru(
+            &root.to_string_lossy(),
+            4500,
+            std::slice::from_ref(&p_prot),
+        );
+        assert_eq!(freed, 8000);
+        assert!(!p_old.exists());
+        assert!(!p_mid.exists());
+        assert!(p_prot.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

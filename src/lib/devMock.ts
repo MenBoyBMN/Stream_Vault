@@ -47,8 +47,16 @@ const MOCK_PLATFORMS: PlatformSpec[] = [
   { id: "kick", label: "Kick", shortTag: "KK", category: "Phổ biến & Gaming", defaultImpersonate: true, minPollSecs: 30, supportsStreamlink: true, urlExample: "https://kick.com/username", supportsInAppLogin: true },
   { id: "tiktok", label: "TikTok Live", shortTag: "TT", category: "Mạng xã hội", defaultImpersonate: true, minPollSecs: 45, supportsStreamlink: false, urlExample: "https://www.tiktok.com/@username/live", supportsInAppLogin: true },
   { id: "facebook", label: "Facebook Live", shortTag: "FB", category: "Mạng xã hội", defaultImpersonate: true, minPollSecs: 60, supportsStreamlink: false, urlExample: "https://www.facebook.com/page/live", supportsInAppLogin: true },
+  { id: "bigo", label: "Bigo Live", shortTag: "BG", category: "Mạng xã hội", defaultImpersonate: true, minPollSecs: 45, supportsStreamlink: false, urlExample: "https://www.bigo.tv/username", supportsInAppLogin: true },
+  { id: "bilibili", label: "Bilibili Live", shortTag: "BL", category: "Mạng xã hội", defaultImpersonate: false, minPollSecs: 45, supportsStreamlink: true, urlExample: "https://live.bilibili.com/12345", supportsInAppLogin: true },
+  { id: "twitCasting", label: "TwitCasting", shortTag: "TC", category: "Mạng xã hội", defaultImpersonate: false, minPollSecs: 45, supportsStreamlink: true, urlExample: "https://twitcasting.tv/username", supportsInAppLogin: true },
   { id: "directStream", label: "Luồng trực tiếp", shortTag: "RAW", category: "Trực tiếp & Khác", defaultImpersonate: false, minPollSecs: 20, supportsStreamlink: false, urlExample: "https://example.com/live/index.m3u8", supportsInAppLogin: false },
+  { id: "generic", label: "Khác", shortTag: "WEB", category: "Trực tiếp & Khác", defaultImpersonate: false, minPollSecs: 60, supportsStreamlink: false, urlExample: "https://example.com/live", supportsInAppLogin: false },
   { id: "chaturbate", label: "Chaturbate", shortTag: "CB", category: "Mở rộng (18+)", defaultImpersonate: true, minPollSecs: 30, supportsStreamlink: true, urlExample: "https://chaturbate.com/streamer/", supportsInAppLogin: true },
+  { id: "stripchat", label: "Stripchat", shortTag: "SC", category: "Mở rộng (18+)", defaultImpersonate: true, minPollSecs: 30, supportsStreamlink: false, urlExample: "https://stripchat.com/streamer", supportsInAppLogin: true },
+  { id: "bongaCams", label: "BongaCams", shortTag: "BC", category: "Mở rộng (18+)", defaultImpersonate: true, minPollSecs: 30, supportsStreamlink: true, urlExample: "https://bongacams.com/streamer", supportsInAppLogin: true },
+  { id: "cam4", label: "CAM4", shortTag: "C4", category: "Mở rộng (18+)", defaultImpersonate: true, minPollSecs: 30, supportsStreamlink: true, urlExample: "https://www.cam4.com/streamer", supportsInAppLogin: true },
+  { id: "camSoda", label: "CamSoda", shortTag: "CS", category: "Mở rộng (18+)", defaultImpersonate: true, minPollSecs: 30, supportsStreamlink: true, urlExample: "https://www.camsoda.com/streamer", supportsInAppLogin: true },
   { id: "myFreeCams", label: "MyFreeCams", shortTag: "MFC", category: "Mở rộng (18+)", defaultImpersonate: false, minPollSecs: 25, supportsStreamlink: false, urlExample: "https://app.myfreecams.com/room/ten_phong", supportsInAppLogin: true },
   { id: "sinParty", label: "SinParty", shortTag: "SP", category: "Mở rộng (18+)", defaultImpersonate: false, minPollSecs: 25, supportsStreamlink: false, urlExample: "https://sinparty.com/live/ten_phong", supportsInAppLogin: true },
 ];
@@ -73,6 +81,9 @@ const MOCK_STATE: AppStateSnapshot = {
     streamlinkVersion: "7.0.0",
     diskFreeBytes: 248 * 1024 * 1024 * 1024,
     diskTotalBytes: 512 * 1024 * 1024 * 1024,
+    scratchDiskFreeBytes: 0,
+    scratchDiskTotalBytes: 0,
+    scratchDirActive: false,
     saveDirUsedBytes: 42.6 * 1024 * 1024 * 1024,
     toolAutoUpdate: {
       phase: "idle",
@@ -85,12 +96,60 @@ const MOCK_STATE: AppStateSnapshot = {
   },
   settings: {
     saveDir: "D:\\Videos\\StreamVault",
+    scratchDir: null,
+    scratchMinFreeGb: 15,
+    proxyMaxCacheGb: 12,
+    maxConcurrentFinalizes: 1,
+    internetSpeedMbps: 0,
+    minDurationSkipSplitAndRecovery: true,
     defaultResolution: "1080p",
     pollIntervalSecs: 45,
     gracePeriodSecs: 240,
+    minRecordingDurationSecs: 300,
     maxConcurrentRecordings: 5,
     minFreeDiskGb: 10,
     maxFolderSizeGb: 100,
+    folderLayoutPreset: "platformChannel",
+    filenameTemplate: "{date}_{time}_{channel}_p{part}",
+    autoSplitMaxMinutes: 0,
+    autoSplitMaxMb: 0,
+    autoPruneEnabled: false,
+    autoPruneTargetPercent: 85,
+    autoPruneMaxAgeDays: 0,
+    notifications: {
+      enabled: false,
+      telegram: {
+        enabled: false,
+        botToken: "",
+        chatId: "",
+        interactiveBotEnabled: false,
+      },
+      discord: {
+        enabled: false,
+        webhookUrl: "",
+      },
+      customWebhook: {
+        enabled: false,
+        url: "",
+        secretHeaderName: null,
+        secretHeaderValue: null,
+      },
+      events: {
+        liveDetected: true,
+        recordingStarted: true,
+        recordingFinished: true,
+        autoSplitPart: false,
+        autoPruned: true,
+        authExpired: true,
+        storageOrDiskFull: true,
+        errors: true,
+      },
+      privacy: {
+        maskDetails: null,
+        attachSnapshotNormal: true,
+        attachSnapshotAdult: false,
+      },
+    },
     minimizeToTray: true,
     discreetMode: true,
     ghostMode: false,
@@ -754,7 +813,7 @@ let mockActivityLogs: ActivityLogEntry[] = [
     category: "finalize",
     stage: "remux_ffmpeg_attempt_fail",
     summary: "Đóng gói MP4 thất bại (đã giữ file tạm để khôi phục): Invalid data found when processing input",
-    channelId: "ch-2",
+    channelId: "ch-3",
     channelName: "shroud",
     platform: "twitch",
     sessionId: "sess-demo-1",
@@ -772,7 +831,7 @@ let mockActivityLogs: ActivityLogEntry[] = [
     category: "recording",
     stage: "recording_unexpected_exit",
     summary: "Mất luồng (HTTP 403 Forbidden) — chờ nối lại...",
-    channelId: "ch-2",
+    channelId: "ch-3",
     channelName: "shroud",
     platform: "twitch",
     sessionId: "sess-demo-1",
@@ -790,7 +849,7 @@ let mockActivityLogs: ActivityLogEntry[] = [
     category: "recording",
     stage: "recording_started",
     summary: "Bắt đầu ghi hình Phần 1 (HlsRelay, 1080p)",
-    channelId: "ch-2",
+    channelId: "ch-3",
     channelName: "shroud",
     platform: "twitch",
     sessionId: "sess-demo-1",
@@ -808,7 +867,7 @@ let mockActivityLogs: ActivityLogEntry[] = [
     category: "signal",
     stage: "live_detected",
     summary: "Phát hiện kênh đang phát trực tiếp (1080p60)",
-    channelId: "ch-2",
+    channelId: "ch-3",
     channelName: "shroud",
     platform: "twitch",
     sessionId: "sess-demo-1",
@@ -951,24 +1010,48 @@ export function getMockActivityLogSummary(): Promise<ActivityLogSummary> {
     };
   });
 
-  const issueClusters: IssueCluster[] = mockActivityLogs
-    .filter((e) => e.level === "error" || e.level === "warn")
-    .map((e) => ({
-      category: e.category,
-      stage: e.stage,
-      errorCode: e.errorCode ?? `${e.level.toUpperCase()}_${e.stage.toUpperCase()}`,
-      latestLevel: e.level,
-      count: 1,
-      latestTs: e.ts,
-      latestEntryId: e.id,
-      sampleSummary: e.summary,
-      affectedChannels: e.channelName ? [e.channelName] : [],
-      sampleChannelId: e.channelId,
-      samplePlatform: e.platform,
-      sampleDetails: e.details,
-      sampleSessionId: e.sessionId,
-      sampleJobId: e.jobId,
-    }));
+  const clusterMap = new Map<string, IssueCluster>();
+  for (const e of mockActivityLogs) {
+    if (e.level !== "error" && e.level !== "warn") continue;
+    const errorCode = e.errorCode ?? `${e.level.toUpperCase()}_${e.stage.toUpperCase()}`;
+    const key = `${e.category}|${e.stage}|${errorCode}`;
+    const existing = clusterMap.get(key);
+    if (existing) {
+      existing.count += 1;
+      if (e.channelName && !existing.affectedChannels.includes(e.channelName)) {
+        existing.affectedChannels.push(e.channelName);
+      }
+      if (e.ts > existing.latestTs) {
+        existing.latestTs = e.ts;
+        existing.latestEntryId = e.id;
+        existing.latestLevel = e.level;
+        existing.sampleSummary = e.summary;
+        existing.sampleDetails = e.details;
+        existing.sampleChannelId = e.channelId;
+        existing.samplePlatform = e.platform;
+        existing.sampleSessionId = e.sessionId;
+        existing.sampleJobId = e.jobId;
+      }
+    } else {
+      clusterMap.set(key, {
+        category: e.category,
+        stage: e.stage,
+        errorCode,
+        latestLevel: e.level,
+        count: 1,
+        latestTs: e.ts,
+        latestEntryId: e.id,
+        sampleSummary: e.summary,
+        affectedChannels: e.channelName ? [e.channelName] : [],
+        sampleChannelId: e.channelId,
+        samplePlatform: e.platform,
+        sampleDetails: e.details,
+        sampleSessionId: e.sessionId,
+        sampleJobId: e.jobId,
+      });
+    }
+  }
+  const issueClusters: IssueCluster[] = Array.from(clusterMap.values());
 
   return Promise.resolve({
     totalEntries: mockActivityLogs.length,

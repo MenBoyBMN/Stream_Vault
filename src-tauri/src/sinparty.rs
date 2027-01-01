@@ -70,9 +70,9 @@ fn build_sinparty_http_client(
     force_ipv4: bool,
     timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
-    static CLIENT_CACHE: OnceLock<
-        std::sync::Mutex<HashMap<(Option<String>, bool, u64), reqwest::Client>>,
-    > = OnceLock::new();
+    type SinpartyClientCache =
+        std::sync::Mutex<HashMap<(Option<String>, bool, u64), reqwest::Client>>;
+    static CLIENT_CACHE: OnceLock<SinpartyClientCache> = OnceLock::new();
     let cache = CLIENT_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let proxy_key = effective_proxy
         .map(str::trim)
@@ -178,9 +178,10 @@ fn take_fresh_sincam_live(slug: &str) -> Option<SinCamLiveInfo> {
     None
 }
 
-fn sincam_hash_cache() -> &'static std::sync::Mutex<HashMap<String, (Instant, Option<String>)>> {
-    static CACHE: OnceLock<std::sync::Mutex<HashMap<String, (Instant, Option<String>)>>> =
-        OnceLock::new();
+type SincamHashCache = std::sync::Mutex<HashMap<String, (Instant, Option<String>)>>;
+
+fn sincam_hash_cache() -> &'static SincamHashCache {
+    static CACHE: OnceLock<SincamHashCache> = OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
@@ -463,10 +464,8 @@ pub(crate) fn parse_hls_master_with_audio(
                     "BANDWIDTH" => {
                         bw = v.trim().parse::<u64>().unwrap_or(0);
                     }
-                    "AUDIO" => {
-                        if !v.trim().is_empty() {
-                            audio_group = Some(v.trim().to_string());
-                        }
+                    "AUDIO" if !v.trim().is_empty() => {
+                        audio_group = Some(v.trim().to_string());
                     }
                     _ => {}
                 }

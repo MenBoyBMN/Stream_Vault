@@ -65,11 +65,11 @@ fn finalize_stem(raw: &str, fallback: &str) -> String {
     }
 
     let trimmed = collapsed
-        .trim_matches(|c: char| c == '.' || c == ' ' || c == '_' || c == '-')
+        .trim_matches(['.', ' ', '_', '-'])
         .chars()
         .take(MAX_STEM_CHARS)
         .collect::<String>()
-        .trim_end_matches(|c: char| c == '.' || c == ' ' || c == '_' || c == '-')
+        .trim_end_matches(['.', ' ', '_', '-'])
         .to_string();
 
     if trimmed.is_empty() {
@@ -77,6 +77,7 @@ fn finalize_stem(raw: &str, fallback: &str) -> String {
     }
 
     // Check the base segment before any `.` so `CON.2026` / `NUL.mp4` are caught too.
+    // On Windows Win32 APIs, the device name is the prefix before the first dot, so prefix `_`!
     let base_device = trimmed.split('.').next().unwrap_or(&trimmed);
     let upper = base_device.trim().to_ascii_uppercase();
     if matches!(
@@ -104,14 +105,13 @@ fn finalize_stem(raw: &str, fallback: &str) -> String {
             | "LPT8"
             | "LPT9"
     ) {
-        format!("{}_", trimmed)
+        format!("_{}", trimmed)
     } else {
         trimmed
     }
 }
 
 /// Clamps a rendered stem so `dir/<stem>.mp4` stays safely under Windows `MAX_PATH`.
-#[allow(dead_code)]
 pub fn clamp_stem_for_max_path(dir: &std::path::Path, stem: &str, ext: &str) -> String {
     const SAFE_MAX_PATH_CHARS: usize = 240;
     let dir_len = dir.to_string_lossy().chars().count();
@@ -123,7 +123,7 @@ pub fn clamp_stem_for_max_path(dir: &std::path::Path, stem: &str, ext: &str) -> 
         stem.chars()
             .take(max_stem)
             .collect::<String>()
-            .trim_end_matches(|c: char| c == '.' || c == ' ' || c == '_' || c == '-')
+            .trim_end_matches(['.', ' ', '_', '-'])
             .to_string()
     }
 }
@@ -370,7 +370,7 @@ mod tests {
             resolution: None,
             started_at_local: sample_dt(),
         };
-        assert_eq!(render_filename_stem("{channel}", &ctx_reserved), "CON_");
+        assert_eq!(render_filename_stem("{channel}", &ctx_reserved), "_CON");
 
         let ctx_dotted_reserved = FilenameTemplateContext {
             channel_name: "CON.2026",
@@ -378,7 +378,7 @@ mod tests {
         };
         assert_eq!(
             render_filename_stem("{channel}", &ctx_dotted_reserved),
-            "CON.2026_"
+            "_CON.2026"
         );
 
         let ctx_literal_token = FilenameTemplateContext {

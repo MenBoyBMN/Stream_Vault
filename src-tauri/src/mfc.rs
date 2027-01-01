@@ -63,8 +63,9 @@ fn build_mfc_http_client(
     force_ipv4: bool,
     timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
-    static CLIENT_CACHE: OnceLock<std::sync::Mutex<HashMap<(Option<String>, bool, u64), reqwest::Client>>> =
-        OnceLock::new();
+    type MfcClientCache =
+        std::sync::Mutex<HashMap<(Option<String>, bool, u64), reqwest::Client>>;
+    static CLIENT_CACHE: OnceLock<MfcClientCache> = OnceLock::new();
     let cache = CLIENT_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let proxy_key = effective_proxy
         .map(str::trim)
@@ -364,9 +365,13 @@ async fn connect_tcp_direct(
     port: u16,
     force_ipv4: bool,
 ) -> Result<TcpStream, String> {
-    let addrs = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|e| format!("Không phân giải được {}: {}", host, e))?;
+    let addrs = tokio::time::timeout(
+        Duration::from_secs(6),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| format!("Hết thời gian phân giải tên miền {}", host))?
+    .map_err(|e| format!("Không phân giải được {}: {}", host, e))?;
     let mut selected: Vec<std::net::SocketAddr> = addrs.collect();
     if force_ipv4 {
         let ipv4: Vec<_> = selected.iter().copied().filter(|a| a.is_ipv4()).collect();
@@ -648,12 +653,20 @@ async fn lookup_mfc_model_on_host(
     force_ipv4: bool,
 ) -> Result<MfcLookupOutcome, String> {
     let mut ws = connect_mfc_ws(wchat_host, effective_proxy, force_ipv4).await?;
-    ws.send(Message::Text("fcsws_20180422\n\0".to_string()))
-        .await
-        .map_err(|e| format!("Lỗi gửi handshake MFC: {}", e))?;
-    ws.send(Message::Text("1 0 0 20071025 0 1/guest:guest\n\0".to_string()))
-        .await
-        .map_err(|e| format!("Lỗi gửi login guest MFC: {}", e))?;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        ws.send(Message::Text("fcsws_20180422\n\0".to_string())),
+    )
+    .await
+    .map_err(|_| "Hết thời gian gửi handshake MFC.".to_string())?
+    .map_err(|e| format!("Lỗi gửi handshake MFC: {}", e))?;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        ws.send(Message::Text("1 0 0 20071025 0 1/guest:guest\n\0".to_string())),
+    )
+    .await
+    .map_err(|_| "Hết thời gian gửi login guest MFC.".to_string())?
+    .map_err(|e| format!("Lỗi gửi login guest MFC: {}", e))?;
 
     let mut sent_lookup = false;
     let res = tokio::time::timeout(Duration::from_secs(8), async {
@@ -702,7 +715,7 @@ async fn lookup_mfc_model_on_host(
     })
     .await;
 
-    let _ = ws.close(None).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), ws.close(None)).await;
     match res {
         Ok(inner) => inner,
         Err(_) => Err("Hết thời gian chờ phản hồi trạng thái từ MyFreeCams.".to_string()),

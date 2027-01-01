@@ -62,6 +62,7 @@ export function PrivacyBossPinSection({
     nextEnabled = bossEnabled,
     nextShortcut = bossShortcut
   ) => {
+    const prevEnabled = settings.bossKeyEnabled ?? true;
     setSavingBoss(true);
     setFeedback(null);
     try {
@@ -74,6 +75,7 @@ export function PrivacyBossPinSection({
           : "Đã tắt Global Boss Key.",
       });
     } catch (err) {
+      setBossEnabled(prevEnabled);
       setFeedback({ type: "err", text: formatError(err) });
     } finally {
       setSavingBoss(false);
@@ -285,7 +287,11 @@ export function PrivacyBossPinSection({
         <div className="flex items-center gap-2 flex-wrap">
           <button
             type="button"
-            disabled={savingPin || newPin.length < 4}
+            disabled={
+              savingPin ||
+              (!settings.appPinEnabled && newPin.length < 4) ||
+              (settings.appPinEnabled && newPin.length > 0 && newPin.length < 4)
+            }
             onClick={() => void handleSetPin()}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg sv-btn-primary text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
           >
@@ -294,7 +300,13 @@ export function PrivacyBossPinSection({
             ) : (
               <Lock className="w-3 h-3" />
             )}
-            <span>{settings.appPinEnabled ? "Cập nhật PIN" : "Bật khóa PIN"}</span>
+            <span>
+              {settings.appPinEnabled
+                ? newPin.length === 0
+                  ? "Lưu chính sách PIN"
+                  : "Cập nhật PIN"
+                : "Bật khóa PIN"}
+            </span>
           </button>
 
           {settings.appPinEnabled && (

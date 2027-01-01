@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -748,8 +749,14 @@ pub struct CloudSyncSettings {
     pub bandwidth_limit_mbps: u32,
     #[serde(default)]
     pub delete_local_after_upload: bool,
+    #[serde(default = "default_local_drive_delete_delay_mins")]
+    pub local_drive_delete_delay_mins: u32,
     #[serde(default)]
     pub post_process_command: Option<String>,
+}
+
+fn default_local_drive_delete_delay_mins() -> u32 {
+    15
 }
 
 impl Default for CloudSyncSettings {
@@ -764,9 +771,23 @@ impl Default for CloudSyncSettings {
             max_concurrent_uploads: 1,
             bandwidth_limit_mbps: 0,
             delete_local_after_upload: false,
+            local_drive_delete_delay_mins: default_local_drive_delete_delay_mins(),
             post_process_command: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingLocalDelete {
+    pub id: String,
+    pub recording_id: String,
+    pub file_name: String,
+    pub src_path: String,
+    pub dst_path: String,
+    pub expected_bytes: u64,
+    pub created_at: String,
+    pub delete_after_utc: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -851,6 +872,15 @@ pub struct VodDownloadJob {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QuickMergeFaststartMode {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MergeRecordingsRequest {
@@ -858,6 +888,8 @@ pub struct MergeRecordingsRequest {
     pub output_title: Option<String>,
     #[serde(default)]
     pub delete_sources_after_merge: bool,
+    #[serde(default)]
+    pub faststart_mode: QuickMergeFaststartMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -869,6 +901,22 @@ pub struct MergeRecordingsResult {
 
 fn default_boss_key_enabled() -> bool {
     true
+}
+
+fn default_min_recording_duration_secs() -> u64 {
+    300
+}
+
+fn default_scratch_min_free_gb() -> u64 {
+    15
+}
+
+fn default_proxy_max_cache_gb() -> u64 {
+    12
+}
+
+fn default_max_concurrent_finalizes() -> u32 {
+    1
 }
 
 fn default_boss_key_shortcut() -> String {
@@ -920,9 +968,23 @@ where
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub save_dir: String,
+    #[serde(default)]
+    pub scratch_dir: Option<String>,
+    #[serde(default = "default_scratch_min_free_gb")]
+    pub scratch_min_free_gb: u64,
+    #[serde(default = "default_proxy_max_cache_gb")]
+    pub proxy_max_cache_gb: u64,
+    #[serde(default = "default_max_concurrent_finalizes")]
+    pub max_concurrent_finalizes: u32,
+    #[serde(default)]
+    pub internet_speed_mbps: u32,
+    #[serde(default = "default_true")]
+    pub min_duration_skip_split_and_recovery: bool,
     pub default_resolution: ResolutionCap,
     pub poll_interval_secs: u64,
     pub grace_period_secs: u64,
+    #[serde(default = "default_min_recording_duration_secs")]
+    pub min_recording_duration_secs: u64,
     pub max_concurrent_recordings: u32,
     pub min_free_disk_gb: u64,
     #[serde(default)]
@@ -1025,6 +1087,70 @@ impl AppSettings {
         copy
     }
 
+    pub fn effective_scratch_dir(&self) -> &str {
+        self.scratch_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.save_dir.as_str())
+    }
+
+    pub fn has_distinct_scratch_dir(&self) -> bool {
+        let Some(scratch) = self
+            .scratch_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let save = self.save_dir.trim();
+        if save.is_empty() {
+            return true;
+        }
+        let norm = |p: &str| {
+            let mut s = p.trim().replace('/', "\\");
+            if let Some(stripped) = s.strip_prefix("\\\\?\\") {
+                s = stripped.to_string();
+            }
+            while s.len() > 3 && s.ends_with('\\') {
+                s.pop();
+            }
+            s.to_ascii_lowercase()
+        };
+        norm(scratch) != norm(save)
+    }
+
+    pub fn all_temp_roots(&self) -> Vec<PathBuf> {
+        let norm = |p: &str| {
+            let mut s = p.trim().replace('/', "\\");
+            if let Some(stripped) = s.strip_prefix("\\\\?\\") {
+                s = stripped.to_string();
+            }
+            while s.len() > 3 && s.ends_with('\\') {
+                s.pop();
+            }
+            s.to_ascii_lowercase()
+        };
+        let mut seen: Vec<String> = Vec::new();
+        let mut out: Vec<PathBuf> = Vec::new();
+        for candidate in [
+            self.scratch_dir.as_deref().unwrap_or(""),
+            self.save_dir.as_str(),
+        ] {
+            let trimmed = candidate.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = norm(trimmed);
+            if !seen.iter().any(|existing| existing == &key) {
+                seen.push(key);
+                out.push(PathBuf::from(trimmed));
+            }
+        }
+        out
+    }
+
     pub fn default_with_save_dir(save_dir: String) -> Self {
         let mut platforms = HashMap::new();
         for &p in Platform::ALL {
@@ -1033,9 +1159,16 @@ impl AppSettings {
 
         Self {
             save_dir,
+            scratch_dir: None,
+            scratch_min_free_gb: default_scratch_min_free_gb(),
+            proxy_max_cache_gb: default_proxy_max_cache_gb(),
+            max_concurrent_finalizes: default_max_concurrent_finalizes(),
+            internet_speed_mbps: 0,
+            min_duration_skip_split_and_recovery: default_true(),
             default_resolution: ResolutionCap::P1080,
             poll_interval_secs: 45,
             grace_period_secs: 240,
+            min_recording_duration_secs: default_min_recording_duration_secs(),
             max_concurrent_recordings: 5,
             min_free_disk_gb: 5,
             max_folder_size_gb: 0,
@@ -1143,9 +1276,89 @@ pub struct EngineStatus {
     pub disk_free_bytes: u64,
     pub disk_total_bytes: u64,
     #[serde(default)]
+    pub scratch_disk_free_bytes: u64,
+    #[serde(default)]
+    pub scratch_disk_total_bytes: u64,
+    #[serde(default)]
+    pub scratch_dir_active: bool,
+    #[serde(default)]
     pub save_dir_used_bytes: u64,
     #[serde(default)]
     pub tool_auto_update: ToolAutoUpdateStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemPerfMetrics {
+    pub cpu_percent: f32,
+    pub gpu_percent: Option<f32>,
+    pub disk_percent: Option<f32>,
+    #[serde(default)]
+    pub save_disk_percent: Option<f32>,
+    #[serde(default)]
+    pub scratch_disk_percent: Option<f32>,
+    #[serde(default)]
+    pub save_drive_label: Option<String>,
+    #[serde(default)]
+    pub scratch_drive_label: Option<String>,
+    pub net_percent: f32,
+    #[serde(default)]
+    pub net_cap_mbps: Option<u32>,
+    pub net_rx_bps: u64,
+    pub net_tx_bps: u64,
+    pub net_link_bps: u64,
+    pub ram_percent: f32,
+    pub ram_used_bytes: u64,
+    pub ram_total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QuickMergeStatus {
+    #[default]
+    Idle,
+    Queued,
+    Paused,
+    Running,
+    Verifying,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickMergeJob {
+    pub job_id: String,
+    pub status: QuickMergeStatus,
+    pub percent: f32,
+    pub status_text: String,
+    pub output_file_name: String,
+    pub item_count: usize,
+    pub total_duration_secs: u64,
+    pub total_size_bytes: u64,
+    #[serde(default)]
+    pub faststart_mode: QuickMergeFaststartMode,
+    #[serde(default)]
+    pub result: Option<MergeRecordingsResult>,
+    #[serde(default)]
+    pub error: Option<String>,
+    pub created_at: String,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickMergeQueueSnapshot {
+    #[serde(default)]
+    pub active_job: Option<QuickMergeJob>,
+    #[serde(default)]
+    pub jobs: Vec<QuickMergeJob>,
+    #[serde(default)]
+    pub queued_count: usize,
+    #[serde(default)]
+    pub paused_count: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1363,5 +1576,36 @@ mod tests {
         assert!(parsed.platform_auth_sessions.is_empty());
         assert!(parsed.platforms.contains_key(&Platform::Kick));
         assert_eq!(parsed.platforms.len(), 1);
+        assert_eq!(parsed.scratch_min_free_gb, 15);
+        assert_eq!(parsed.proxy_max_cache_gb, 12);
+        assert_eq!(parsed.max_concurrent_finalizes, 1);
+        assert_eq!(parsed.internet_speed_mbps, 0);
+        assert!(parsed.min_duration_skip_split_and_recovery);
+        assert_eq!(parsed.cloud_sync.local_drive_delete_delay_mins, 15);
+    }
+
+    #[test]
+    fn temp_roots_helpers_deduplicate_and_prioritize_scratch() {
+        let mut s = AppSettings::default_with_save_dir(r"D:\Recordings".to_string());
+        assert_eq!(s.effective_scratch_dir(), r"D:\Recordings");
+        assert!(!s.has_distinct_scratch_dir());
+        assert_eq!(s.all_temp_roots(), vec![PathBuf::from(r"D:\Recordings")]);
+
+        // Same path with different slashes/case/trailing slash -> deduplicated
+        s.scratch_dir = Some(r"d:/recordings/\".to_string());
+        assert!(!s.has_distinct_scratch_dir());
+        assert_eq!(s.all_temp_roots().len(), 1);
+
+        // Distinct SSD scratch dir -> scratch first, save_dir second
+        s.scratch_dir = Some(r"E:\StreamVault_Scratch".to_string());
+        assert!(s.has_distinct_scratch_dir());
+        assert_eq!(s.effective_scratch_dir(), r"E:\StreamVault_Scratch");
+        assert_eq!(
+            s.all_temp_roots(),
+            vec![
+                PathBuf::from(r"E:\StreamVault_Scratch"),
+                PathBuf::from(r"D:\Recordings"),
+            ]
+        );
     }
 }

@@ -9,12 +9,24 @@ import type {
 } from "../../types";
 
 const verifyAppPinMock = vi.fn(async (pin: string) => pin === "2468");
-const mergeRecordingsLosslessMock = vi.fn(async (_req: unknown) => ({
-  recording: {
-    id: "merged-1",
-    fileName: "merged.mp4",
-  } as RecordingEntry,
-  deletedSourceCount: 0,
+const startQuickMergeMock = vi.fn(async (_req: unknown) => ({
+  jobId: "merge-job-1",
+  status: "done",
+  percent: 100,
+  statusText: "Đã ghép xong",
+  outputFileName: "merged.mp4",
+  itemCount: 2,
+  totalDurationSecs: 120,
+  totalSizeBytes: 2048,
+  result: {
+    recording: {
+      id: "merged-1",
+      fileName: "merged.mp4",
+    } as RecordingEntry,
+    deletedSourceCount: 0,
+  },
+  error: null,
+  createdAt: "2026-12-28T00:00:00Z",
 }));
 const enqueueVodDownloadsMock = vi.fn(async (_urls: string[], _cap: string) => []);
 const listVodDownloadQueueMock = vi.fn(async (): Promise<VodDownloadJob[]> => [
@@ -61,7 +73,9 @@ vi.mock("../../lib/api", () => ({
     connectGdriveRclone: vi.fn(),
     disconnectGdriveRclone: vi.fn(),
     verifyAppPin: (pin: string) => verifyAppPinMock(pin),
-    mergeRecordingsLossless: (req: unknown) => mergeRecordingsLosslessMock(req),
+    startQuickMerge: (req: unknown) => startQuickMergeMock(req),
+    cancelQuickMerge: vi.fn(async () => null),
+    clearQuickMergeStatus: vi.fn(async () => null),
     enqueueVodDownloads: (urls: string[], cap: string) =>
       enqueueVodDownloadsMock(urls, cap),
     listVodDownloadQueue: () => listVodDownloadQueueMock(),
@@ -70,6 +84,22 @@ vi.mock("../../lib/api", () => ({
     addLiveBookmark: () => addLiveBookmarkMock(),
     createInstantReplayClip: vi.fn(async () => ({ fileName: "replay.mp4" })),
     onBossKeyTriggered: vi.fn(async () => () => {}),
+    getQuickMergeQueue: vi.fn(async () => ({
+      activeJob: null,
+      jobs: [],
+      queuedCount: 0,
+      pausedCount: 0,
+    })),
+    resumeQuickMergeQueue: vi.fn(async () => ({
+      activeJob: null,
+      jobs: [],
+      queuedCount: 0,
+      pausedCount: 0,
+    })),
+    listPendingLocalDeletes: vi.fn(async () => []),
+    cancelPendingLocalDelete: vi.fn(async () => []),
+    cancelAllPendingLocalDeletes: vi.fn(async () => []),
+    onPendingLocalDeletesUpdated: vi.fn(async () => () => {}),
   },
 }));
 
@@ -253,27 +283,71 @@ describe("Package B & C components", () => {
     });
   });
 
-  it("reorders parts in QuickMergeModal and invokes merge", async () => {
-    const onMerged = vi.fn();
+  it("reorders parts in QuickMergeModal and invokes background merge", async () => {
+    const onJobUpdated = vi.fn();
     render(
       <QuickMergeModal
         open={true}
         initialEntries={sampleRecs}
+        onJobUpdated={onJobUpdated}
         onClose={vi.fn()}
-        onMerged={onMerged}
+        onMerged={vi.fn()}
       />
     );
     fireEvent.click(screen.getByLabelText("Đưa lên p2.mp4"));
+    fireEvent.click(screen.getByRole("button", { name: "Tắt (HDD nhanh)" }));
     fireEvent.click(screen.getByRole("button", { name: "Ghép ngay" }));
     await waitFor(() => {
-      expect(mergeRecordingsLosslessMock).toHaveBeenCalledWith(
+      expect(startQuickMergeMock).toHaveBeenCalledWith(
         expect.objectContaining({
           recordingIds: ["r2", "r1"],
           deleteSourcesAfterMerge: false,
+          faststartMode: "never",
         })
       );
-      expect(onMerged).toHaveBeenCalledTimes(1);
+      expect(onJobUpdated).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it("shows resume banner for paused interrupted QuickMerge jobs", () => {
+    render(
+      <QuickMergeModal
+        open={true}
+        initialEntries={[]}
+        queueSnapshot={{
+          activeJob: {
+            jobId: "p-1",
+            status: "paused",
+            percent: 0,
+            statusText: "Bị gián đoạn",
+            outputFileName: "interrupted.mp4",
+            itemCount: 2,
+            totalDurationSecs: 3600,
+            totalSizeBytes: 1024,
+            createdAt: "2026-12-31T00:00:00Z",
+          },
+          jobs: [
+            {
+              jobId: "p-1",
+              status: "paused",
+              percent: 0,
+              statusText: "Bị gián đoạn",
+              outputFileName: "interrupted.mp4",
+              itemCount: 2,
+              totalDurationSecs: 3600,
+              totalSizeBytes: 1024,
+              createdAt: "2026-12-31T00:00:00Z",
+            },
+          ],
+          queuedCount: 0,
+          pausedCount: 1,
+        }}
+        onClose={vi.fn()}
+        onMerged={vi.fn()}
+      />
+    );
+    expect(screen.getByText(/đợt ghép bị gián đoạn/i)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Tiếp tục ghép lại" })).toBeTruthy();
   });
 
   it("enqueues VOD links in VodDownloaderModal", async () => {

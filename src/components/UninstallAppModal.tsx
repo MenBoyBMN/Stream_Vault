@@ -101,6 +101,9 @@ export function UninstallAppModal({ open, onClose }: UninstallAppModalProps) {
     try {
       const res = await api.executeFullUninstall(confirmInput.trim());
       setFeedback({ type: "ok", text: res.message });
+      if (!res.scheduled) {
+        setBusyUninstall(false);
+      }
     } catch (err) {
       setFeedback({ type: "err", text: formatError(err) });
       setBusyUninstall(false);

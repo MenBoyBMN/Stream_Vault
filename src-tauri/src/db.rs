@@ -10,6 +10,8 @@ pub struct Database {
     conn: Mutex<Connection>,
 }
 
+pub type PendingCloudUploadJobRow = (String, String, String, String, u32);
+
 impl Database {
     pub fn open(db_path: &Path) -> Result<Self, String> {
         if let Some(parent) = db_path.parent() {
@@ -120,6 +122,8 @@ impl Database {
                 ON session_bookmarks(session_id, offset_secs ASC);
             CREATE INDEX IF NOT EXISTS idx_session_bookmarks_recording
                 ON session_bookmarks(recording_id, offset_secs ASC);
+            CREATE INDEX IF NOT EXISTS idx_session_bookmarks_channel_id
+                ON session_bookmarks(channel_id);
 
             CREATE TABLE IF NOT EXISTS cloud_upload_jobs (
                 job_id TEXT PRIMARY KEY,
@@ -281,10 +285,19 @@ impl Database {
                 .map_err(|e| format!("Lỗi nâng cấp schema recordings (cloud_remote_path): {}", e))?;
         }
 
+        // Deduplicate any legacy duplicate channel URLs (case-insensitive) before enforcing UNIQUE index.
+        let _ = conn.execute(
+            "DELETE FROM channels
+             WHERE rowid NOT IN (
+                 SELECT MIN(rowid) FROM channels GROUP BY LOWER(url)
+             )",
+            [],
+        );
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_recordings_started_at ON recordings(started_at DESC);
              CREATE INDEX IF NOT EXISTS idx_recordings_channel_id ON recordings(channel_id);
-             CREATE INDEX IF NOT EXISTS idx_recordings_file_path ON recordings(file_path);",
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_channels_url_unique ON channels(url COLLATE NOCASE);
+             DROP INDEX IF EXISTS idx_recordings_file_path;",
         )
         .map_err(|e| format!("Lỗi tạo index SQLite: {}", e))?;
 
@@ -821,14 +834,15 @@ impl Database {
     }
 
     pub fn delete_channel(&self, id: &str) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM channels WHERE id = ?1", params![id])
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM channels WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
-        let _ = conn.execute(
+        let _ = tx.execute(
             "DELETE FROM session_bookmarks WHERE channel_id = ?1 AND (recording_id IS NULL OR recording_id = '')",
             params![id],
         );
-        if let Ok(mut groups) = Self::load_channel_groups_with_conn(&conn) {
+        if let Ok(mut groups) = Self::load_channel_groups_with_conn(&tx) {
             let mut changed = false;
             for g in &mut groups {
                 let before = g.channel_ids.len();
@@ -838,9 +852,10 @@ impl Database {
                 }
             }
             if changed {
-                let _ = Self::save_channel_groups_with_conn(&conn, &groups);
+                let _ = Self::save_channel_groups_with_conn(&tx, &groups);
             }
         }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1297,8 +1312,9 @@ impl Database {
     }
 
     pub fn delete_recording(&self, id: &str) -> Result<Option<String>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let file_path: Option<String> = conn
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let file_path: Option<String> = tx
             .query_row(
                 "SELECT file_path FROM recordings WHERE id = ?1",
                 params![id],
@@ -1307,13 +1323,18 @@ impl Database {
             .optional()
             .map_err(|e| e.to_string())?;
         if file_path.is_some() {
-            conn.execute("DELETE FROM recordings WHERE id = ?1", params![id])
+            tx.execute("DELETE FROM recordings WHERE id = ?1", params![id])
                 .map_err(|e| e.to_string())?;
-            let _ = conn.execute(
+            let _ = tx.execute(
                 "DELETE FROM session_bookmarks WHERE recording_id = ?1",
                 params![id],
             );
+            let _ = tx.execute(
+                "DELETE FROM cloud_upload_jobs WHERE recording_id = ?1",
+                params![id],
+            );
         }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(file_path)
     }
 
@@ -1332,11 +1353,16 @@ impl Database {
                 "DELETE FROM session_bookmarks WHERE recording_id = ?1",
                 params![id],
             );
+            let _ = tx.execute(
+                "DELETE FROM cloud_upload_jobs WHERE recording_id = ?1",
+                params![id],
+            );
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(deleted)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_cloud_upload_job(
         &self,
         job_id: &str,
@@ -1378,7 +1404,7 @@ impl Database {
 
     pub fn list_pending_cloud_upload_jobs(
         &self,
-    ) -> Result<Vec<(String, String, String, String, u32)>, String> {
+    ) -> Result<Vec<PendingCloudUploadJobRow>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
@@ -1647,13 +1673,23 @@ mod tests {
                     "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN (
                         'idx_recordings_started_at',
                         'idx_recordings_channel_id',
-                        'idx_recordings_file_path'
+                        'idx_session_bookmarks_channel_id',
+                        'idx_channels_url_unique'
                     )",
                     [],
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert_eq!(idx_count, 3);
+            assert_eq!(idx_count, 4);
+
+            let redundant_idx_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_recordings_file_path'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(redundant_idx_count, 0);
 
             conn.execute(
                 "INSERT INTO kv_settings (key, value) VALUES ('app_settings', '{corrupt json')",

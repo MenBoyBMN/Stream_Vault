@@ -129,30 +129,13 @@ pub fn normalize_path_key(path: &Path) -> String {
     }
 }
 
-/// Returns true if `file_path` is located inside `dir_path`.
+/// Returns true if `file_path` is located inside `dir_path` (resolving `..` and existing ancestors).
 pub fn is_path_under_dir(file_path: &Path, dir_path: &Path) -> bool {
     let dir_key = normalize_path_key(dir_path);
     if dir_key.is_empty() {
         return false;
     }
-    let file_key = normalize_path_key(file_path);
-    if file_key == dir_key {
-        return true;
-    }
-
-    #[cfg(windows)]
-    let sep = '\\';
-    #[cfg(not(windows))]
-    let sep = '/';
-
-    if dir_key.ends_with(sep) {
-        file_key.starts_with(&dir_key)
-    } else {
-        file_key
-            .strip_prefix(&dir_key)
-            .map(|rest| rest.starts_with(sep))
-            .unwrap_or(false)
-    }
+    crate::security::is_path_within_dir(file_path, dir_path)
 }
 
 /// Scans `save_dir` recursively for completed video files, skipping hidden/temp folders.

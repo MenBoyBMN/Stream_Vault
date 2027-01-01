@@ -63,7 +63,7 @@ fn strip_unc_prefix(p: &Path) -> PathBuf {
 }
 
 fn normalize_for_containment(p: &Path) -> PathBuf {
-    let base = match std::fs::canonicalize(p) {
+    match std::fs::canonicalize(p) {
         Ok(c) => strip_unc_prefix(&c),
         Err(_) => {
             let abs = if p.is_absolute() {
@@ -73,20 +73,38 @@ fn normalize_for_containment(p: &Path) -> PathBuf {
             } else {
                 strip_unc_prefix(p)
             };
-            let mut out = PathBuf::new();
+            let mut lex = PathBuf::new();
             for comp in abs.components() {
                 match comp {
                     Component::ParentDir => {
-                        out.pop();
+                        lex.pop();
                     }
                     Component::CurDir => {}
-                    other => out.push(other.as_os_str()),
+                    other => lex.push(other.as_os_str()),
                 }
             }
-            out
+            // Walk up to the nearest existing ancestor and canonicalize it so junctions/symlinks
+            // cannot bypass containment for non-existent target paths.
+            let mut tail: Vec<std::ffi::OsString> = Vec::new();
+            let mut cursor = lex.clone();
+            loop {
+                if let Ok(canon) = std::fs::canonicalize(&cursor) {
+                    let mut resolved = strip_unc_prefix(&canon);
+                    for seg in tail.into_iter().rev() {
+                        resolved.push(seg);
+                    }
+                    return resolved;
+                }
+                match (cursor.file_name().map(|n| n.to_os_string()), cursor.parent()) {
+                    (Some(name), Some(parent)) => {
+                        tail.push(name);
+                        cursor = parent.to_path_buf();
+                    }
+                    _ => return lex,
+                }
+            }
         }
-    };
-    base
+    }
 }
 
 /// Checks whether `path` resides inside `dir` at component boundaries.
@@ -150,6 +168,19 @@ pub fn validate_binary_override(
             label
         ));
     }
+    #[cfg(windows)]
+    {
+        let ext_ok = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+        if !ext_ok {
+            return Err(format!(
+                "Tệp {} trên Windows phải có định dạng thực thi .exe.",
+                label
+            ));
+        }
+    }
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -180,6 +211,7 @@ pub fn is_safe_relay_rel_path(rel_path: &str) -> bool {
 }
 
 fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
     ip.is_private()
         || ip.is_loopback()
         || ip.is_link_local()
@@ -187,8 +219,16 @@ fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
         || ip.is_documentation()
         || ip.is_unspecified()
         || ip.is_multicast()
+        // "This network" 0.0.0.0/8
+        || o[0] == 0
         // CGNAT 100.64.0.0/10
-        || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 64)
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
+        // IETF Protocol Assignments 192.0.0.0/24
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        // Benchmarking 198.18.0.0/15
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        // Reserved 240.0.0.0/4
+        || o[0] >= 240
 }
 
 fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
@@ -203,6 +243,18 @@ fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
         || (segs[0] & 0xfe00) == 0xfc00
         // Link-local fe80::/10
         || (segs[0] & 0xffc0) == 0xfe80
+        // Deprecated site-local fec0::/10
+        || (segs[0] & 0xffc0) == 0xfec0
+        // IPv4-compatible ::/96
+        || (segs[0..6] == [0, 0, 0, 0, 0, 0])
+        // NAT64 well-known prefix 64:ff9b::/96
+        || (segs[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0])
+        // 6to4 2002::/16
+        || segs[0] == 0x2002
+        // Teredo 2001:0000::/32
+        || (segs[0] == 0x2001 && segs[1] == 0x0000)
+        // Documentation 2001:db8::/32
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8)
 }
 
 fn is_disallowed_ip(ip: IpAddr) -> bool {
@@ -222,7 +274,10 @@ pub fn is_public_http_url(raw: &str) -> Result<reqwest::Url, String> {
     let host = parsed
         .host_str()
         .ok_or_else(|| "URL thiếu tên miền hoặc địa chỉ máy chủ.".to_string())?;
-    let host_clean = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    let host_clean = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if host_clean.is_empty()
         || host_clean == "localhost"
         || host_clean.ends_with(".localhost")
@@ -235,6 +290,42 @@ pub fn is_public_http_url(raw: &str) -> Result<reqwest::Url, String> {
         if is_disallowed_ip(ip) {
             return Err("Không cho phép truy cập địa chỉ IP nội bộ hoặc loopback.".to_string());
         }
+    }
+    Ok(parsed)
+}
+
+/// Validates that `raw` is a public HTTP(S) URL AND that DNS resolution does not return any
+/// private, loopback, link-local, metadata, or reserved IP address.
+pub async fn validate_public_http_url_dns(raw: &str) -> Result<reqwest::Url, String> {
+    let parsed = is_public_http_url(raw)?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "URL thiếu tên miền hoặc địa chỉ máy chủ.".to_string())?
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.');
+    if host.parse::<IpAddr>().is_ok() {
+        return Ok(parsed);
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let addrs = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| "Quá thời gian phân giải DNS máy chủ đích.".to_string())?
+    .map_err(|e| format!("Không phân giải được tên miền máy chủ đích: {}", e))?;
+    let mut saw_any = false;
+    for addr in addrs {
+        saw_any = true;
+        if is_disallowed_ip(addr.ip()) {
+            return Err(
+                "Tên miền trỏ về địa chỉ IP nội bộ hoặc loopback — đã chặn để bảo vệ an toàn."
+                    .to_string(),
+            );
+        }
+    }
+    if !saw_any {
+        return Err("Tên miền không trả về địa chỉ IP nào.".to_string());
     }
     Ok(parsed)
 }
@@ -297,126 +388,6 @@ pub fn validate_proxy_url(raw: Option<&str>) -> Result<Option<String>, String> {
         return Err("Proxy URL thiếu địa chỉ máy chủ.".to_string());
     }
     Ok(Some(trimmed.to_string()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn safe_join_under_rejects_traversal() {
-        let base = Path::new("C:/Users/Test/AppData/channel_images");
-        assert!(safe_join_under(base, "..").is_err());
-        assert!(safe_join_under(base, "../..").is_err());
-        assert!(safe_join_under(base, "abc/def").is_err());
-        assert!(safe_join_under(base, r"abc\def").is_err());
-        assert!(safe_join_under(base, "").is_err());
-        assert_eq!(
-            safe_join_under(base, "550e8400-e29b-41d4-a716-446655440000").unwrap(),
-            base.join("550e8400-e29b-41d4-a716-446655440000")
-        );
-    }
-
-    #[test]
-    fn relay_rel_path_rejects_traversal_and_schemes() {
-        assert!(!is_safe_relay_rel_path(""));
-        assert!(!is_safe_relay_rel_path("../secret"));
-        assert!(!is_safe_relay_rel_path("a/b/../c.ts"));
-        assert!(!is_safe_relay_rel_path(r"a\b.ts"));
-        assert!(!is_safe_relay_rel_path("http://127.0.0.1/a.ts"));
-        assert!(is_safe_relay_rel_path("live/chunk_01.ts"));
-    }
-
-    #[test]
-    fn public_http_url_blocks_loopback_and_private_ips() {
-        assert!(is_public_http_url("http://127.0.0.1:8080/a.m3u8").is_err());
-        assert!(is_public_http_url("http://localhost/test").is_err());
-        assert!(is_public_http_url("http://10.0.0.1/test").is_err());
-        assert!(is_public_http_url("http://192.168.1.10/test").is_err());
-        assert!(is_public_http_url("http://169.254.169.254/latest/meta-data").is_err());
-        assert!(is_public_http_url("http://[::1]/test").is_err());
-        assert!(is_public_http_url("file:///C:/Windows/win.ini").is_err());
-        assert!(is_public_http_url("https://example.com/live/index.m3u8").is_ok());
-    }
-
-    #[test]
-    fn validate_binary_override_checks_stem_and_file() {
-        let tmp = std::env::temp_dir();
-        let good = tmp.join("ffmpeg-test-bin.exe");
-        let bad = tmp.join("calc.exe");
-        std::fs::write(&good, b"x").unwrap();
-        std::fs::write(&bad, b"x").unwrap();
-
-        assert!(validate_binary_override(None, &["ffmpeg"], "FFmpeg").unwrap().is_none());
-        assert!(validate_binary_override(Some("  "), &["ffmpeg"], "FFmpeg").unwrap().is_none());
-        assert!(validate_binary_override(Some(good.to_str().unwrap()), &["ffmpeg"], "FFmpeg").is_ok());
-        assert!(validate_binary_override(Some(bad.to_str().unwrap()), &["ffmpeg"], "FFmpeg").is_err());
-        assert!(validate_binary_override(Some("Z:/nonexistent/ffmpeg.exe"), &["ffmpeg"], "FFmpeg").is_err());
-
-        let _ = std::fs::remove_file(good);
-        let _ = std::fs::remove_file(bad);
-    }
-
-    #[test]
-    fn validate_stream_url_arg_blocks_flag_injection() {
-        assert!(validate_stream_url_arg("--exec=calc.exe").is_err());
-        assert!(validate_stream_url_arg("-i").is_err());
-        assert!(validate_stream_url_arg("file:///etc/passwd").is_err());
-        assert!(validate_stream_url_arg("http://127.0.0.1:9000/hls-relay/abc/playlist.m3u8").is_ok());
-        assert!(validate_stream_url_arg("https://twitch.tv/shroud").is_ok());
-        assert!(validate_stream_url_arg("rtmp://live.example.com/app/key").is_ok());
-        assert!(validate_stream_url_arg("rtsp://cam.example.com/live/stream1").is_ok());
-        assert!(validate_stream_url_arg("rtsps://cam.example.com/live/stream1").is_ok());
-    }
-
-    #[test]
-    fn validate_proxy_url_checks_scheme_and_host() {
-        assert_eq!(validate_proxy_url(None).unwrap(), None);
-        assert_eq!(validate_proxy_url(Some("   ")).unwrap(), None);
-        assert_eq!(
-            validate_proxy_url(Some(" http://127.0.0.1:8080 ")).unwrap(),
-            Some("http://127.0.0.1:8080".to_string())
-        );
-        assert_eq!(
-            validate_proxy_url(Some("socks5h://127.0.0.1:1080")).unwrap(),
-            Some("socks5h://127.0.0.1:1080".to_string())
-        );
-        assert!(validate_proxy_url(Some("--proxy=bad")).is_err());
-        assert!(validate_proxy_url(Some("ftp://127.0.0.1:21")).is_err());
-        assert!(validate_proxy_url(Some("127.0.0.1:8080")).is_err());
-    }
-
-    #[test]
-    fn pin_validation_hashing_and_verification() {
-        assert!(validate_pin_format("1234").is_ok());
-        assert!(validate_pin_format("098765").is_ok());
-        assert!(validate_pin_format("123").is_err());
-        assert!(validate_pin_format("1234567").is_err());
-        assert!(validate_pin_format("12a4").is_err());
-
-        let salt = "test-salt-123";
-        let hash = hash_app_pin("2468", salt);
-        assert!(hash.starts_with("pbkdf2:200000:"));
-        assert!(!is_legacy_pin_hash(&hash));
-        assert!(verify_app_pin("2468", salt, &hash));
-        assert!(!verify_app_pin("2469", salt, &hash));
-        assert!(!verify_app_pin("2468", "other-salt", &hash));
-
-        // Legacy sv-pin-v1 SHA-256 hash remains verifiable for seamless auto-upgrade.
-        let legacy = hash_legacy_sha256_pin("2468", salt);
-        assert!(is_legacy_pin_hash(&legacy));
-        assert!(verify_app_pin("2468", salt, &legacy));
-        assert!(!verify_app_pin("2469", salt, &legacy));
-    }
-
-    #[test]
-    fn hmac_sha256_matches_rfc4231_vector_2() {
-        let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
-        assert_eq!(
-            bytes_to_hex(&mac),
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
-    }
 }
 
 pub fn bytes_to_hex(bytes: &[u8]) -> String {
@@ -533,4 +504,129 @@ pub fn verify_app_pin(pin: &str, salt: &str, expected_hash: &str) -> bool {
     // Backward compatibility with legacy sv-pin-v1 SHA-256 hashes.
     let candidate = hash_legacy_sha256_pin(pin, salt);
     constant_time_eq(candidate.as_bytes(), expected_hash.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_join_under_rejects_traversal() {
+        let base = Path::new("C:/Users/Test/AppData/channel_images");
+        assert!(safe_join_under(base, "..").is_err());
+        assert!(safe_join_under(base, "../..").is_err());
+        assert!(safe_join_under(base, "abc/def").is_err());
+        assert!(safe_join_under(base, r"abc\def").is_err());
+        assert!(safe_join_under(base, "").is_err());
+        assert_eq!(
+            safe_join_under(base, "550e8400-e29b-41d4-a716-446655440000").unwrap(),
+            base.join("550e8400-e29b-41d4-a716-446655440000")
+        );
+    }
+
+    #[test]
+    fn relay_rel_path_rejects_traversal_and_schemes() {
+        assert!(!is_safe_relay_rel_path(""));
+        assert!(!is_safe_relay_rel_path("../secret"));
+        assert!(!is_safe_relay_rel_path("a/b/../c.ts"));
+        assert!(!is_safe_relay_rel_path(r"a\b.ts"));
+        assert!(!is_safe_relay_rel_path("http://127.0.0.1/a.ts"));
+        assert!(is_safe_relay_rel_path("live/chunk_01.ts"));
+    }
+
+    #[test]
+    fn public_http_url_blocks_loopback_and_private_ips() {
+        assert!(is_public_http_url("http://127.0.0.1:8080/a.m3u8").is_err());
+        assert!(is_public_http_url("http://localhost/test").is_err());
+        assert!(is_public_http_url("http://10.0.0.1/test").is_err());
+        assert!(is_public_http_url("http://192.168.1.10/test").is_err());
+        assert!(is_public_http_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(is_public_http_url("http://[::1]/test").is_err());
+        assert!(is_public_http_url("http://localhost.:8080/test").is_err());
+        assert!(is_public_http_url("http://0.1.2.3/test").is_err());
+        assert!(is_public_http_url("http://240.0.0.1/test").is_err());
+        assert!(is_public_http_url("http://[64:ff9b::127.0.0.1]/test").is_err());
+        assert!(is_public_http_url("http://[2001:db8::1]/test").is_err());
+        assert!(is_public_http_url("file:///C:/Windows/win.ini").is_err());
+        assert!(is_public_http_url("https://example.com/live/index.m3u8").is_ok());
+    }
+
+    #[test]
+    fn validate_binary_override_checks_stem_and_file() {
+        let tmp = std::env::temp_dir();
+        let good = tmp.join("ffmpeg-test-bin.exe");
+        let bad = tmp.join("calc.exe");
+        std::fs::write(&good, b"x").unwrap();
+        std::fs::write(&bad, b"x").unwrap();
+
+        assert!(validate_binary_override(None, &["ffmpeg"], "FFmpeg").unwrap().is_none());
+        assert!(validate_binary_override(Some("  "), &["ffmpeg"], "FFmpeg").unwrap().is_none());
+        assert!(validate_binary_override(Some(good.to_str().unwrap()), &["ffmpeg"], "FFmpeg").is_ok());
+        assert!(validate_binary_override(Some(bad.to_str().unwrap()), &["ffmpeg"], "FFmpeg").is_err());
+        assert!(validate_binary_override(Some("Z:/nonexistent/ffmpeg.exe"), &["ffmpeg"], "FFmpeg").is_err());
+
+        let _ = std::fs::remove_file(good);
+        let _ = std::fs::remove_file(bad);
+    }
+
+    #[test]
+    fn validate_stream_url_arg_blocks_flag_injection() {
+        assert!(validate_stream_url_arg("--exec=calc.exe").is_err());
+        assert!(validate_stream_url_arg("-i").is_err());
+        assert!(validate_stream_url_arg("file:///etc/passwd").is_err());
+        assert!(validate_stream_url_arg("http://127.0.0.1:9000/hls-relay/abc/playlist.m3u8").is_ok());
+        assert!(validate_stream_url_arg("https://twitch.tv/shroud").is_ok());
+        assert!(validate_stream_url_arg("rtmp://live.example.com/app/key").is_ok());
+        assert!(validate_stream_url_arg("rtsp://cam.example.com/live/stream1").is_ok());
+        assert!(validate_stream_url_arg("rtsps://cam.example.com/live/stream1").is_ok());
+    }
+
+    #[test]
+    fn validate_proxy_url_checks_scheme_and_host() {
+        assert_eq!(validate_proxy_url(None).unwrap(), None);
+        assert_eq!(validate_proxy_url(Some("   ")).unwrap(), None);
+        assert_eq!(
+            validate_proxy_url(Some(" http://127.0.0.1:8080 ")).unwrap(),
+            Some("http://127.0.0.1:8080".to_string())
+        );
+        assert_eq!(
+            validate_proxy_url(Some("socks5h://127.0.0.1:1080")).unwrap(),
+            Some("socks5h://127.0.0.1:1080".to_string())
+        );
+        assert!(validate_proxy_url(Some("--proxy=bad")).is_err());
+        assert!(validate_proxy_url(Some("ftp://127.0.0.1:21")).is_err());
+        assert!(validate_proxy_url(Some("127.0.0.1:8080")).is_err());
+    }
+
+    #[test]
+    fn pin_validation_hashing_and_verification() {
+        assert!(validate_pin_format("1234").is_ok());
+        assert!(validate_pin_format("098765").is_ok());
+        assert!(validate_pin_format("123").is_err());
+        assert!(validate_pin_format("1234567").is_err());
+        assert!(validate_pin_format("12a4").is_err());
+
+        let salt = "test-salt-123";
+        let hash = hash_app_pin("2468", salt);
+        assert!(hash.starts_with("pbkdf2:200000:"));
+        assert!(!is_legacy_pin_hash(&hash));
+        assert!(verify_app_pin("2468", salt, &hash));
+        assert!(!verify_app_pin("2469", salt, &hash));
+        assert!(!verify_app_pin("2468", "other-salt", &hash));
+
+        // Legacy sv-pin-v1 SHA-256 hash remains verifiable for seamless auto-upgrade.
+        let legacy = hash_legacy_sha256_pin("2468", salt);
+        assert!(is_legacy_pin_hash(&legacy));
+        assert!(verify_app_pin("2468", salt, &legacy));
+        assert!(!verify_app_pin("2469", salt, &legacy));
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc4231_vector_2() {
+        let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(
+            bytes_to_hex(&mac),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
 }

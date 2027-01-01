@@ -253,6 +253,7 @@ describe("Sidebar navigation order and redesigned ActivityLogView", () => {
         globalPaused={false}
         onToggleGlobalPause={vi.fn()}
         engineStatus={sampleEngineStatus}
+        systemPerf={null}
         maxFolderSizeGb={0}
         discreetMode={true}
       />
