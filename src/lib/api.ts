@@ -184,7 +184,9 @@ export const api = {
   channelImageUrl: (previewPort: number, channelId: string, imageName: string) =>
     imageName.startsWith("data:image/")
       ? imageName
-      : `http://127.0.0.1:${previewPort}/channel-images/${encodeURIComponent(channelId)}/${encodeURIComponent(imageName)}`,
+      : previewPort > 0
+      ? `http://127.0.0.1:${previewPort}/channel-images/${encodeURIComponent(channelId)}/${encodeURIComponent(imageName)}`
+      : "",
 
   liveScreenshotUrl: (
     previewPort: number,
@@ -987,7 +989,6 @@ export const api = {
             fileName: `${request.outputTitle || "merged_video"}.mp4`,
             isEdited: true,
           },
-          mergedCount: request.recordingIds.length,
           deletedSourceCount: request.deleteSourcesAfterMerge
             ? request.recordingIds.length
             : 0,
@@ -1096,12 +1097,10 @@ export const api = {
         status: "done",
         percent: 100,
         speedText: "18.2 MiB/s",
-        etaText: "0s",
         outputPath: `D:\\Videos\\VOD\\vod_${idx + 1}.mp4`,
         recordingId: null,
         error: null,
         createdAt: new Date().toISOString(),
-        finishedAt: new Date().toISOString(),
       }));
       mockVodQueue = [...created, ...mockVodQueue];
       mockVodListeners.forEach((fn) => fn([...mockVodQueue]));
@@ -1265,4 +1264,14 @@ export const api = {
       : listen<{ hidden: boolean; lockPin: boolean }>("boss-key-triggered", (e) =>
           cb(e.payload)
         ),
+
+  setAppLocked: (locked: boolean): Promise<void> =>
+    isBrowserDevPreview()
+      ? Promise.resolve()
+      : invoke<void>("set_app_locked", { locked }),
+
+  setActiveEditorMediaPaths: (paths: string[]): Promise<void> =>
+    isBrowserDevPreview()
+      ? Promise.resolve()
+      : invoke<void>("set_active_editor_media_paths", { paths }),
 };

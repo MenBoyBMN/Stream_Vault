@@ -61,19 +61,19 @@ function statusBadgeMeta(status: EditorExportJobStatus): {
       return {
         label: "Đang chờ",
         className:
-          "bg-sky-500/12 border-sky-500/30 text-sky-300",
+          "bg-[var(--sv-tag-bg)] border-[var(--sv-border-strong)] text-[var(--sv-ink-2)]",
       };
     case "completed":
       return {
         label: "Hoàn tất",
         className:
-          "bg-emerald-500/15 border-emerald-500/35 text-[var(--sv-ok)]",
+          "bg-[var(--sv-ok-soft)] border-[var(--sv-ok-line)] text-[var(--sv-ok)]",
       };
     case "failed":
       return {
         label: "Thất bại",
         className:
-          "bg-rose-500/15 border-rose-500/35 text-[var(--sv-rec)]",
+          "bg-[var(--sv-rec-soft)] border-[var(--sv-rec-line)] text-[var(--sv-rec)]",
       };
     case "cancelled":
       return {
@@ -148,7 +148,7 @@ export function ExportQueueDrawer({
   return (
     <ModalPortal>
       <div
-        className="fixed inset-0 z-50 flex justify-end bg-[var(--sv-overlay)] backdrop-blur-[2px] sv-backdrop-in"
+        className="fixed inset-0 z-50 flex justify-end bg-[var(--sv-overlay)] sv-backdrop-in"
         onClick={onClose}
         role="dialog"
         aria-modal="true"
@@ -185,17 +185,17 @@ export function ExportQueueDrawer({
 
         <div className="px-4 py-2 border-b border-[var(--sv-border)] flex items-center justify-between gap-2 flex-wrap bg-[var(--sv-bg-well)]">
           <div className="flex items-center gap-2 text-[11px] flex-wrap">
-            <span className="px-2 py-0.5 rounded-md bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] border border-teal-500/25">
+            <span className="sv-status-chip sv-status-chip-accent">
               Đang xuất: {counts.running}
             </span>
-            <span className="px-2 py-0.5 rounded-md bg-sky-500/12 text-sky-300 border border-sky-500/25">
+            <span className="sv-status-chip">
               Đang chờ: {counts.queued}
             </span>
-            <span className="px-2 py-0.5 rounded-md bg-emerald-500/12 text-[var(--sv-ok)] border border-emerald-500/25">
+            <span className="sv-status-chip sv-status-chip-ok">
               Đã xong: {counts.completed}
             </span>
             {counts.failed > 0 && (
-              <span className="px-2 py-0.5 rounded-md bg-rose-500/12 text-[var(--sv-rec)] border border-rose-500/25">
+              <span className="sv-status-chip sv-status-chip-rec">
                 Lỗi: {counts.failed}
               </span>
             )}
@@ -247,7 +247,7 @@ export function ExportQueueDrawer({
                           <AlertCircle className="w-3.5 h-3.5 text-[var(--sv-rec)] shrink-0" />
                         )}
                         {job.status === "queued" && (
-                          <Clock className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                          <Clock className="w-3.5 h-3.5 text-[var(--sv-ink-3)] shrink-0" />
                         )}
                         <span
                           className="text-xs font-semibold text-[var(--sv-ink)] font-mono truncate"
@@ -318,7 +318,7 @@ export function ExportQueueDrawer({
                   )}
 
                   {job.status === "failed" && (
-                    <div className="text-[11px] text-[var(--sv-rec)]/95 bg-rose-500/10 border border-rose-500/20 rounded-lg px-2.5 py-1.5 break-words">
+                    <div className="text-[11px] text-[var(--sv-rec)] bg-[var(--sv-rec-soft)] border border-[var(--sv-rec-line)] rounded-lg px-2.5 py-1.5 break-words">
                       {job.error || job.statusText}
                     </div>
                   )}
@@ -328,7 +328,7 @@ export function ExportQueueDrawer({
                       <button
                         type="button"
                         onClick={() => onCancelOrRemove(job.id)}
-                        className="px-2.5 py-1 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-[11px] text-[var(--sv-rec)] cursor-pointer"
+                        className="sv-btn sv-btn-danger px-2.5 py-1 text-[11px]"
                       >
                         Hủy
                       </button>
@@ -350,7 +350,7 @@ export function ExportQueueDrawer({
                           <button
                             type="button"
                             onClick={() => onViewJobLogs(job.id)}
-                            className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-[var(--sv-glass-card)] hover:bg-teal-500/20 border border-[var(--sv-border)] hover:border-[var(--sv-accent-line)] text-[11px] font-medium text-[var(--sv-ink-2)] hover:text-[var(--sv-accent)] cursor-pointer"
+                            className="sv-btn sv-btn-active px-2.5 py-1 text-[11px]"
                           >
                             <ScrollText className="w-3 h-3 text-[var(--sv-accent)]" />
                             <span>Xem log</span>
@@ -359,7 +359,7 @@ export function ExportQueueDrawer({
                         <button
                           type="button"
                           onClick={() => onRetry(job.id)}
-                          className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-teal-600/80 hover:bg-teal-500 text-[11px] font-medium text-white cursor-pointer"
+                          className="sv-btn sv-btn-primary px-2.5 py-1 text-[11px]"
                         >
                           <RotateCw className="w-3 h-3" />
                           <span>Thử lại</span>
@@ -380,7 +380,7 @@ export function ExportQueueDrawer({
                           <button
                             type="button"
                             onClick={() => onUploadToDrive(job)}
-                            className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-[11px] font-medium text-sky-400 cursor-pointer"
+                            className="sv-btn px-2.5 py-1 text-[11px]"
                           >
                             <CloudUpload className="w-3 h-3" />
                             <span>Đẩy lên Drive</span>

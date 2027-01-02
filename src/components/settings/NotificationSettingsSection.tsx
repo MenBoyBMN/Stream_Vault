@@ -270,7 +270,7 @@ export function NotificationSettingsSection({
             {effectiveMasked && (
               <div
                 role="note"
-                className="sm:col-span-2 rounded-[10px] bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-[11px] text-[var(--sv-pend)] leading-relaxed"
+                className="sm:col-span-2 rounded-[10px] sv-banner sv-banner-pend px-3 py-2 text-[11px] leading-relaxed"
               >
                 Đang bật chế độ <strong>Che tên kênh</strong> — ứng dụng sẽ tự động ẩn ảnh xem trước cho tất cả kênh. Đổi mục trên thành <strong>&ldquo;Không che tên&rdquo;</strong> nếu muốn gửi kèm hình.
               </div>
@@ -427,8 +427,8 @@ export function NotificationSettingsSection({
             <div
               className={`rounded-lg px-3 py-2 text-[11px] border ${
                 feedback.type === "ok"
-                  ? "bg-emerald-500/10 border-emerald-500/25 text-[var(--sv-ok)]"
-                  : "bg-rose-500/10 border-rose-500/25 text-[var(--sv-rec)]"
+                  ? "sv-banner sv-banner-ok"
+                  : "sv-banner sv-banner-rec"
               }`}
             >
               {feedback.text}
@@ -504,8 +504,8 @@ export function NotificationSettingsSection({
             <div
               className={`rounded-lg px-3 py-2 text-[11px] border ${
                 feedback.type === "ok"
-                  ? "bg-emerald-500/10 border-emerald-500/25 text-[var(--sv-ok)]"
-                  : "bg-rose-500/10 border-rose-500/25 text-[var(--sv-rec)]"
+                  ? "sv-banner sv-banner-ok"
+                  : "sv-banner sv-banner-rec"
               }`}
             >
               {feedback.text}
@@ -620,8 +620,8 @@ export function NotificationSettingsSection({
             <div
               className={`rounded-lg px-3 py-2 text-[11px] border ${
                 feedback.type === "ok"
-                  ? "bg-emerald-500/10 border-emerald-500/25 text-[var(--sv-ok)]"
-                  : "bg-rose-500/10 border-rose-500/25 text-[var(--sv-rec)]"
+                  ? "sv-banner sv-banner-ok"
+                  : "sv-banner sv-banner-rec"
               }`}
             >
               {feedback.text}

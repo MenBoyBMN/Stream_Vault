@@ -53,7 +53,7 @@ export function LibraryPickerModal({
     <ModalPortal>
       <div
         onClick={onClose}
-        className="fixed inset-0 z-50 bg-[var(--sv-overlay)] backdrop-blur-md flex items-center justify-center p-4 sv-backdrop-in"
+        className="fixed inset-0 z-50 bg-[var(--sv-overlay)] flex items-center justify-center p-4 sv-backdrop-in"
       >
       <div
         role="dialog"

@@ -4,6 +4,7 @@ import type {
   LogLevel,
   Platform,
 } from "../types";
+import { platformMeta } from "./format";
 
 export type RemediationActionId =
   | "install_ytdlp"
@@ -262,7 +263,7 @@ export function diagnoseLogItem(input: DiagnosisInput): DiagnosisResult {
           ? [
               {
                 id: "open_platform_login" as const,
-                label: `Đăng nhập lại (${plat})`,
+                label: `Đăng nhập lại (${platformMeta(plat).label})`,
                 primary: true,
                 targetPlatform: plat,
                 targetChannelId: channelId,
@@ -317,16 +318,26 @@ export function diagnoseLogItem(input: DiagnosisInput): DiagnosisResult {
   if (
     code === "RECORD_CDN_403" ||
     code === "RECORD_ZERO_BYTE_FATAL" ||
-    code === "RELAY_PLAYLIST_DENIED"
+    code === "RELAY_PLAYLIST_DENIED" ||
+    code === "PROBE_TIMEOUT" ||
+    code === "PROBE_RETRY_FAIL" ||
+    code === "STREAMLINK_EXEC_FAIL" ||
+    code === "STREAMLINK_FAIL"
   ) {
     return {
       matchedRule: true,
       title:
         code === "RECORD_CDN_403"
           ? "Máy chủ phát từ chối quyền tải (CDN 403)"
+          : code === "PROBE_TIMEOUT"
+          ? "Quá thời gian kiểm tra trạng thái luồng"
+          : code === "STREAMLINK_EXEC_FAIL" || code === "STREAMLINK_FAIL"
+          ? "Engine Streamlink gặp lỗi khi đọc luồng"
+          : code === "PROBE_RETRY_FAIL"
+          ? "Kiểm tra lại luồng thất bại sau khi thử lại"
           : "Không nhận được dữ liệu video (0 byte)",
       cause:
-        "Token đường truyền hết hạn giữa chừng, CDN chặn chữ ký của yt-dlp/FFmpeg, hoặc luồng phát yêu cầu chuyển sang Engine dự phòng.",
+        "Token đường truyền hết hạn giữa chừng, mạng phản hồi chậm, CDN chặn chữ ký của yt-dlp/FFmpeg/Streamlink, hoặc luồng phát yêu cầu chuyển sang Engine dự phòng.",
       steps: [
         "Thử chuyển kênh này sang Engine dự phòng (Streamlink ↔ yt-dlp).",
         "Bấm 'Quét lại kênh ngay' để lấy token luồng mới.",
@@ -411,12 +422,17 @@ export function diagnoseLogItem(input: DiagnosisInput): DiagnosisResult {
   }
 
   // Domain 5: Storage, Disk Full & Finalize / Orphan MP4
-  if (code === "DISK_FULL") {
+  if (code === "DISK_FULL" || code === "SCRATCH_DISK_FULL") {
     return {
       matchedRule: true,
-      title: "Ổ đĩa lưu trữ sắp đầy / đã hết dung lượng",
+      title:
+        code === "SCRATCH_DISK_FULL"
+          ? "Ổ đĩa tạm SSD (Scratch) sắp đầy / hết dung lượng"
+          : "Ổ đĩa lưu trữ sắp đầy / đã hết dung lượng",
       cause:
-        "Dung lượng trống rơi xuống dưới ngưỡng an toàn nên hệ thống tạm dừng ghi hình mới để tránh hỏng file MP4.",
+        code === "SCRATCH_DISK_FULL"
+          ? "Thư mục tạm SSD rơi xuống dưới ngưỡng an toàn nên các phiên ghi mới sẽ tạm chuyển về thư mục lưu chính."
+          : "Dung lượng trống rơi xuống dưới ngưỡng an toàn nên hệ thống tạm dừng ghi hình mới để tránh hỏng file MP4.",
       steps: [
         "Chạy Dọn rác hệ thống (chỉ xóa cache tạm, file preview cũ và dữ liệu an toàn).",
         "Chạy Auto-Prune để giải phóng video cũ chưa ghim nếu bạn đã cấu hình giới hạn thư mục.",
@@ -511,6 +527,25 @@ export function diagnoseLogItem(input: DiagnosisInput): DiagnosisResult {
           label: "Cập nhật FFmpeg",
           primary: !jobId,
         },
+        { id: "open_save_folder", label: "Mở thư mục lưu" },
+      ],
+    };
+  }
+
+  if (code === "CLOUD_UPLOAD_FAIL") {
+    return {
+      matchedRule: true,
+      title: "Tải video lên Google Drive thất bại",
+      cause:
+        "Kết nối mạng bị gián đoạn, phiên rclone hết hạn, Drive hết dung lượng hoặc thư mục đích chưa được kết nối.",
+      steps: [
+        "Kiểm tra lại kết nối mạng / Proxy và dung lượng trống trên Google Drive.",
+        "Vào Cài đặt → Đồng bộ Cloud để kiểm tra lại trạng thái rclone / thư mục Google Drive Desktop.",
+        "Sau khi ổn định, mở hàng đợi tải lên để bấm thử lại tác vụ.",
+      ],
+      severity: input.level === "error" ? "error" : "warn",
+      actions: [
+        { id: "open_settings_network", label: "Mở Cài đặt Mạng & Proxy" },
         { id: "open_save_folder", label: "Mở thư mục lưu" },
       ],
     };

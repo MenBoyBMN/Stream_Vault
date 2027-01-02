@@ -98,6 +98,8 @@ fn build_sinparty_http_client(
         let proxy = reqwest::Proxy::all(proxy_str)
             .map_err(|e| format!("Cấu hình Proxy không hợp lệ cho SinParty: {}", e))?;
         builder = builder.proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
     }
     let client = builder
         .build()

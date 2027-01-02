@@ -37,7 +37,7 @@ export function ConfirmDialog({
         onClick={() => {
           if (!busy) onCancel();
         }}
-        className="fixed inset-0 z-50 bg-[var(--sv-overlay)] backdrop-blur-sm flex items-center justify-center p-4 sv-backdrop-in"
+        className="fixed inset-0 z-50 bg-[var(--sv-overlay)] flex items-center justify-center p-4 sv-backdrop-in"
       >
       <div
         role="dialog"
@@ -51,8 +51,8 @@ export function ConfirmDialog({
             <div
               className={`p-1.5 rounded-lg border shrink-0 ${
                 danger
-                  ? "bg-rose-500/15 border-rose-500/30 text-[var(--sv-rec)]"
-                  : "bg-amber-500/15 border-amber-500/30 text-[var(--sv-pend)]"
+                  ? "sv-icon-box text-[var(--sv-rec)]"
+                  : "sv-icon-box text-[var(--sv-pend)]"
               }`}
             >
               <AlertTriangle className="w-4 h-4" />

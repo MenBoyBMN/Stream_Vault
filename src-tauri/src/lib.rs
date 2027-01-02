@@ -46,11 +46,25 @@ pub(crate) struct TrayAutostartMenuItem(pub CheckMenuItem<Wry>);
 pub(crate) struct TrayIconHandle(pub TrayIcon<Wry>);
 
 pub(crate) fn show_main_window(app: &tauri::AppHandle) {
+    let was_boss_hidden = app
+        .try_state::<Arc<AppCore>>()
+        .map(|core| {
+            core.boss_key_hidden
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+        })
+        .unwrap_or(false);
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
         let _ = app.emit("main-window-shown", ());
+    }
+    if was_boss_hidden {
+        if let Some(core) = app.try_state::<Arc<AppCore>>() {
+            if !core.app_locked.load(std::sync::atomic::Ordering::Acquire) {
+                core.sync_alert_window(app);
+            }
+        }
     }
 }
 
@@ -81,7 +95,9 @@ pub(crate) fn position_and_show_alert_window(
         return;
     }
     if let Some(core) = app.try_state::<Arc<AppCore>>() {
-        if core.boss_key_hidden.load(std::sync::atomic::Ordering::Acquire) {
+        if core.boss_key_hidden.load(std::sync::atomic::Ordering::Acquire)
+            || core.app_locked.load(std::sync::atomic::Ordering::Acquire)
+        {
             return;
         }
     }
@@ -138,10 +154,10 @@ pub(crate) fn toggle_boss_key_windows(app: &tauri::AppHandle, core: &Arc<AppCore
                 .store(true, std::sync::atomic::Ordering::Release);
             let _ = main_win.hide();
             hide_alert_window(app);
-            // Hide any open platform login WebView2 windows as well.
+            // Close any open platform login WebView2 windows so PlatformLoginModal never hangs invisible.
             for (label, w) in app.webview_windows() {
                 if label.starts_with("auth-login-") {
-                    let _ = w.hide();
+                    let _ = w.close();
                 }
             }
             let _ = app.emit(
@@ -196,24 +212,51 @@ pub(crate) fn register_boss_key_shortcut(
 
     let app_clone = app.clone();
     let core_clone = Arc::clone(core);
-    gs.on_shortcut(parsed, move |_app, _shortcut, event| {
+    let reg_res = gs.on_shortcut(parsed, move |_app, _shortcut, event| {
         if event.state() == ShortcutState::Pressed {
             toggle_boss_key_windows(&app_clone, &core_clone);
         }
-    })
-    .map_err(|e| {
-        let msg = format!(
-            "Không đăng ký được phím tắt Boss Key '{}' (có thể trùng với ứng dụng khác): {}",
-            shortcut_str, e
-        );
-        activity_log::record(activity_log::ActivityLogInput::new(
-            activity_log::LogLevel::Warn,
-            activity_log::LogCategory::System,
-            "boss_key",
-            msg.clone(),
-        ));
-        msg
-    })
+    });
+    match reg_res {
+        Ok(()) => {
+            if let Ok(mut last) = last_boss_shortcut().lock() {
+                *last = Some(shortcut_str.trim().to_string());
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let msg = format!(
+                "Không đăng ký được phím tắt Boss Key '{}' (có thể trùng với ứng dụng khác): {}",
+                shortcut_str, e
+            );
+            activity_log::record(activity_log::ActivityLogInput::new(
+                activity_log::LogLevel::Warn,
+                activity_log::LogCategory::System,
+                "boss_key",
+                msg.clone(),
+            ));
+            // Restore previously working shortcut so a conflicting edit doesn't kill Boss Key.
+            let prev_opt = last_boss_shortcut().lock().ok().and_then(|g| g.clone());
+            if let Some(prev_str) = prev_opt {
+                if let Ok(prev_parsed) = prev_str.parse::<Shortcut>() {
+                    let app_r = app.clone();
+                    let core_r = Arc::clone(core);
+                    let _ = gs.on_shortcut(prev_parsed, move |_app, _shortcut, event| {
+                        if event.state() == ShortcutState::Pressed {
+                            toggle_boss_key_windows(&app_r, &core_r);
+                        }
+                    });
+                }
+            }
+            Err(msg)
+        }
+    }
+}
+
+fn last_boss_shortcut() -> &'static std::sync::Mutex<Option<String>> {
+    static LAST: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+        std::sync::OnceLock::new();
+    LAST.get_or_init(|| std::sync::Mutex::new(None))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -243,7 +286,7 @@ pub fn run() {
                         let _ = app.emit(
                             "boss-key-triggered",
                             serde_json::json!({
-                                "hidden": true,
+                                "hidden": false,
                                 "lockPin": true,
                             }),
                         );
@@ -408,8 +451,9 @@ pub fn run() {
                 starting_session_ids: Arc::new(Mutex::new(HashSet::new())),
                 polling_in_flight: Arc::new(Mutex::new(HashSet::new())),
                 is_shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                shutdown_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                shutdown_once: Arc::new(tokio::sync::OnceCell::new()),
                 boss_key_hidden: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                app_locked: Arc::new(std::sync::atomic::AtomicBool::new(settings.app_pin_enabled)),
                 recovery_done: Arc::new(Notify::new()),
                 recovery_completed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 pending_approvals: Arc::new(Mutex::new(HashMap::new())),
@@ -432,6 +476,8 @@ pub fn run() {
                 state_emit_notify: Arc::new(Notify::new()),
                 save_dir_bytes_cache: Arc::new(Mutex::new(None)),
                 editor_media,
+                editor_media_order: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+                active_editor_paths: Arc::new(RwLock::new(HashSet::new())),
                 editor_export_queue: Arc::new(editor::EditorExportQueue::new()),
                 cloud_upload_queue: Arc::new(cloud_sync::CloudUploadQueue::new()),
                 vod_download_queue: Arc::new(vod_tools::VodDownloadQueue::new()),
@@ -860,6 +906,8 @@ pub fn run() {
             commands::complete_platform_login,
             commands::cancel_platform_login,
             commands::logout_platform_auth,
+            commands::set_app_locked,
+            commands::set_active_editor_media_paths,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

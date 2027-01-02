@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { check, type Update } from "@tauri-apps/plugin-updater";
@@ -123,8 +123,11 @@ export function useAppUpdater({
     }
   }, []);
 
+  const mountedRef = useRef(true);
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       const prev = updateHandleRef.current;
       updateHandleRef.current = null;
       if (prev) {
@@ -151,6 +154,12 @@ export function useAppUpdater({
 
       try {
         const update = await check();
+        if (!mountedRef.current) {
+          if (update) {
+            update.close().catch(() => {});
+          }
+          return;
+        }
         setLastCheckedAt(new Date().toISOString());
 
         if (!update) {
@@ -284,11 +293,8 @@ export function useAppUpdater({
         }
 
         setActiveWorkWarning(null);
-        // Always pause monitoring & prepare cleanly before downloading/installing so no new
-        // recording can start mid-download and get killed by relaunch().
-        setStatus("preparing");
-        await api.prepareForUpdate();
-
+        // Download the update package FIRST while monitoring/recording continues uninterrupted.
+        // Only shut down background workers once the download succeeds and we are ready to install.
         setStatus("downloading");
         let downloaded = 0;
         let total: number | null = null;
@@ -298,7 +304,7 @@ export function useAppUpdater({
           percent: 0,
         });
 
-        await update.downloadAndInstall((event) => {
+        await update.download((event) => {
           if (event.event === "Started") {
             total = event.data.contentLength ?? null;
             downloaded = 0;
@@ -319,7 +325,6 @@ export function useAppUpdater({
               percent: pct,
             });
           } else if (event.event === "Finished") {
-            setStatus("installing");
             setDownloadProgress({
               downloadedBytes: total ?? downloaded,
               totalBytes: total,
@@ -328,7 +333,11 @@ export function useAppUpdater({
           }
         });
 
+        setStatus("preparing");
+        await api.prepareForUpdate();
+
         setStatus("installing");
+        await update.install();
         await relaunch();
       } catch (err) {
         busyInstallingRef.current = false;
@@ -366,20 +375,38 @@ export function useAppUpdater({
     setActiveWorkWarning(null);
   }, []);
 
-  return {
-    currentVersion,
-    status,
-    availableUpdate,
-    downloadProgress,
-    lastCheckedAt,
-    errorMessage,
-    modalOpen,
-    activeWorkWarning,
-    checkForUpdates,
-    startUpdate,
-    deferUpdate,
-    skipCurrentUpdate,
-    openUpdateModal,
-    dismissActiveWorkWarning,
-  };
+  return useMemo(
+    () => ({
+      currentVersion,
+      status,
+      availableUpdate,
+      downloadProgress,
+      lastCheckedAt,
+      errorMessage,
+      modalOpen,
+      activeWorkWarning,
+      checkForUpdates,
+      startUpdate,
+      deferUpdate,
+      skipCurrentUpdate,
+      openUpdateModal,
+      dismissActiveWorkWarning,
+    }),
+    [
+      currentVersion,
+      status,
+      availableUpdate,
+      downloadProgress,
+      lastCheckedAt,
+      errorMessage,
+      modalOpen,
+      activeWorkWarning,
+      checkForUpdates,
+      startUpdate,
+      deferUpdate,
+      skipCurrentUpdate,
+      openUpdateModal,
+      dismissActiveWorkWarning,
+    ]
+  );
 }

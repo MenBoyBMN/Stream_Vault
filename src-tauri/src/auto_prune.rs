@@ -3,7 +3,7 @@ use crate::library_sync::{is_path_under_dir, normalize_path_key};
 use crate::models::{AppSettings, AutoPrunePreviewReport, AutoPruneResult, RecordingEntry};
 use crate::preview_server::recording_thumbnail_path;
 use chrono::{DateTime, Duration, Utc};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -136,6 +136,7 @@ pub fn compute_preview(recordings: &[RecordingEntry], ctx: &AutoPruneContext) ->
     }
 }
 
+#[cfg(test)]
 pub fn select_recordings_to_prune(
     recordings: &[RecordingEntry],
     ctx: &AutoPruneContext,
@@ -212,19 +213,53 @@ pub fn execute_prune_blocking(
             protected_bytes: preview.protected_bytes,
         });
     }
-    let to_prune = select_recordings_to_prune(&recordings, ctx, Utc::now(), include_quota, include_age);
+    let mut eligible: Vec<RecordingEntry> = recordings
+        .iter()
+        .filter(|r| is_recording_eligible(r, ctx))
+        .cloned()
+        .collect();
+    sort_candidates_by_priority(&mut eligible, &ctx.starred_channel_ids);
+
+    let now = Utc::now();
+    let age_cutoff = (include_age && ctx.max_age_days > 0)
+        .then(|| now - Duration::days(ctx.max_age_days as i64));
+    let max_bytes = if include_quota && ctx.max_folder_size_gb > 0 {
+        ctx.max_folder_size_gb.saturating_mul(1024 * 1024 * 1024)
+    } else {
+        0
+    };
+    let target_bytes = if max_bytes > 0 {
+        (max_bytes as u128 * ctx.target_percent.clamp(50, 98) as u128 / 100) as u64
+    } else {
+        0
+    };
 
     let mut deleted_count = 0usize;
     let mut freed_bytes = 0u64;
     let mut deleted_files = Vec::new();
-    let mut deleted_by_channel: HashMap<String, usize> = HashMap::new();
+    let mut remaining_used = ctx.current_used_bytes;
     let roots_vec = if ctx.temp_roots.is_empty() {
         vec![std::path::PathBuf::from(&ctx.save_dir)]
     } else {
         ctx.temp_roots.clone()
     };
 
-    for rec in to_prune {
+    // Iterate eligible candidates directly so locked/unremovable files are skipped
+    // and quota cleanup backfills from subsequent candidates.
+    for rec in eligible {
+        let is_age_match = age_cutoff.is_some_and(|cutoff| {
+            let ended_dt = DateTime::parse_from_rfc3339(&rec.ended_at)
+                .or_else(|_| DateTime::parse_from_rfc3339(&rec.started_at))
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or(now);
+            ended_dt < cutoff
+        });
+        let is_quota_match = max_bytes > 0
+            && remaining_used > target_bytes
+            && (ctx.current_used_bytes > max_bytes || remaining_used > max_bytes);
+        if !is_age_match && !is_quota_match {
+            continue;
+        }
         let video_path = Path::new(&rec.file_path);
         let mut actual_size = rec.file_size_bytes;
         // Collect cached proxy paths BEFORE removing the video file (proxy hash uses size/mtime).
@@ -248,8 +283,8 @@ pub fn execute_prune_blocking(
         if db.delete_recording(&rec.id).is_ok() {
             deleted_count += 1;
             freed_bytes = freed_bytes.saturating_add(actual_size);
+            remaining_used = remaining_used.saturating_sub(actual_size);
             deleted_files.push(rec.file_name.clone());
-            *deleted_by_channel.entry(rec.channel_name.clone()).or_insert(0) += 1;
 
             crate::activity_log::record(
                 crate::activity_log::ActivityLogInput::new(

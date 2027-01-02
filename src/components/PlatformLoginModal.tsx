@@ -72,7 +72,28 @@ export function PlatformLoginModal({
     let cancelled = false;
     let unlisten: (() => void) | null = null;
 
-    void openWindow(platform);
+    const isCancelled = () => cancelled;
+    void (async () => {
+      setOpening(true);
+      setWindowClosed(false);
+      setError(null);
+      try {
+        const info = await api.openPlatformLoginWindow(platform);
+        if (isCancelled()) {
+          await api.cancelPlatformLogin(platform).catch(() => {});
+          return;
+        }
+        setOpenInfo(info);
+      } catch (err) {
+        if (!isCancelled()) {
+          setError(formatError(err));
+        }
+      } finally {
+        if (!isCancelled()) {
+          setOpening(false);
+        }
+      }
+    })();
 
     void api
       .onPlatformLoginClosed((payload) => {
@@ -86,7 +107,8 @@ export function PlatformLoginModal({
         } else {
           unlisten = fn;
         }
-      });
+      })
+      .catch(() => {});
 
     return () => {
       cancelled = true;
@@ -137,7 +159,7 @@ export function PlatformLoginModal({
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           transition={{ duration: 0.16 }}
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[var(--sv-overlay)]"
           role="dialog"
           aria-modal="true"
           aria-labelledby="sv-platform-login-title"
@@ -152,7 +174,7 @@ export function PlatformLoginModal({
             {/* Header */}
             <div className="px-5 py-4 border-b border-[var(--sv-border)] flex items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-8 h-8 rounded-[10px] bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-line)] flex items-center justify-center shrink-0">
+                <div className="w-8 h-8 rounded-[10px] sv-icon-box flex items-center justify-center shrink-0">
                   <SvShieldIcon className="w-4 h-4 text-[var(--sv-accent)]" />
                 </div>
                 <div className="min-w-0">
@@ -181,14 +203,15 @@ export function PlatformLoginModal({
             {/* Body */}
             <div className="p-5 space-y-3.5 text-xs">
               {openInfo?.proxyApplied && (
-                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--sv-ok-soft)] border border-[var(--sv-ok-line)] text-[var(--sv-ok)] text-[11px] font-medium">
+                <div className="sv-status-chip text-[11px]">
+  <span className="w-1.5 h-1.5 rounded-full bg-[var(--sv-ok)]" />
                   <SvGlobeIcon className="w-3.5 h-3.5" />
                   <span>Đang dùng Proxy của ứng dụng</span>
                 </div>
               )}
 
               {caveat && (
-                <div className="rounded-[12px] p-3 border border-[var(--sv-pend-line)] bg-[var(--sv-pend-soft)] text-[var(--sv-pend)] space-y-1.5">
+                <div className="rounded-[12px] p-3 sv-banner sv-banner-pend space-y-1.5">
                   <div className="flex items-start gap-2">
                     <SvAlertIcon className="w-4 h-4 shrink-0 mt-0.5" />
                     <div className="leading-relaxed text-[11.5px]">{caveat}</div>
@@ -210,7 +233,7 @@ export function PlatformLoginModal({
 
               <ol className="space-y-2.5 rounded-[12px] bg-[var(--sv-bg-well)] border border-[var(--sv-border)] p-3.5 text-[var(--sv-ink-2)] leading-relaxed">
                 <li className="flex items-start gap-2.5">
-                  <span className="w-5 h-5 rounded-full bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-line)] text-[var(--sv-accent)] font-num text-[10.5px] font-bold flex items-center justify-center shrink-0 mt-0.5">
+                  <span className="w-5 h-5 rounded-full bg-[var(--sv-bg-well)] border border-[var(--sv-border-strong)] text-[var(--sv-ink)] font-num text-[10.5px] font-bold flex items-center justify-center shrink-0 mt-0.5">
                     1
                   </span>
                   <span>
@@ -218,7 +241,7 @@ export function PlatformLoginModal({
                   </span>
                 </li>
                 <li className="flex items-start gap-2.5">
-                  <span className="w-5 h-5 rounded-full bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-line)] text-[var(--sv-accent)] font-num text-[10.5px] font-bold flex items-center justify-center shrink-0 mt-0.5">
+                  <span className="w-5 h-5 rounded-full bg-[var(--sv-bg-well)] border border-[var(--sv-border-strong)] text-[var(--sv-ink)] font-num text-[10.5px] font-bold flex items-center justify-center shrink-0 mt-0.5">
                     2
                   </span>
                   <span>
@@ -248,7 +271,7 @@ export function PlatformLoginModal({
               {error && (
                 <div
                   role="alert"
-                  className="rounded-[11px] p-3 border border-[var(--sv-rec-line)] bg-[var(--sv-rec-soft)] text-[var(--sv-rec)] text-[11.5px] leading-relaxed"
+                  className="rounded-[11px] p-3 sv-banner sv-banner-rec text-[11.5px] leading-relaxed"
                 >
                   {error}
                 </div>

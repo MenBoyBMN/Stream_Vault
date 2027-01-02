@@ -425,16 +425,34 @@ fn collect_orphaned_assets_bucket(ctx: &CleanerContext, now: SystemTime) -> Cate
     bucket
 }
 
-fn analysis_entry_source_missing(dir: &Path) -> bool {
+fn analysis_entry_source_missing(dir: &Path, save_dir: &Path) -> bool {
+    // Guard against unmounted external/NAS drives so startup cleanup never wipes valid caches.
+    if save_dir.as_os_str().is_empty() || !save_dir.is_dir() {
+        return false;
+    }
+    #[derive(serde::Deserialize)]
+    struct FilePathOnly {
+        #[serde(rename = "filePath")]
+        file_path: Option<String>,
+    }
     let json_path = dir.join("analysis_v1.json");
     let Ok(raw) = std::fs::read_to_string(&json_path) else {
         return false;
     };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+    let Ok(val) = serde_json::from_str::<FilePathOnly>(&raw) else {
         return true;
     };
-    match val.get("filePath").and_then(|v| v.as_str()) {
-        Some(fp) if !fp.trim().is_empty() => !Path::new(fp).exists(),
+    match val.file_path {
+        Some(fp) if !fp.trim().is_empty() => {
+            let p = Path::new(fp.trim());
+            // Check drive/volume root exists first so unplugged external drives aren't treated as deleted.
+            if let Some(root) = p.ancestors().last() {
+                if !root.as_os_str().is_empty() && !root.exists() {
+                    return false;
+                }
+            }
+            !p.exists()
+        }
         _ => false,
     }
 }
@@ -477,7 +495,7 @@ fn collect_analysis_cache_bucket(
             }
         } else if smart_auto {
             let expired = is_older_than(&meta, AUTO_ANALYSIS_MAX_AGE, now);
-            let orphaned = analysis_entry_source_missing(&path);
+            let orphaned = analysis_entry_source_missing(&path, Path::new(&ctx.save_dir));
             if !expired && !orphaned {
                 continue;
             }
@@ -634,7 +652,18 @@ pub fn clean_junk_blocking(
         freed_bytes = freed_bytes.saturating_add(b);
     }
 
-    let remaining = scan_junk_blocking(ctx);
+    let remaining = if smart_auto {
+        JunkScanReport {
+            scanned_at: Utc::now().to_rfc3339(),
+            categories: Vec::new(),
+            total_bytes: 0,
+            total_files: 0,
+            active_recordings_skipped: 0,
+            active_export_skipped: false,
+        }
+    } else {
+        scan_junk_blocking(ctx)
+    };
 
     CleanJunkResult {
         cleaned_at: Utc::now().to_rfc3339(),

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ModalPortal } from "./ui/ModalPortal";
+import { useEscapeKey } from "../hooks/useEscapeKey";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
@@ -67,6 +68,7 @@ import type {
   LogCategory,
   LogLevel,
   Platform,
+  PlatformSpec,
   SystemHealthReport,
 } from "../types";
 
@@ -74,6 +76,7 @@ interface ActivityLogViewProps {
   channels: Channel[];
   settings?: AppSettings;
   engineStatus?: EngineStatus;
+  supportedPlatforms?: PlatformSpec[];
   navigationTarget: ActivityLogNavigationTarget | null;
   onConsumeNavigationTarget: () => void;
   onOpenSettings?: (category: SettingsCategory) => void;
@@ -99,6 +102,7 @@ function clusterKey(cl: IssueCluster): string {
 export function ActivityLogView({
   channels,
   settings,
+  supportedPlatforms,
   onOpenSettings,
   onOpenPlatformLogin,
   onSettingsUpdated,
@@ -157,6 +161,8 @@ export function ActivityLogView({
   const [clearing, setClearing] = useState(false);
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  useEscapeKey(Boolean(traceModalMeta), () => setTraceModalMeta(null));
+  useEscapeKey(exportModalOpen, () => setExportModalOpen(false));
 
   useEffect(() => {
     if (settings?.autoSelfHealEnabled !== undefined) {
@@ -320,11 +326,10 @@ export function ActivityLogView({
         const existingIds = new Set(prev.map((e) => e.id));
         const unique = incomingDesc.filter((e) => !existingIds.has(e.id));
         if (unique.length === 0) return prev;
-        setTotalMatched((tm) => tm + unique.length);
-        // Only cap to 500 when not already expanded with older paginated history.
-        const combined = [...unique, ...prev];
-        return prev.length <= 500 ? combined.slice(0, 500) : combined;
+        // Enforce a hard upper cap so live batches never grow DOM unboundedly after pagination.
+        return [...unique, ...prev].slice(0, prev.length <= 500 ? 500 : 2000);
       });
+      setTotalMatched((tm) => tm + incomingDesc.length);
     });
 
     return () => {
@@ -335,6 +340,7 @@ export function ActivityLogView({
 
   const handleLoadMore = async () => {
     if (!hasMore || loadingMore || entries.length === 0) return;
+    const seq = loadLogsSeqRef.current;
     const oldestId = entries[entries.length - 1].id;
     setLoadingMore(true);
     try {
@@ -342,6 +348,7 @@ export function ActivityLogView({
         ...currentQuery,
         beforeId: oldestId,
       });
+      if (loadLogsSeqRef.current !== seq) return;
       setEntries((prev) => {
         const seen = new Set(prev.map((e) => e.id));
         const extra = page.entries.filter((e) => !seen.has(e.id));
@@ -349,9 +356,13 @@ export function ActivityLogView({
       });
       setHasMore(page.hasMore);
     } catch (err) {
-      setErrorBanner(formatError(err));
+      if (loadLogsSeqRef.current === seq) {
+        setErrorBanner(formatError(err));
+      }
     } finally {
-      setLoadingMore(false);
+      if (loadLogsSeqRef.current === seq) {
+        setLoadingMore(false);
+      }
     }
   };
 
@@ -534,19 +545,23 @@ export function ActivityLogView({
             if (!ch) {
               throw new Error("Kênh này không còn trong danh sách theo dõi.");
             }
+            const spec = supportedPlatforms?.find((p) => p.id === ch.platform);
             const noStreamlink = [
-              "tiktok",
-              "facebook",
-              "directStream",
+              "chaturbate",
+              "stripchat",
+              "bongaCams",
+              "cam4",
+              "camSoda",
               "myFreeCams",
               "sinParty",
+              "directStream",
             ];
-            if (
-              ch.engineOverride !== "streamlink" &&
-              noStreamlink.includes(ch.platform)
-            ) {
+            const supportsStreamlink = spec
+              ? spec.supportsStreamlink
+              : !noStreamlink.includes(ch.platform);
+            if (ch.engineOverride !== "streamlink" && !supportsStreamlink) {
               throw new Error(
-                `Nền tảng ${ch.platform} không hỗ trợ Streamlink — tiếp tục dùng yt-dlp.`
+                `Nền tảng ${spec?.label ?? ch.platform} không hỗ trợ Streamlink — tiếp tục dùng yt-dlp.`
               );
             }
             const nextEngine =
@@ -663,6 +678,7 @@ export function ActivityLogView({
       onOpenPlatformLogin,
       onOpenSettings,
       onSettingsUpdated,
+      supportedPlatforms,
       refreshSummary,
       settings,
     ]
@@ -769,11 +785,11 @@ export function ActivityLogView({
     scopePrefix: string
   ) => {
     const toneClass = diag.isSelfHealed
-      ? "bg-emerald-500/[0.07] border-emerald-500/25"
+      ? "sv-banner sv-banner-ok"
       : diag.severity === "error"
-      ? "bg-rose-500/[0.08] border-rose-500/30"
+      ? "sv-banner sv-banner-rec"
       : diag.severity === "warn"
-      ? "bg-amber-500/[0.08] border-amber-500/30"
+      ? "sv-banner sv-banner-pend"
       : "bg-[var(--sv-bg-well)] border-[var(--sv-border)]";
 
     const titleColor = diag.isSelfHealed
@@ -849,8 +865,8 @@ export function ActivityLogView({
           <div
             className={`rounded-lg px-2.5 py-1.5 text-[11px] border ${
               actionFeedback.type === "ok"
-                ? "bg-emerald-500/12 border-emerald-500/30 text-[var(--sv-ok)]"
-                : "bg-rose-500/12 border-rose-500/30 text-[var(--sv-rec)]"
+                ? "sv-banner sv-banner-ok"
+                : "sv-banner sv-banner-rec"
             }`}
           >
             {actionFeedback.text}
@@ -917,15 +933,15 @@ export function ActivityLogView({
               <span
                 className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium border ${
                   summary.globalMonitoringPaused
-                    ? "bg-amber-500/12 border-amber-500/30 text-[var(--sv-pend)]"
-                    : "bg-emerald-500/12 border-emerald-500/30 text-[var(--sv-ok)]"
+                    ? "sv-btn sv-btn-pend"
+                    : "sv-banner sv-banner-ok"
                 }`}
               >
                 <span
                   className={`w-1.5 h-1.5 rounded-full ${
                     summary.globalMonitoringPaused
-                      ? "bg-amber-400"
-                      : "bg-emerald-400 animate-pulse"
+                      ? "bg-[var(--sv-pend)]"
+                      : "bg-[var(--sv-ok)] animate-pulse"
                   }`}
                 />
                 {summary.globalMonitoringPaused ? "Tạm dừng" : "Đang chạy"}
@@ -950,7 +966,7 @@ export function ActivityLogView({
                 <Wrench className="w-3.5 h-3.5 text-[var(--sv-accent)]" />
                 <span>Sự cố & Sửa lỗi</span>
                 {summary && summary.issueClusters.length > 0 && (
-                  <span className="px-1.5 rounded bg-rose-500/20 text-[var(--sv-rec)] text-[10px] font-mono tabular-nums">
+                  <span className="px-1.5 rounded bg-[var(--sv-tag-bg)] text-[var(--sv-rec)] font-semibold text-[10px] font-mono tabular-nums">
                     {summary.issueClusters.length}
                   </span>
                 )}
@@ -975,7 +991,7 @@ export function ActivityLogView({
               type="button"
               disabled={healthLoading}
               onClick={handleRunHealthCheck}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--sv-accent-soft)] hover:bg-teal-500/25 border border-[var(--sv-accent-line)] text-xs font-medium text-[var(--sv-accent)] transition-colors cursor-pointer disabled:opacity-50"
+              className="sv-btn sv-btn-active px-2.5 py-1.5 text-xs disabled:opacity-50"
             >
               {healthLoading ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1023,7 +1039,7 @@ export function ActivityLogView({
               }
               className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
                 livePaused
-                  ? "bg-amber-500/15 border-amber-500/35 text-[var(--sv-pend)]"
+                  ? "sv-btn sv-btn-pend"
                   : "bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-pill)] border-[var(--sv-border)] text-[var(--sv-ink-2)]"
               }`}
             >
@@ -1040,7 +1056,7 @@ export function ActivityLogView({
               title={`Chế độ Debug: ${debugMode ? "Bật" : "Tắt"}`}
               className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
                 debugMode
-                  ? "bg-[var(--sv-accent-soft)] border-teal-500/40 text-[var(--sv-accent)]"
+                  ? "sv-chip-selected"
                   : "bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-pill)] border-[var(--sv-border)] text-[var(--sv-ink-3)]"
               }`}
             >
@@ -1064,7 +1080,7 @@ export function ActivityLogView({
                   ? "Xóa toàn bộ nhật ký"
                   : `Xóa nhật ký luồng ${logCategoryMeta(categoryFilter).label}`
               }
-              className="p-1.5 rounded-lg bg-[var(--sv-glass-card)] hover:bg-rose-500/15 border border-[var(--sv-border)] hover:border-rose-500/35 text-[var(--sv-ink-3)] hover:text-[var(--sv-rec)] transition-colors cursor-pointer"
+              className="p-1.5 rounded-lg bg-[var(--sv-glass-card)] hover:bg-[var(--sv-rec)] border border-[var(--sv-border)] hover:border-[var(--sv-rec)] text-[var(--sv-ink-3)] hover:text-white transition-colors cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" />
             </button>
@@ -1111,7 +1127,7 @@ export function ActivityLogView({
                 onChange={(e) =>
                   setCategoryFilter(e.target.value as LogCategory | "all")
                 }
-                className="bg-[var(--sv-bg-well)] border border-[var(--sv-border)] rounded-lg px-2 py-1 text-[11px] text-[var(--sv-ink-2)] focus:outline-none focus:border-teal-500/50"
+                className="sv-input rounded-lg px-2 py-1 text-[11px] text-[var(--sv-ink-2)]"
               >
                 <option value="all">Tất cả luồng</option>
                 {LOG_CATEGORIES.map((cat) => (
@@ -1131,7 +1147,7 @@ export function ActivityLogView({
               title="Tự động cập nhật yt-dlp khi lỗi parse lặp lại và chuyển sang Streamlink khi CDN 403 liên tiếp. Không bao giờ tự xóa file hay đổi tài khoản/proxy."
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50 ${
                 selfHealEnabled
-                  ? "bg-emerald-500/12 border-emerald-500/35 text-[var(--sv-ok)]"
+                  ? "sv-banner sv-banner-ok"
                   : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] text-[var(--sv-ink-3)]"
               }`}
             >
@@ -1148,7 +1164,7 @@ export function ActivityLogView({
                 onChange={(e) =>
                   setCategoryFilter(e.target.value as LogCategory | "all")
                 }
-                className="bg-[var(--sv-bg-well)] border border-[var(--sv-border)] rounded-lg px-2 py-1 text-[11px] text-[var(--sv-ink-2)] focus:outline-none focus:border-teal-500/50"
+                className="sv-input rounded-lg px-2 py-1 text-[11px] text-[var(--sv-ink-2)]"
               >
                 <option value="all">Tất cả luồng</option>
                 {LOG_CATEGORIES.map((cat) => (
@@ -1175,10 +1191,10 @@ export function ActivityLogView({
                     className={`px-2 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer ${
                       levelFilter === lvl.id
                         ? lvl.id === "error"
-                          ? "bg-rose-500/20 border-rose-500/40 text-[var(--sv-rec)]"
+                          ? "sv-banner sv-banner-rec"
                           : lvl.id === "warn"
-                          ? "bg-amber-500/20 border-amber-500/40 text-[var(--sv-pend)]"
-                          : "bg-[var(--sv-accent-soft)] border-[var(--sv-accent-line)] text-[var(--sv-accent)]"
+                          ? "sv-btn sv-btn-pend"
+                          : "bg-[var(--sv-glass-pill)] border-[var(--sv-border-strong)] text-[var(--sv-ink)] font-semibold"
                         : "bg-transparent border-[var(--sv-border)] text-[var(--sv-ink-3)] hover:text-[var(--sv-ink-2)]"
                     }`}
                   >
@@ -1191,7 +1207,7 @@ export function ActivityLogView({
                 aria-label="Lọc theo kênh"
                 value={channelFilter}
                 onChange={(e) => setChannelFilter(e.target.value)}
-                className="bg-[var(--sv-bg-well)] border border-[var(--sv-border)] rounded-lg px-2 py-1 text-[11px] text-[var(--sv-ink-2)] focus:outline-none focus:border-teal-500/50"
+                className="sv-input rounded-lg px-2 py-1 text-[11px] text-[var(--sv-ink-2)]"
               >
                 <option value="all">Tất cả kênh ({channels.length})</option>
                 {channels.map((ch) => (
@@ -1210,7 +1226,7 @@ export function ActivityLogView({
                   value={searchText}
                   onChange={(e) => setSearchText(e.target.value)}
                   placeholder="Tìm mã lỗi, kênh, stderr..."
-                  className="w-full bg-[var(--sv-bg-well)] border border-[var(--sv-border)] rounded-lg pl-8 pr-7 py-1 text-xs text-[var(--sv-ink-2)] placeholder:text-[var(--sv-ink-3)] focus:outline-none focus:border-teal-500/50"
+                  className="w-full sv-input rounded-lg pl-8 pr-7 py-1 text-xs placeholder:text-[var(--sv-ink-3)]"
                 />
                 {searchText && (
                   <button
@@ -1231,7 +1247,7 @@ export function ActivityLogView({
         )}
 
         {hasTraceFilter && viewMode === "events" && (
-          <div className="flex items-center gap-2 flex-wrap px-3 py-1 rounded-lg bg-[var(--sv-accent-soft)] border border-teal-500/25 text-[11px] text-[var(--sv-accent)]">
+          <div className="flex items-center gap-2 flex-wrap px-3 py-1 rounded-lg sv-banner sv-banner-accent text-[11px]">
             <Filter className="w-3.5 h-3.5" />
             <span>Đang lọc truy vết:</span>
             {traceFilter.sessionId && (
@@ -1261,7 +1277,7 @@ export function ActivityLogView({
         )}
 
         {errorBanner && (
-          <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3 py-1.5 text-xs text-[var(--sv-rec)] flex items-center justify-between gap-2">
+          <div className="rounded-xl sv-banner sv-banner-rec px-3 py-1.5 text-xs flex items-center justify-between gap-2">
             <span>{errorBanner}</span>
             <button
               type="button"
@@ -1402,7 +1418,7 @@ export function ActivityLogView({
                           lvl.rowBorderClass
                         } ${
                           selected
-                            ? "bg-[var(--sv-accent-soft)]"
+                            ? "bg-[var(--sv-glass-card-hover)]"
                             : "hover:bg-[var(--sv-bg-well)]"
                         }`}
                       >
@@ -1509,7 +1525,7 @@ export function ActivityLogView({
                                 `Chuỗi phiên lỗi ${selectedCluster.errorCode}`
                               )
                             }
-                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--sv-accent-soft)] hover:bg-teal-500/25 border border-[var(--sv-accent-line)] text-[11px] font-medium text-[var(--sv-accent)] cursor-pointer"
+                            className="sv-btn sv-btn-active px-2.5 py-1 text-[11px]"
                           >
                             <GitBranch className="w-3 h-3" />
                             <span>Soi phiên lỗi</span>
@@ -1617,7 +1633,7 @@ export function ActivityLogView({
                         lvl.rowBorderClass
                       } ${
                         selected
-                          ? "bg-[var(--sv-accent-soft)]"
+                          ? "bg-[var(--sv-glass-card-hover)]"
                           : "hover:bg-[var(--sv-bg-well)]"
                       }`}
                     >
@@ -1641,12 +1657,12 @@ export function ActivityLogView({
                           </span>
                         )}
                         {entry.errorCode && (
-                          <span className="px-1.5 py-0.2 rounded bg-rose-500/15 border border-rose-500/30 text-[10px] font-mono text-[var(--sv-rec)]">
+                          <span className="sv-status-chip sv-status-chip-rec text-[10px] font-mono">
                             {entry.errorCode}
                           </span>
                         )}
                         {repeatCount > 1 && (
-                          <span className="px-1.5 py-0.2 rounded-full bg-amber-500/20 border border-amber-500/35 text-[10px] font-mono font-semibold text-[var(--sv-pend)] tabular-nums">
+                          <span className="sv-status-chip sv-status-chip-warn text-[10px] font-mono tabular-nums">
                             ×{repeatCount}
                           </span>
                         )}
@@ -1710,7 +1726,7 @@ export function ActivityLogView({
                           #{selectedEntry.id}
                         </span>
                         {selectedGroup.repeatCount > 1 && (
-                          <span className="px-1.5 py-0.2 rounded-full bg-amber-500/20 border border-amber-500/35 text-[10px] font-mono text-[var(--sv-pend)]">
+                          <span className="sv-status-chip sv-status-chip-warn text-[10px] font-mono">
                             Lặp ×{selectedGroup.repeatCount}
                           </span>
                         )}
@@ -1790,7 +1806,7 @@ export function ActivityLogView({
                                 : "Chuỗi tác vụ xuất video"
                             )
                           }
-                          className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--sv-accent-soft)] hover:bg-teal-500/25 border border-[var(--sv-accent-line)] text-[11px] font-medium text-[var(--sv-accent)] cursor-pointer"
+                          className="sv-btn sv-btn-active px-2.5 py-1 text-[11px]"
                         >
                           <GitBranch className="w-3 h-3" />
                           <span>Xem toàn bộ chuỗi phiên này</span>
@@ -1917,7 +1933,7 @@ export function ActivityLogView({
         <ModalPortal>
           <div
             onClick={() => setTraceModalMeta(null)}
-            className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 sv-backdrop-in"
+            className="fixed inset-0 z-50 bg-[var(--sv-overlay)] flex items-center justify-center p-4 sv-backdrop-in"
           >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -1987,7 +2003,7 @@ export function ActivityLogView({
                           {item.stage}
                         </span>
                         {item.errorCode && (
-                          <span className="px-1.5 py-0.2 rounded bg-rose-500/15 border border-rose-500/30 text-[10px] font-mono text-[var(--sv-rec)]">
+                          <span className="sv-status-chip sv-status-chip-rec text-[10px] font-mono">
                             {item.errorCode}
                           </span>
                         )}
@@ -2162,7 +2178,7 @@ function ExportLogsModal({
     <ModalPortal>
       <div
         onClick={onClose}
-        className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 sv-backdrop-in"
+        className="fixed inset-0 z-50 bg-[var(--sv-overlay)] flex items-center justify-center p-4 sv-backdrop-in"
       >
       <div
         onClick={(e) => e.stopPropagation()}
@@ -2202,7 +2218,7 @@ function ExportLogsModal({
                     onClick={() => setFormat(item.id)}
                     className={`w-full text-left flex items-start gap-3 p-3 rounded-xl border transition-colors cursor-pointer ${
                       active
-                        ? "bg-[var(--sv-accent-soft)] border-teal-500/40"
+                        ? "sv-card-selected"
                         : "sv-glass-float border-[var(--sv-border)] hover:border-white/[0.15]"
                     }`}
                   >
@@ -2233,7 +2249,7 @@ function ExportLogsModal({
                 onClick={() => setScope("filtered")}
                 className={`p-2.5 rounded-xl border text-left transition-colors cursor-pointer ${
                   scope === "filtered"
-                    ? "bg-[var(--sv-accent-soft)] border-teal-500/40 text-[var(--sv-ink)]"
+                    ? "sv-chip-selected"
                     : "sv-glass-float border-[var(--sv-border)] text-[var(--sv-ink-3)] hover:text-[var(--sv-ink-2)]"
                 }`}
               >
@@ -2247,7 +2263,7 @@ function ExportLogsModal({
                 onClick={() => setScope("all")}
                 className={`p-2.5 rounded-xl border text-left transition-colors cursor-pointer ${
                   scope === "all"
-                    ? "bg-[var(--sv-accent-soft)] border-teal-500/40 text-[var(--sv-ink)]"
+                    ? "sv-chip-selected"
                     : "sv-glass-float border-[var(--sv-border)] text-[var(--sv-ink-3)] hover:text-[var(--sv-ink-2)]"
                 }`}
               >
@@ -2278,23 +2294,23 @@ function ExportLogsModal({
           </label>
 
           {error && (
-            <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3 py-2 text-xs text-[var(--sv-rec)]">
+            <div className="rounded-xl sv-banner sv-banner-rec px-3 py-2 text-xs">
               {error}
             </div>
           )}
 
           {result && (
-            <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-3 text-xs text-[var(--sv-ok)] space-y-2">
+            <div className="rounded-xl sv-banner sv-banner-ok p-3 text-xs space-y-2">
               <div>
                 Đã xuất <strong>{result.exportedCount}</strong> dòng ({formatBytes(result.fileSizeBytes)}) ra:
-                <div className="font-mono text-[11px] text-emerald-100/90 break-all mt-1">
+                <div className="font-mono text-[11px] text-[var(--sv-ink)] break-all mt-1">
                   {result.filePath}
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => void api.openPathInFolder(result.filePath)}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-xs font-medium text-emerald-100 cursor-pointer"
+                className="sv-btn sv-btn-ok px-2.5 py-1 text-xs"
               >
                 <FolderOpen className="w-3.5 h-3.5" />
                 <span>Mở thư mục chứa file</span>

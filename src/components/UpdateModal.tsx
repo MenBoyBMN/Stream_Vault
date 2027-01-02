@@ -76,7 +76,7 @@ export function UpdateModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-[var(--sv-overlay)] backdrop-blur-sm flex items-center justify-center p-4 sv-backdrop-in"
+      className="fixed inset-0 z-50 bg-[var(--sv-overlay)] flex items-center justify-center p-4 sv-backdrop-in"
       onClick={() => {
         if (!isBusy) onDefer();
       }}
@@ -90,7 +90,7 @@ export function UpdateModal({
       >
         <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-[var(--sv-border)] sv-glass-float">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-line)] flex items-center justify-center shrink-0">
+            <div className="w-10 h-10 rounded-xl sv-icon-box flex items-center justify-center shrink-0">
               <Sparkles className="w-5 h-5 text-[var(--sv-accent)]" />
             </div>
             <div className="min-w-0">
@@ -140,10 +140,10 @@ export function UpdateModal({
           )}
 
           {activeWorkWarning && !isBusy && (
-            <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3.5 space-y-2">
+            <div className="rounded-xl sv-banner sv-banner-pend p-3.5 space-y-2">
               <div className="flex items-start gap-2.5">
                 <ShieldAlert className="w-4 h-4 text-[var(--sv-pend)] shrink-0 mt-0.5" />
-                <div className="text-xs text-amber-100 leading-relaxed">
+                <div className="text-xs text-[var(--sv-ink-2)] leading-relaxed">
                   <div className="font-semibold text-[var(--sv-pend)] mb-0.5">
                     Đang có tác vụ hoạt động ({activeWorkSummaryParts.join(" và ")})
                   </div>
@@ -172,7 +172,18 @@ export function UpdateModal({
                 )}
               </div>
 
-              <div className="w-full h-2 rounded-full bg-white/[0.07] overflow-hidden">
+              <div
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={
+                  status === "downloading" && progress.percent !== null
+                    ? progress.percent
+                    : undefined
+                }
+                aria-label="Tiến độ cập nhật StreamVault"
+                className="w-full h-2 rounded-full bg-[var(--sv-tag-bg)] overflow-hidden"
+              >
                 <div
                   className={`h-full rounded-full bg-gradient-to-r from-teal-500 to-cyan-400 transition-[width] duration-200 sv-progress-shimmer ${
                     status === "preparing" || progress.percent === null
@@ -199,7 +210,7 @@ export function UpdateModal({
           )}
 
           {errorMessage && (
-            <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 p-3 flex items-start gap-2.5 text-xs text-[var(--sv-rec)]">
+            <div className="rounded-xl sv-banner sv-banner-rec p-3 flex items-start gap-2.5 text-xs">
               <AlertTriangle className="w-4 h-4 text-[var(--sv-rec)] shrink-0 mt-0.5" />
               <div className="min-w-0 break-words">
                 <div className="font-semibold text-[var(--sv-rec)]">

@@ -1,6 +1,7 @@
 import { useCallback, useId, useMemo, useState } from "react";
 import { Layers, Plus, Radio, X } from "lucide-react";
 import { useEscapeKey } from "../hooks/useEscapeKey";
+import { formatError } from "../lib/format";
 import type {
   BulkAddResult,
   EnginePreference,
@@ -56,12 +57,20 @@ export function AddChannelModal({
   const recordModeId = useId();
 
   const handleClose = useCallback(() => {
+    if (submitting) return;
     setError(null);
     setBulkResult(null);
+    setUrl("");
+    setBulkUrls("");
+    setDisplayName("");
+    setResolution("");
+    setEngine("");
+    setRecordMode("");
+    setMode("single");
     onClose();
-  }, [onClose]);
+  }, [onClose, submitting]);
 
-  useEscapeKey(open, handleClose);
+  useEscapeKey(open && !submitting, handleClose);
 
   const visiblePlatforms = useMemo(
     () =>
@@ -113,7 +122,7 @@ export function AddChannelModal({
         setRecordMode("");
         handleClose();
       } catch (err) {
-        setError(typeof err === "string" ? err : String(err));
+        setError(formatError(err));
       } finally {
         setSubmitting(false);
       }
@@ -139,10 +148,17 @@ export function AddChannelModal({
       setBulkResult(res);
       if (res.skipped.length === 0) {
         setBulkUrls("");
-        handleClose();
+        setError(null);
+        setResolution("");
+        setEngine("");
+        setRecordMode("");
+        onClose();
+      } else {
+        // Keep only failed/skipped URLs so re-submitting doesn't duplicate already-added channels.
+        setBulkUrls(res.skipped.map((s) => s.split(" — ")[0].trim()).join("\n"));
       }
     } catch (err) {
-      setError(typeof err === "string" ? err : String(err));
+      setError(formatError(err));
     } finally {
       setSubmitting(false);
     }
@@ -151,7 +167,7 @@ export function AddChannelModal({
   return (
     <div
       onClick={handleClose}
-      className="fixed inset-0 z-50 bg-[var(--sv-overlay)] backdrop-blur-md flex items-center justify-center p-4 sv-backdrop-in"
+      className="fixed inset-0 z-50 bg-[var(--sv-overlay)] flex items-center justify-center p-4 sv-backdrop-in"
     >
       <div
         onClick={(e) => e.stopPropagation()}
@@ -163,7 +179,7 @@ export function AddChannelModal({
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-[var(--sv-border)] sv-glass-float shrink-0 gap-3 flex-wrap">
           <div className="flex items-center gap-3">
-            <div className="w-8 h-8 rounded-lg bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-line)] flex items-center justify-center">
+            <div className="w-8 h-8 rounded-lg sv-icon-box flex items-center justify-center">
               <Radio className="w-4 h-4 text-[var(--sv-accent)]" />
             </div>
             <div>
@@ -373,7 +389,7 @@ export function AddChannelModal({
           )}
 
           {error && (
-            <div className="px-3.5 py-2.5 rounded-lg bg-rose-500/12 border border-rose-500/30 text-xs text-[var(--sv-rec)]">
+            <div className="px-3.5 py-2.5 rounded-lg sv-banner sv-banner-rec text-xs">
               {error}
             </div>
           )}

@@ -11,6 +11,7 @@ export function formatError(err: unknown): string {
 }
 
 export function formatDuration(totalSecs: number): string {
+  if (!Number.isFinite(totalSecs)) return "00:00";
   const s = Math.max(0, Math.floor(totalSecs));
   const hrs = Math.floor(s / 3600);
   const mins = Math.floor((s % 3600) / 60);
@@ -132,133 +133,119 @@ export function statusMeta(status: ChannelStatus): {
       return {
         label: "Đang quay",
         dotClass: "sv-rec-halo",
-        pillClass:
-          "bg-[var(--sv-rec-soft)] text-[var(--sv-rec)] border-[var(--sv-rec-line)]",
+        pillClass: "sv-status-chip sv-status-chip-rec",
         railClass: "bg-[var(--sv-rec)]",
       };
     case "graceWait":
       return {
         label: "Chờ nối lại",
         dotClass: "bg-[var(--sv-pend)] animate-pulse",
-        pillClass:
-          "bg-[var(--sv-pend-soft)] text-[var(--sv-pend)] border-[var(--sv-pend-line)]",
+        pillClass: "sv-status-chip sv-status-chip-warn",
         railClass: "bg-[var(--sv-pend)]",
       };
     case "checking":
       return {
         label: "Đang kiểm tra",
         dotClass: "bg-[var(--sv-accent)] animate-pulse",
-        pillClass:
-          "bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] border-[var(--sv-accent-line)]",
+        pillClass: "sv-status-chip sv-status-chip-accent",
         railClass: "bg-[var(--sv-accent)]",
       };
     case "pendingApproval":
       return {
         label: "Chờ duyệt",
         dotClass: "bg-[var(--sv-pend)] animate-pulse",
-        pillClass:
-          "bg-[var(--sv-pend-soft)] text-[var(--sv-pend)] border-[var(--sv-pend-line)]",
+        pillClass: "sv-status-chip sv-status-chip-warn",
         railClass: "bg-[var(--sv-pend)]",
       };
     case "declinedLive":
       return {
         label: "Đã bỏ qua live",
         dotClass: "bg-[var(--sv-ink-3)]",
-        pillClass: "sv-plat-tag",
+        pillClass: "sv-status-chip",
         railClass: "bg-[var(--sv-border-strong)]",
       };
     case "filteredOut":
       return {
         label: "Lọc tiêu đề",
-        dotClass: "bg-indigo-400",
-        pillClass:
-          "bg-indigo-500/15 text-indigo-300 border-indigo-500/30",
-        railClass: "bg-indigo-400/70",
+        dotClass: "bg-[var(--sv-ink-3)]",
+        pillClass: "sv-status-chip",
+        railClass: "bg-[var(--sv-border-strong)]",
       };
     case "monitoring":
       return {
         label: "Đang theo dõi",
         dotClass: "bg-[var(--sv-ok)]",
-        pillClass:
-          "bg-[var(--sv-ok-soft)] text-[var(--sv-ok)] border-[var(--sv-ok-line)]",
+        pillClass: "sv-status-chip sv-status-chip-ok",
         railClass: "bg-[var(--sv-ok)]",
       };
     case "private":
       return {
         label: "Đang Private",
         dotClass: "bg-[var(--sv-pend)] animate-pulse",
-        pillClass:
-          "bg-[var(--sv-pend-soft)] text-[var(--sv-pend)] border-[var(--sv-pend-line)]",
+        pillClass: "sv-status-chip sv-status-chip-warn",
         railClass: "bg-[var(--sv-pend)]",
       };
     case "pausedByUser":
       return {
         label: "Đã ngừng",
         dotClass: "bg-[var(--sv-ink-3)] opacity-60",
-        pillClass: "sv-plat-tag",
+        pillClass: "sv-status-chip",
         railClass: "bg-[var(--sv-border-strong)]",
       };
     case "finalizing":
       return {
         label: "Đang xuất MP4",
         dotClass: "bg-[var(--sv-accent)] animate-pulse",
-        pillClass:
-          "bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] border-[var(--sv-accent-line)]",
+        pillClass: "sv-status-chip sv-status-chip-accent",
         railClass: "bg-[var(--sv-accent)]",
       };
     case "rateLimited":
       return {
         label: "Giới hạn tốc độ",
         dotClass: "bg-[var(--sv-pend)]",
-        pillClass:
-          "bg-[var(--sv-pend-soft)] text-[var(--sv-pend)] border-[var(--sv-pend-line)]",
+        pillClass: "sv-status-chip sv-status-chip-warn",
         railClass: "bg-[var(--sv-pend)]",
       };
     case "loginRequired":
       return {
         label: "Cần đăng nhập",
         dotClass: "bg-[var(--sv-pend)]",
-        pillClass:
-          "bg-[var(--sv-pend-soft)] text-[var(--sv-pend)] border-[var(--sv-pend-line)]",
+        pillClass: "sv-status-chip sv-status-chip-warn",
         railClass: "bg-[var(--sv-pend)]",
       };
     case "geoBlocked":
       return {
         label: "Chặn vùng",
         dotClass: "bg-[var(--sv-pend)]",
-        pillClass:
-          "bg-[var(--sv-pend-soft)] text-[var(--sv-pend)] border-[var(--sv-pend-line)]",
+        pillClass: "sv-status-chip sv-status-chip-warn",
         railClass: "bg-[var(--sv-pend)]",
       };
     case "diskFull":
       return {
         label: "Đầy ổ cứng",
         dotClass: "bg-[var(--sv-rec)]",
-        pillClass:
-          "bg-[var(--sv-rec-soft)] text-[var(--sv-rec)] border-[var(--sv-rec-line)]",
+        pillClass: "sv-status-chip sv-status-chip-rec",
         railClass: "bg-[var(--sv-rec)]",
       };
     case "storageFull":
       return {
         label: "Quá tải dung lượng",
         dotClass: "bg-[var(--sv-rec)]",
-        pillClass:
-          "bg-[var(--sv-rec-soft)] text-[var(--sv-rec)] border-[var(--sv-rec-line)]",
+        pillClass: "sv-status-chip sv-status-chip-rec",
         railClass: "bg-[var(--sv-rec)]",
       };
     case "error":
       return {
         label: "Lỗi",
         dotClass: "bg-[var(--sv-rec)]",
-        pillClass:
-          "bg-[var(--sv-rec-soft)] text-[var(--sv-rec)] border-[var(--sv-rec-line)]",
+        pillClass: "sv-status-chip sv-status-chip-rec",
         railClass: "bg-[var(--sv-rec)]",
       };
     default:
       return {
         label: "Đang tắt",
         dotClass: "bg-[var(--sv-ink-3)] opacity-50",
-        pillClass: "sv-plat-tag",
+        pillClass: "sv-status-chip",
         railClass: "bg-[var(--sv-border-strong)]",
       };
   }

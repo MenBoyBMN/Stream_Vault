@@ -22,7 +22,7 @@ use crate::preview_server::{HlsRelayEntry, ThumbLockMap};
 use crate::recorder::{
     capture_latest_segment_snapshot, finalize_session_to_mp4_with_progress_from,
     find_latest_segment_fast, get_session_metrics, graceful_stop_session_processes,
-    infer_session_time_bounds, promote_orphaned_tmp_segments, read_playlist_duration_secs,
+    infer_session_time_bounds, promote_orphaned_tmp_segments, read_playlist_duration_secs_from,
     read_session_meta, start_or_resume_ffmpeg_monitored, start_or_resume_ytdlp_pipe_monitored,
     summarize_session_stderr, update_session_metrics_incremental, write_session_meta,
     ActiveSession, RecordingTransport, SessionMetricsTracker, SessionRecoveryMeta,
@@ -212,8 +212,9 @@ pub struct AppCore {
     pub starting_session_ids: Arc<Mutex<HashSet<String>>>,
     pub polling_in_flight: Arc<Mutex<HashSet<String>>>,
     pub is_shutting_down: Arc<std::sync::atomic::AtomicBool>,
-    pub shutdown_started: Arc<std::sync::atomic::AtomicBool>,
+    pub shutdown_once: Arc<tokio::sync::OnceCell<()>>,
     pub boss_key_hidden: Arc<std::sync::atomic::AtomicBool>,
+    pub app_locked: Arc<std::sync::atomic::AtomicBool>,
     pub recovery_done: Arc<Notify>,
     pub recovery_completed: Arc<std::sync::atomic::AtomicBool>,
     pub pending_approvals: Arc<Mutex<HashMap<String, PendingApprovalEntry>>>,
@@ -229,8 +230,10 @@ pub struct AppCore {
     pub notif_wake_notify: Arc<Notify>,
     pub state_dirty: Arc<std::sync::atomic::AtomicBool>,
     pub state_emit_notify: Arc<Notify>,
-    pub save_dir_bytes_cache: Arc<Mutex<Option<(std::time::Instant, u64)>>>,
+    pub save_dir_bytes_cache: Arc<Mutex<Option<(String, std::time::Instant, u64)>>>,
     pub editor_media: Arc<RwLock<HashMap<String, PathBuf>>>,
+    pub editor_media_order: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    pub active_editor_paths: Arc<RwLock<HashSet<String>>>,
     pub editor_export_queue: Arc<crate::editor::EditorExportQueue>,
     pub cloud_upload_queue: Arc<crate::cloud_sync::CloudUploadQueue>,
     pub vod_download_queue: Arc<crate::vod_tools::VodDownloadQueue>,
@@ -312,9 +315,18 @@ impl AppCore {
         if let Ok(list) = self.db.list_recordings() {
             let save_dir = self.settings.read_unpoisoned().save_dir.clone();
             let save_dir_path = std::path::Path::new(&save_dir);
+            let save_dir_canon = std::fs::canonicalize(save_dir_path).ok();
             let filtered: Vec<RecordingEntry> = list
                 .into_iter()
-                .filter(|r| is_path_under_dir(std::path::Path::new(&r.file_path), save_dir_path))
+                .filter(|r| {
+                    if let Some(ref base_canon) = save_dir_canon {
+                        std::fs::canonicalize(std::path::Path::new(&r.file_path))
+                            .map(|p| p.starts_with(base_canon))
+                            .unwrap_or(false)
+                    } else {
+                        is_path_under_dir(std::path::Path::new(&r.file_path), save_dir_path)
+                    }
+                })
                 .collect();
             let _ = app.emit("recordings-updated", filtered);
         }
@@ -883,11 +895,10 @@ impl AppCore {
             .unwrap_or_default()
         };
         let editor_open_paths: HashSet<String> = self
-            .editor_media
+            .active_editor_paths
             .read_unpoisoned()
-            .values()
-            .map(|p| crate::library_sync::normalize_path_key(p))
-            .filter(|k| !k.is_empty())
+            .iter()
+            .cloned()
             .collect();
         let starred_channel_ids: HashSet<String> = {
             let map = self.channels.read_unpoisoned();
@@ -944,6 +955,7 @@ impl AppCore {
         .map_err(|e| format!("Lỗi tác vụ dọn tự động: {}", e))??;
 
         if res.deleted_count > 0 {
+            self.invalidate_save_dir_bytes_cache().await;
             let save_dir = self.settings.read_unpoisoned().save_dir.clone();
             let used_after = query_save_dir_video_bytes_async(&save_dir).await;
             {
@@ -1251,11 +1263,12 @@ impl AppCore {
     }
 
     pub async fn check_folder_quota_status(&self, settings: &AppSettings) -> Option<(u64, u64)> {
+        let current_dir = settings.save_dir.clone();
         let cached = {
             let guard = self.save_dir_bytes_cache.lock().await;
-            guard.and_then(|(ts, bytes)| {
-                if ts.elapsed() < std::time::Duration::from_secs(30) {
-                    Some(bytes)
+            guard.as_ref().and_then(|(cached_dir, ts, bytes)| {
+                if cached_dir == &current_dir && ts.elapsed() < std::time::Duration::from_secs(30) {
+                    Some(*bytes)
                 } else {
                     None
                 }
@@ -1264,10 +1277,10 @@ impl AppCore {
         let used_bytes = match cached {
             Some(b) => b,
             None => {
-                let b = query_save_dir_video_bytes_async(&settings.save_dir).await;
+                let b = query_save_dir_video_bytes_async(&current_dir).await;
                 {
                     let mut guard = self.save_dir_bytes_cache.lock().await;
-                    *guard = Some((std::time::Instant::now(), b));
+                    *guard = Some((current_dir, std::time::Instant::now(), b));
                 }
                 {
                     let mut eng = self.engine_status.write_unpoisoned();
@@ -1287,7 +1300,6 @@ impl AppCore {
         None
     }
 
-    #[allow(dead_code)]
     pub async fn invalidate_save_dir_bytes_cache(&self) {
         let mut guard = self.save_dir_bytes_cache.lock().await;
         *guard = None;
@@ -2028,13 +2040,31 @@ impl AppCore {
         );
         // Never fall back to DirectFfmpeg when a SOCKS proxy is configured because FFmpeg's
         // -http_proxy ignores socks*:// and would leak the user's real IP.
-        if is_socks_proxy && !used_relay {
+        let audio_unrelayed_remote = effective_stream
+            .audio_url
+            .as_deref()
+            .is_some_and(|u| !u.starts_with("http://127.0.0.1:"));
+        if is_socks_proxy && (!used_relay || audio_unrelayed_remote) {
             if let Some(ref ytdlp_path) = ytdlp_opt {
                 if channel.platform != Platform::DirectStream {
+                    if !relay_tokens.is_empty() {
+                        self.release_hls_relays(&relay_tokens);
+                    }
                     crate::logger::warn(&format!(
-                        "HLS relay unavailable with SOCKS proxy for [{}]; switching to yt-dlp pipe to prevent IP leak",
+                        "HLS relay unavailable for all inputs with SOCKS proxy for [{}]; switching to yt-dlp pipe to prevent IP leak",
                         channel.display_name
                     ));
+                    if let Some(ref orig_cookie_path) = effective_platform_cfg.cookies_path {
+                        if let Some(local_copy) = crate::auth_sessions::copy_cookie_file_into_dir(
+                            std::path::Path::new(orig_cookie_path),
+                            session_dir,
+                            ".ytdlp_cookies.tmp",
+                        ) {
+                            effective_platform_cfg.cookies_path =
+                                Some(local_copy.to_string_lossy().to_string());
+                        }
+                    }
+                    let pipe_platform_cfg = Some(&effective_platform_cfg);
                     let (ff_child, yt_child, ff_err, yt_err) = start_or_resume_ytdlp_pipe_monitored(
                         ytdlp_path,
                         ffmpeg_path,
@@ -2042,7 +2072,7 @@ impl AppCore {
                         &channel.url,
                         channel.platform,
                         max_height,
-                        platform_cfg,
+                        pipe_platform_cfg,
                         proxy_ref,
                         settings.force_ipv4,
                         stream.skip_browser_cookies,
@@ -2059,6 +2089,9 @@ impl AppCore {
                     ));
                 }
             }
+            if !relay_tokens.is_empty() {
+                self.release_hls_relays(&relay_tokens);
+            }
             return Err("Không thể khởi tạo HLS relay qua SOCKS Proxy (đã chặn kết nối trực tiếp để tránh lộ IP thật).".to_string());
         }
         let actual_transport = if used_relay {
@@ -2066,7 +2099,11 @@ impl AppCore {
         } else {
             RecordingTransport::DirectFfmpeg
         };
-        let ffmpeg_proxy = if used_relay { None } else { proxy_ref };
+        let ffmpeg_proxy = if used_relay && !audio_unrelayed_remote {
+            None
+        } else {
+            proxy_ref
+        };
 
         crate::activity_log::record(
             crate::activity_log::ActivityLogInput::new(
@@ -2378,6 +2415,7 @@ impl AppCore {
                                 .unwrap_or(false)
                         };
                     if !still_allowed {
+                        self.cancel_hls_relays(&relay_tokens);
                         graceful_stop_session_processes(child, stdin, feeder_child).await;
                         self.release_hls_relays(&relay_tokens);
                         let _ = tokio::fs::remove_dir_all(&session_dir).await;
@@ -2415,11 +2453,12 @@ impl AppCore {
                                     .unwrap_or(false)
                             };
                         if !still_allowed_after_meta {
+                            self.cancel_hls_relays(&relay_tokens);
                             graceful_stop_session_processes(child, stdin, feeder_child).await;
                             self.release_hls_relays(&relay_tokens);
                             let _ = tokio::fs::remove_dir_all(&session_dir).await;
-                            return Ok(());
-                        }
+                            Ok(())
+                        } else {
                         let active = ActiveSession {
                             session_id: session_id.clone(),
                             channel_id: channel_id.to_string(),
@@ -2454,6 +2493,7 @@ impl AppCore {
                             split_started_at: started_at,
                             split_in_flight: false,
                             stop_in_flight: false,
+                            stop_done_rx: None,
                             feeder_exited_at: None,
                             stream_title: stream.stream_title.clone(),
                             peak_viewers: stream.viewer_count,
@@ -2543,6 +2583,7 @@ impl AppCore {
                             );
                         }
                         Ok(())
+                        }
                     }
                 }
                 Err(err) => {
@@ -2594,7 +2635,15 @@ impl AppCore {
     ) {
         let session_opt = {
             let mut lock = self.sessions.lock().await;
-            lock.remove(channel_id)
+            if let Some(sess) = lock.remove(channel_id) {
+                // Insert into finalizing_sessions BEFORE releasing `sessions` lock so orphan
+                // recovery / junk cleaner can never observe the session_dir unprotected.
+                let mut fin = self.finalizing_sessions.lock().await;
+                fin.insert(sess.session_id.clone());
+                Some(sess)
+            } else {
+                None
+            }
         };
 
         let Some(mut session) = session_opt else {
@@ -2633,11 +2682,6 @@ impl AppCore {
             map.get(channel_id).cloned()
         };
 
-        {
-            let mut fin = self.finalizing_sessions.lock().await;
-            fin.insert(session.session_id.clone());
-        }
-
         // Mark finalizing immediately so monitor loop / UI stay responsive while remux runs in background
         let last_live_ts = (session.last_recorded_bytes > 0)
             .then(|| session.last_progress_at.to_rfc3339());
@@ -2660,6 +2704,18 @@ impl AppCore {
         let core = Arc::clone(self);
         let channel_id_owned = channel_id.to_string();
         tokio::spawn(async move {
+            // Wait for any in-flight detached stop task (stall / Mouflon / relay 403) before
+            // touching `session_dir` so old FFmpeg never races against orphan promotion / remux.
+            if let Some(mut rx) = session.stop_done_rx.take() {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(7), async {
+                    while !*rx.borrow_and_update() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .await;
+            }
             // Cancel in-flight relay requests BEFORE stopping FFmpeg so FFmpeg unblocks
             // from HTTP reads and closes the current segment cleanly on stdin 'q'.
             core.cancel_hls_relays(&session.relay_tokens);
@@ -2676,7 +2732,8 @@ impl AppCore {
             core.release_hls_relays(&session.relay_tokens);
 
             let (bytes_before, est_dur, _) = get_session_metrics(&session.session_dir);
-            let playlist_dur = read_playlist_duration_secs(&session.session_dir);
+            let playlist_dur =
+                read_playlist_duration_secs_from(&session.session_dir, session.split_start_seg);
             let dur_secs = if playlist_dur > 0 { playlist_dur } else { est_dur };
             let settings = core.settings.read_unpoisoned().clone();
             let ffmpeg_opt = resolve_ffmpeg_path(&settings, &core.app_data_dir);
@@ -2728,7 +2785,7 @@ impl AppCore {
                     peak_viewers: session.peak_viewers,
                     min_segment_num: session.split_start_seg,
                 };
-                let progress_cb = app.as_ref().cloned().map(|app_handle| {
+                let progress_cb = app.as_ref().cloned().map(|_app_handle| {
                     let core_ref = Arc::clone(&core);
                     let cid = channel_id_owned.clone();
                     let last_pct = Arc::new(std::sync::atomic::AtomicU8::new(255));
@@ -2747,7 +2804,7 @@ impl AppCore {
                             }
                         });
                         if changed {
-                            core_ref.emit_state(&app_handle);
+                            core_ref.emit_state_throttled();
                         }
                     });
                     cb
@@ -2764,7 +2821,11 @@ impl AppCore {
                         bytes_before,
                         Utc::now().to_rfc3339(),
                         progress_cb,
-                        !session.stop_requested_by_user,
+                        should_enforce_min_duration_for_finalize_end(
+                            session.stop_requested_by_user,
+                            session.split_start_seg,
+                            settings.min_duration_skip_split_and_recovery,
+                        ),
                         true,
                     )
                     .await
@@ -2833,6 +2894,7 @@ impl AppCore {
                 fin.remove(&session.session_id);
             }
 
+            core.invalidate_save_dir_bytes_cache().await;
             let used_after = query_save_dir_video_bytes_async(&settings.save_dir).await;
             {
                 let mut eng = core.engine_status.write_unpoisoned();
@@ -2985,10 +3047,48 @@ impl AppCore {
         emit_finished_notification: bool,
     ) -> Result<Vec<RecordingEntry>, String> {
         let started_inst = std::time::Instant::now();
-        let (preset, template) = {
+        let (preset, template, min_dur_secs_pre) = {
             let s = self.settings.read_unpoisoned();
-            (s.folder_layout_preset, s.filename_template.clone())
+            (
+                s.folder_layout_preset,
+                s.filename_template.clone(),
+                s.min_recording_duration_secs,
+            )
         };
+        // Fast-path: skip expensive ffprobe/remux only when exact playlist duration is clearly below min threshold.
+        let exact_playlist_dur = if enforce_min_duration && min_dur_secs_pre > 0 {
+            read_playlist_duration_secs_from(session_dir, meta.min_segment_num)
+        } else {
+            0
+        };
+        if enforce_min_duration
+            && min_dur_secs_pre > 0
+            && exact_playlist_dur > 0
+            && exact_playlist_dur.saturating_add(15) < min_dur_secs_pre
+        {
+            let bm_key = crate::live_clips::bookmark_session_key(&meta.session_id, meta.part_number);
+            let _ = self.db.delete_unlinked_bookmarks_for_session(&bm_key);
+            let _ = tokio::fs::remove_dir_all(session_dir).await;
+            let min_mins = (min_dur_secs_pre as f64 / 60.0).ceil() as u64;
+            crate::activity_log::record(
+                crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Info,
+                    crate::activity_log::LogCategory::Finalize,
+                    "finalize_discard_short",
+                    format!(
+                        "Đã bỏ qua nhanh video ngắn ~{}s (< ngưỡng {} phút) trước khi đóng gói MP4",
+                        exact_playlist_dur, min_mins
+                    ),
+                )
+                .channel(
+                    meta.channel_id.clone(),
+                    meta.channel_name.clone(),
+                    meta.platform.as_str(),
+                )
+                .session(meta.session_id.clone()),
+            );
+            return Ok(Vec::new());
+        }
         let (out_path, mut write_guard) = ActiveWriteGuard::reserve_unique(
             Arc::clone(&self.active_write_paths),
             |active| {
@@ -3097,7 +3197,7 @@ impl AppCore {
                 streamer_slug: meta.streamer_slug.clone(),
                 file_path: final_path.to_string_lossy().to_string(),
                 file_name: final_name,
-                part_number: meta.part_number.saturating_add(idx as u32),
+                part_number: meta.part_number.saturating_add(inserted.len() as u32),
                 duration_secs,
                 file_size_bytes: final_size,
                 resolution,
@@ -3113,9 +3213,6 @@ impl AppCore {
             };
 
             self.db.insert_recording(&entry)?;
-            let _ = self
-                .db
-                .link_session_bookmarks_to_recording(&meta.session_id, &entry.id);
             {
                 let app_data_dir = self.app_data_dir.clone();
                 let ffmpeg_clone = ffmpeg.to_path_buf();
@@ -3138,6 +3235,15 @@ impl AppCore {
                 });
             }
             inserted.push(entry);
+        }
+
+        let bm_key = crate::live_clips::bookmark_session_key(&meta.session_id, meta.part_number);
+        if let Some(first_kept) = inserted.first() {
+            let _ = self
+                .db
+                .link_session_bookmarks_to_recording(&bm_key, &first_kept.id);
+        } else if discarded_short_count > 0 {
+            let _ = self.db.delete_unlinked_bookmarks_for_session(&bm_key);
         }
 
         if meta.channel_id != "recovered" && !inserted.is_empty() {
@@ -3293,7 +3399,6 @@ impl AppCore {
             }
 
             let _finalize_permit = self.finalize_gate.acquire().await;
-            let dur_secs = read_playlist_duration_secs(&session_dir).max(est_dur);
 
             let (earliest_utc, latest_utc) = infer_session_time_bounds(&session_dir);
             let mut meta = read_session_meta(&session_dir).unwrap_or_else(|| SessionRecoveryMeta {
@@ -3309,6 +3414,8 @@ impl AppCore {
                 peak_viewers: None,
                 min_segment_num: 0,
             });
+            let playlist_dur = read_playlist_duration_secs_from(&session_dir, meta.min_segment_num);
+            let dur_secs = playlist_dur.max(est_dur);
 
             // Refresh channel display name if channel still exists in DB/memory
             if meta.channel_id != "recovered" {
@@ -3385,6 +3492,7 @@ impl AppCore {
         }
 
         if recovered_count > 0 {
+            self.invalidate_save_dir_bytes_cache().await;
             let used_after = query_save_dir_video_bytes_async(&settings.save_dir).await;
             {
                 let mut eng = self.engine_status.write_unpoisoned();
@@ -3501,6 +3609,7 @@ impl AppCore {
         }
 
         if res.freed_bytes > 0 {
+            self.invalidate_save_dir_bytes_cache().await;
             self.refresh_engine_status().await;
             if let Some(a) = app {
                 self.recover_storage_full_channels(a).await;
@@ -3547,6 +3656,16 @@ impl AppCore {
         let count = drained.len();
         if !drained.is_empty() {
             futures_util::future::join_all(drained.into_iter().map(|mut session| async move {
+                if let Some(mut rx) = session.stop_done_rx.take() {
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(7), async {
+                        while !*rx.borrow_and_update() {
+                            if rx.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
+                }
                 // Cancel HLS relays first so FFmpeg stdin 'q' is not blocked on HTTP read timeout.
                 self.cancel_hls_relays(&session.relay_tokens);
                 if let Some(child) = session.child.take() {
@@ -3584,37 +3703,36 @@ impl AppCore {
     pub async fn shutdown_everything(&self) {
         self.is_shutting_down
             .store(true, std::sync::atomic::Ordering::Release);
-        if self
-            .shutdown_started
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            return;
-        }
-        self.notif_wake_notify.notify_waiters();
-        self.editor_export_queue.cancel_all().await;
-        {
-            let map = self.editor_analysis_cancels.lock().await;
-            for (_, tx) in map.values() {
-                let _ = tx.send(true);
-            }
-        }
-        let (_, _, _) = tokio::join!(
-            self.cloud_upload_queue.cancel_all_and_wait(3_500),
-            self.vod_download_queue.cancel_all_and_wait(3_500),
-            self.quick_merge_manager.cancel_all_and_wait(3_500),
-        );
-        self.shutdown_all_recordings().await;
-        let export_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while std::time::Instant::now() < export_deadline {
-            let export_idle = !self.editor_export_queue.has_active_work().await;
-            let analysis_idle = self.editor_analysis_cancels.lock().await.is_empty();
-            if export_idle && analysis_idle {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        crate::activity_log::flush_and_shutdown();
-        self.db.checkpoint_wal();
+        self.shutdown_once
+            .get_or_init(|| async {
+                self.notif_wake_notify.notify_waiters();
+                self.editor_export_queue.cancel_all().await;
+                {
+                    let map = self.editor_analysis_cancels.lock().await;
+                    for (_, tx) in map.values() {
+                        let _ = tx.send(true);
+                    }
+                }
+                let (_, _, _) = tokio::join!(
+                    self.cloud_upload_queue.cancel_all_and_wait(3_500),
+                    self.vod_download_queue.cancel_all_and_wait(3_500),
+                    self.quick_merge_manager.cancel_all_and_wait(3_500),
+                );
+                self.shutdown_all_recordings().await;
+                let export_deadline =
+                    std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while std::time::Instant::now() < export_deadline {
+                    let export_idle = !self.editor_export_queue.has_active_work().await;
+                    let analysis_idle = self.editor_analysis_cancels.lock().await.is_empty();
+                    if export_idle && analysis_idle {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                crate::activity_log::flush_and_shutdown();
+                self.db.checkpoint_wal();
+            })
+            .await;
     }
 
     pub fn update_channel_state<F>(&self, channel_id: &str, f: F)
@@ -3683,7 +3801,7 @@ impl AppCore {
 
     async fn run_channel_screenshot_inner(
         &self,
-        app: &AppHandle,
+        _app: &AppHandle,
         channel_id: &str,
         force: bool,
     ) -> Result<(), String> {
@@ -3744,7 +3862,7 @@ impl AppCore {
                 }
             });
             if updated {
-                self.emit_state(app);
+                self.emit_state_throttled();
             }
         }
 
@@ -3789,6 +3907,7 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                 Option<tokio::process::Child>,
                 Vec<String>,
                 Option<String>,
+                tokio::sync::watch::Sender<bool>,
             );
             let mut stalled_sessions: Vec<StalledSessionItem> = Vec::new();
             let mut committed_parts: Vec<(String, u32)> = Vec::new();
@@ -4027,7 +4146,9 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                                         let hung_stdin = sess.stdin.take();
                                         let hung_feeder = sess.feeder_child.take();
                                         let relay_tokens = sess.relay_tokens.clone();
+                                        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
                                         sess.stop_in_flight = true;
+                                        sess.stop_done_rx = Some(stop_rx);
                                         if sess.grace_deadline.is_none() {
                                             sess.grace_deadline =
                                                 Some(now + Duration::seconds(grace_secs as i64));
@@ -4043,6 +4164,7 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                                             hung_feeder,
                                             relay_tokens,
                                             ff_err,
+                                            stop_tx,
                                         ));
                                     }
                                 } else if !sess.stop_requested_by_user {
@@ -4054,7 +4176,10 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                                             let hung_stdin = sess.stdin.take();
                                             let hung_feeder = sess.feeder_child.take();
                                             let relay_tokens = sess.relay_tokens.clone();
+                                            let (stop_tx, stop_rx) =
+                                                tokio::sync::watch::channel(false);
                                             sess.stop_in_flight = true;
+                                            sess.stop_done_rx = Some(stop_rx);
                                             if sess.grace_deadline.is_none() {
                                                 sess.grace_deadline = Some(
                                                     now + Duration::seconds(grace_secs as i64),
@@ -4072,6 +4197,7 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                                                 hung_feeder,
                                                 relay_tokens,
                                                 Some("EXT-X-MOUFLON".to_string()),
+                                                stop_tx,
                                             ));
                                         }
                                     } else {
@@ -4220,6 +4346,7 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                         res_label,
                         stream_title,
                         peak_viewers,
+                        false,
                     )
                     .await;
                 });
@@ -4351,7 +4478,9 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                     .await;
             }
 
-            for (cid, sid, hung_child, hung_stdin, hung_feeder, relay_tokens, ff_err) in stalled_sessions {
+            for (cid, sid, hung_child, hung_stdin, hung_feeder, relay_tokens, ff_err, stop_tx) in
+                stalled_sessions
+            {
                 let deadline = now + Duration::seconds(grace_secs as i64);
                 let detail = ff_err
                     .as_ref()
@@ -4394,11 +4523,13 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                 tauri::async_runtime::spawn(async move {
                     core_cloned.cancel_hls_relays(&relay_tokens);
                     graceful_stop_session_processes(hung_child, hung_stdin, hung_feeder).await;
+                    let _ = stop_tx.send(true);
                     {
                         let mut sessions = core_cloned.sessions.lock().await;
                         if let Some(s) = sessions.get_mut(&cid) {
                             if s.session_id == sid {
                                 s.stop_in_flight = false;
+                                s.stop_done_rx = None;
                             }
                         }
                     }
@@ -4545,6 +4676,15 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                                                 && s.metrics_tracker
                                                     .highest_seg_num
                                                     .is_some_and(|h| h > s.split_start_seg.saturating_add(1))
+                                                && (s.metrics_tracker.current_part_bytes
+                                                    >= 64 * 1024 * 1024
+                                                    || (s.metrics_tracker
+                                                        .highest_seg_num
+                                                        .is_some_and(|h| {
+                                                            h >= s.split_start_seg.saturating_add(15)
+                                                        })
+                                                        && s.metrics_tracker.current_part_bytes
+                                                            >= 16 * 1024 * 1024))
                                         })
                                         .max_by_key(|(_, s)| s.metrics_tracker.current_part_bytes)
                                         .map(|(cid, _)| cid.clone());
@@ -4617,6 +4757,7 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                                             res_label,
                                             stream_title,
                                             peak_viewers,
+                                            true,
                                         )
                                         .await;
                                     });
@@ -4666,13 +4807,11 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                         eng.scratch_disk_total_bytes = scratch_total;
                     }
                     let min_bytes = settings.min_free_disk_gb.saturating_mul(1024 * 1024 * 1024);
-                    let scratch_critical_hard_stop = scratch_active
+                    let hdd_disk_full = total_bytes > 0 && free_bytes < min_bytes;
+                    let scratch_critical = scratch_active
                         && scratch_total > 0
                         && scratch_free < (2 * 1024 * 1024 * 1024u64);
-                    if !active_ids.is_empty()
-                        && ((total_bytes > 0 && free_bytes < min_bytes)
-                            || scratch_critical_hard_stop)
-                    {
+                    if !active_ids.is_empty() && hdd_disk_full {
                         crate::activity_log::record(
                             crate::activity_log::ActivityLogInput::new(
                                 crate::activity_log::LogLevel::Error,
@@ -4723,6 +4862,67 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
                             .await;
                         }
                         changed = true;
+                    } else if !active_ids.is_empty() && scratch_critical {
+                        let scratch_norm = crate::library_sync::normalize_path_key(&PathBuf::from(
+                            settings.effective_scratch_dir(),
+                        ));
+                        let ssd_active_ids: Vec<String> = {
+                            let lock = core.sessions.lock().await;
+                            lock.iter()
+                                .filter(|(_, s)| {
+                                    crate::library_sync::normalize_path_key(&s.session_dir)
+                                        .starts_with(&scratch_norm)
+                                })
+                                .map(|(cid, _)| cid.clone())
+                                .collect()
+                        };
+                        if !ssd_active_ids.is_empty() {
+                            crate::activity_log::record(
+                                crate::activity_log::ActivityLogInput::new(
+                                    crate::activity_log::LogLevel::Error,
+                                    crate::activity_log::LogCategory::Library,
+                                    "scratch_disk_full_guard",
+                                    format!(
+                                        "SSD tạm còn dưới 2 GB ({} kênh đang ghi trên SSD bị dừng an toàn)",
+                                        ssd_active_ids.len()
+                                    ),
+                                )
+                                .error_code("SCRATCH_DISK_FULL"),
+                            );
+                            dispatch_notification(
+                                Arc::clone(&core),
+                                NotificationPayload {
+                                    kind: NotificationEventKind::DiskFull,
+                                    channel_id: None,
+                                    channel_name: String::new(),
+                                    platform: None,
+                                    is_adult: false,
+                                    headline: "Cảnh báo: SSD tạm gần đầy!".to_string(),
+                                    body: format!(
+                                        "SSD tạm còn dưới 2 GB — đã tự động dừng an toàn {} kênh đang ghi trên SSD.",
+                                        ssd_active_ids.len()
+                                    ),
+                                    stream_title: None,
+                                    resolution: None,
+                                    duration_secs: None,
+                                    file_size_bytes: Some(scratch_free),
+                                    snapshot_path: None,
+                                    snapshot_fallback_path: None,
+                                    snapshot_wait_secs: 0,
+                                    actions: NotificationActionMode::None,
+                                },
+                            );
+                            for cid in ssd_active_ids {
+                                core.enqueue_finalize_session(
+                                    Some(app.clone()),
+                                    &cid,
+                                    ChannelStatus::DiskFull,
+                                    Some("SSD tạm còn dưới 2 GB, đã tự dừng an toàn".to_string()),
+                                )
+                                .await;
+                            }
+                            changed = true;
+                        }
                     } else if free_bytes >= min_bytes.saturating_add(512 * 1024 * 1024) {
                         let disk_full_ids: Vec<String> = {
                             let map = core.channels.read_unpoisoned();
@@ -4764,7 +4964,7 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
             }
 
             if changed {
-                core.emit_state(&app);
+                core.emit_state_throttled();
             }
 
             // Periodically keep Library synced with files in `save_dir` (~10s) without blocking the 2s monitor loop
@@ -4869,6 +5069,25 @@ pub fn spawn_monitor_loop(core: Arc<AppCore>, app: AppHandle) {
     });
 }
 
+fn should_enforce_min_duration_for_finalize_end(
+    stop_requested_by_user: bool,
+    split_start_seg: u32,
+    skip_split_and_recovery: bool,
+) -> bool {
+    !stop_requested_by_user && !(split_start_seg > 0 && skip_split_and_recovery)
+}
+
+fn should_enforce_min_duration_for_auto_split(
+    is_emergency_split: bool,
+    skip_split_and_recovery: bool,
+) -> bool {
+    if is_emergency_split {
+        !skip_split_and_recovery
+    } else {
+        true
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_auto_split_rollover(
     core: Arc<AppCore>,
@@ -4883,6 +5102,7 @@ async fn run_auto_split_rollover(
     resolved_resolution: Option<String>,
     stream_title: Option<String>,
     peak_viewers: Option<u64>,
+    is_emergency_split: bool,
 ) {
     let settings = core.settings.read_unpoisoned().clone();
     let Some(ffmpeg) = resolve_ffmpeg_path(&settings, &core.app_data_dir) else {
@@ -5057,7 +5277,13 @@ async fn run_auto_split_rollover(
     });
     core.emit_state(&app);
 
-    let est_dur_secs = (staged_count as u64) * 4;
+    let playlist_dur = read_playlist_duration_secs_from(&staging_dir, start_seg);
+    let wall_dur = (split_now - part_started_at).num_seconds().max(0) as u64;
+    let est_dur_secs = if playlist_dur > 0 {
+        playlist_dur
+    } else {
+        ((staged_count as u64) * 4).max(wall_dur)
+    };
     let finalize_res = {
         let _permit = core.finalize_gate.acquire().await;
         core.finalize_session_dir_and_record(
@@ -5070,15 +5296,21 @@ async fn run_auto_split_rollover(
             staged_bytes,
             split_now.to_rfc3339(),
             None,
-            !settings.min_duration_skip_split_and_recovery,
+            should_enforce_min_duration_for_auto_split(
+                is_emergency_split,
+                settings.min_duration_skip_split_and_recovery,
+            ),
             false,
         )
         .await
     };
 
-    match finalize_res {
-        Ok(entries) => {
-            for rec in &entries {
+            match finalize_res {
+                Ok(entries) => {
+                    if !entries.is_empty() {
+                        core.invalidate_save_dir_bytes_cache().await;
+                    }
+                    for rec in &entries {
                 crate::cloud_sync::maybe_trigger_post_recording_pipeline(
                     Arc::clone(&core),
                     app.clone(),
@@ -5352,6 +5584,7 @@ async fn verify_active_recording_on_relay_denied_inner(
                     stdin: Option<tokio::process::ChildStdin>,
                     feeder: Box<Option<tokio::process::Child>>,
                     relay_tokens: Vec<String>,
+                    stop_tx: Option<tokio::sync::watch::Sender<bool>>,
                 },
             }
 
@@ -5377,13 +5610,23 @@ async fn verify_active_recording_on_relay_denied_inner(
                             let stdin = sess.stdin.take();
                             let feeder = sess.feeder_child.take();
                             let relay_tokens = sess.relay_tokens.clone();
-                            sess.stop_in_flight = child.is_some() || feeder.is_some();
+                            let has_procs = child.is_some() || feeder.is_some();
+                            let stop_tx = if has_procs {
+                                let (tx, rx) = tokio::sync::watch::channel(false);
+                                sess.stop_in_flight = true;
+                                sess.stop_done_rx = Some(rx);
+                                Some(tx)
+                            } else {
+                                sess.stop_in_flight = false;
+                                None
+                            };
                             RelayConfirmAction::EnterGrace {
                                 deadline,
                                 child: Box::new(child),
                                 stdin,
                                 feeder: Box::new(feeder),
                                 relay_tokens,
+                                stop_tx,
                             }
                         }
                     }
@@ -5416,6 +5659,7 @@ async fn verify_active_recording_on_relay_denied_inner(
                     stdin,
                     feeder,
                     relay_tokens,
+                    stop_tx,
                 } => {
                     crate::logger::info(&format!(
                         "Confirmed {:?} [{}] (2/2 checks) — entering GraceWait until {} ({}s)",
@@ -5443,11 +5687,15 @@ async fn verify_active_recording_on_relay_denied_inner(
                     } else if let Some(mut feeder_proc) = *feeder {
                         crate::tools::kill_process_tree(&mut feeder_proc).await;
                     }
+                    if let Some(tx) = stop_tx {
+                        let _ = tx.send(true);
+                    }
                     {
                         let mut sessions = core.sessions.lock().await;
                         if let Some(s) = sessions.get_mut(channel_id) {
                             if s.session_id == expected_session_id {
                                 s.stop_in_flight = false;
+                                s.stop_done_rx = None;
                             }
                         }
                     }
@@ -5470,13 +5718,22 @@ async fn verify_active_recording_on_relay_denied_inner(
                         let stdin = sess.stdin.take();
                         let feeder = sess.feeder_child.take();
                         let relay_tokens = sess.relay_tokens.clone();
-                        sess.stop_in_flight = child.is_some() || feeder.is_some();
+                        let has_procs = child.is_some() || feeder.is_some();
+                        let stop_tx = if has_procs {
+                            let (tx, rx) = tokio::sync::watch::channel(false);
+                            sess.stop_in_flight = true;
+                            sess.stop_done_rx = Some(rx);
+                            Some(tx)
+                        } else {
+                            sess.stop_in_flight = false;
+                            None
+                        };
                         if sess.grace_deadline.is_none() {
                             sess.grace_deadline =
                                 Some(Utc::now() + Duration::seconds(grace_secs as i64));
                         }
                         sess.grace_reason = Some("CDN hết hạn token — đang làm mới".to_string());
-                        Some((child, stdin, feeder, relay_tokens))
+                        Some((child, stdin, feeder, relay_tokens, stop_tx))
                     } else {
                         None
                     }
@@ -5485,7 +5742,7 @@ async fn verify_active_recording_on_relay_denied_inner(
                 }
             };
 
-            if let Some((child_opt, stdin_opt, feeder_opt, relay_tokens)) = taken {
+            if let Some((child_opt, stdin_opt, feeder_opt, relay_tokens, stop_tx)) = taken {
                 crate::logger::info(&format!(
                     "HLS relay 403/404 [{}] but room is still Public — refreshing stream URL",
                     ch.display_name
@@ -5511,11 +5768,15 @@ async fn verify_active_recording_on_relay_denied_inner(
                 } else if let Some(mut feeder) = feeder_opt {
                     crate::tools::kill_process_tree(&mut feeder).await;
                 }
+                if let Some(tx) = stop_tx {
+                    let _ = tx.send(true);
+                }
                 {
                     let mut sessions = core.sessions.lock().await;
                     if let Some(s) = sessions.get_mut(channel_id) {
                         if s.session_id == expected_session_id {
                             s.stop_in_flight = false;
+                            s.stop_done_rx = None;
                         }
                     }
                 }
@@ -5650,6 +5911,7 @@ async fn poll_single_channel_inner(core: Arc<AppCore>, app: AppHandle, channel_i
     let was_pending = orig_status == ChannelStatus::PendingApproval;
     let was_declined = orig_status == ChannelStatus::DeclinedLive;
     let was_storage_full = orig_status == ChannelStatus::StorageFull;
+    let was_filtered_out = orig_status == ChannelStatus::FilteredOut;
 
     if was_storage_full {
         if let Some((used_bytes, _)) = core.check_folder_quota_status(&settings).await {
@@ -5750,7 +6012,13 @@ async fn poll_single_channel_inner(core: Arc<AppCore>, app: AppHandle, channel_i
             }
         };
 
-        if !was_grace && !was_private && !was_pending && !was_declined && !was_storage_full {
+        if !was_grace
+            && !was_private
+            && !was_pending
+            && !was_declined
+            && !was_storage_full
+            && !was_filtered_out
+        {
             core.update_channel_runtime_only(&channel_id, |c| {
                 c.status = ChannelStatus::Checking;
                 c.status_detail = Some("Đang kiểm tra trạng thái...".to_string());
@@ -6094,7 +6362,7 @@ async fn poll_single_channel_inner(core: Arc<AppCore>, app: AppHandle, channel_i
                     let mut pa = core.pending_approvals.lock().await;
                     pa.remove(&channel_id);
                 }
-                if current_ch.status != ChannelStatus::FilteredOut {
+                if orig_status != ChannelStatus::FilteredOut {
                     crate::activity_log::record(
                         crate::activity_log::ActivityLogInput::new(
                             crate::activity_log::LogLevel::Info,
@@ -6758,6 +7026,10 @@ impl AppCore {
             if core.tools_update_long_busy_reason().await.is_some()
                 || !core.starting_channels.lock().await.is_empty()
             {
+                return;
+            }
+            // Wait for concurrent short yt-dlp probes to drain before replacing the binary.
+            if !core.wait_for_short_tool_activity(8_000).await {
                 return;
             }
             let proxy = {
@@ -7493,5 +7765,29 @@ mod tests {
         assert_eq!(gate.available_permits(), 0);
         drop(p1);
         assert_eq!(gate.available_permits(), 1);
+    }
+
+    #[test]
+    fn min_duration_enforcement_rules_match_user_setting_semantics() {
+        // Manual stop always keeps recording regardless of split or checkbox.
+        assert!(!should_enforce_min_duration_for_finalize_end(true, 0, false));
+        assert!(!should_enforce_min_duration_for_finalize_end(true, 0, true));
+        assert!(!should_enforce_min_duration_for_finalize_end(true, 10, true));
+
+        // Non-split automatic end (live ended / dropped) ALWAYS enforces min duration.
+        assert!(should_enforce_min_duration_for_finalize_end(false, 0, true));
+        assert!(should_enforce_min_duration_for_finalize_end(false, 0, false));
+
+        // Auto-Split tail respects skip_split_and_recovery checkbox.
+        assert!(!should_enforce_min_duration_for_finalize_end(false, 12, true));
+        assert!(should_enforce_min_duration_for_finalize_end(false, 12, false));
+
+        // Normal Auto-Split part ALWAYS enforces min duration (so resolution-split sub-clips < 5m are dropped).
+        assert!(should_enforce_min_duration_for_auto_split(false, true));
+        assert!(should_enforce_min_duration_for_auto_split(false, false));
+
+        // Emergency SSD rollover respects skip_split_and_recovery checkbox.
+        assert!(!should_enforce_min_duration_for_auto_split(true, true));
+        assert!(should_enforce_min_duration_for_auto_split(true, false));
     }
 }

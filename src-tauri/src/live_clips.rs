@@ -51,6 +51,15 @@ pub fn collect_closed_ts_segments(session_dir: &Path) -> Vec<(u64, PathBuf)> {
     out
 }
 
+pub fn bookmark_session_key(session_id: &str, part_number: u32) -> String {
+    let base = session_id.split("_split_p").next().unwrap_or(session_id);
+    if part_number <= 1 {
+        base.to_string()
+    } else {
+        format!("{}_part_{}", base, part_number)
+    }
+}
+
 pub async fn add_live_bookmark(
     core: &Arc<AppCore>,
     channel_id: &str,
@@ -79,7 +88,7 @@ pub async fn add_live_bookmark(
         } else {
             wall_elapsed
         };
-        (sess.session_id.clone(), offset)
+        (bookmark_session_key(&sess.session_id, sess.part_number), offset)
     };
 
     let clean_label = label

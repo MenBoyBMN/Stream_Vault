@@ -607,6 +607,8 @@ pub async fn download_or_update_rclone(
     if let Some(p_str) = proxy_url.filter(|s| !s.trim().is_empty()) {
         let p = reqwest::Proxy::all(p_str).map_err(|e| format!("Lỗi Proxy: {}", e))?;
         builder = builder.proxy(p);
+    } else {
+        builder = builder.no_proxy();
     }
     let client = builder
         .build()
@@ -954,6 +956,70 @@ struct RcloneStatJson {
     hashes: Option<HashMap<String, String>>,
 }
 
+async fn run_cmd_cancellable(
+    cmd: &mut tokio::process::Command,
+    timeout: Duration,
+    cancel_flag: &AtomicBool,
+    timeout_err: &str,
+    spawn_err_prefix: &str,
+) -> Result<std::process::Output, String> {
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("{}: {}", spawn_err_prefix, e))?;
+    crate::tools::assign_child_to_app_job(&child);
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            use tokio::io::AsyncReadExt;
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe {
+            use tokio::io::AsyncReadExt;
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let deadline = tokio::time::Instant::now() + timeout;
+    let status = loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            crate::tools::kill_process_tree(&mut child).await;
+            let _ = out_task.await;
+            let _ = err_task.await;
+            return Err("Đã hủy tải lên.".to_string());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            crate::tools::kill_process_tree(&mut child).await;
+            let _ = out_task.await;
+            let _ = err_task.await;
+            return Err(timeout_err.to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => tokio::time::sleep(Duration::from_millis(200)).await,
+            Err(e) => {
+                crate::tools::kill_process_tree(&mut child).await;
+                let _ = out_task.await;
+                let _ = err_task.await;
+                return Err(format!("{}: {}", spawn_err_prefix, e));
+            }
+        }
+    };
+    let stdout = out_task.await.unwrap_or_default();
+    let stderr = err_task.await.unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn verify_rclone_remote_integrity(
     bin: &Path,
     cfg: &Path,
@@ -962,6 +1028,7 @@ async fn verify_rclone_remote_integrity(
     expected_bytes: u64,
     verify_hash: bool,
     proxy_url: Option<&str>,
+    cancel_flag: &AtomicBool,
 ) -> Result<(), String> {
     let mut stat_cmd = hidden_cmd(bin);
     apply_proxy_env_to_cmd(&mut stat_cmd, proxy_url);
@@ -977,10 +1044,14 @@ async fn verify_rclone_remote_integrity(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let verify_out = tokio::time::timeout(Duration::from_secs(60), stat_cmd.output())
-        .await
-        .map_err(|_| "Quá thời gian xác minh file trên Google Drive.".to_string())?
-        .map_err(|e| format!("Lỗi xác minh file trên Drive: {}", e))?;
+    let verify_out = run_cmd_cancellable(
+        &mut stat_cmd,
+        Duration::from_secs(60),
+        cancel_flag,
+        "Quá thời gian xác minh file trên Google Drive.",
+        "Lỗi xác minh file trên Drive",
+    )
+    .await?;
     if !verify_out.status.success() {
         return Err("Không xác minh được sự tồn tại của file trên Google Drive.".to_string());
     }
@@ -1025,10 +1096,14 @@ async fn verify_rclone_remote_integrity(
             .stderr(Stdio::null())
             .kill_on_drop(true);
         let hash_timeout_secs = (expected_bytes / (5 * 1024 * 1024)).clamp(300, 1800);
-        let hash_out = tokio::time::timeout(Duration::from_secs(hash_timeout_secs), hash_cmd.output())
-            .await
-            .map_err(|_| "Quá thời gian tính mã băm file local để đối chiếu Drive.".to_string())?
-            .map_err(|e| format!("Lỗi chạy rclone hashsum: {}", e))?;
+        let hash_out = run_cmd_cancellable(
+            &mut hash_cmd,
+            Duration::from_secs(hash_timeout_secs),
+            cancel_flag,
+            "Quá thời gian tính mã băm file local để đối chiếu Drive.",
+            "Lỗi chạy rclone hashsum",
+        )
+        .await?;
         if !hash_out.status.success() {
             return Err("Không tính được mã băm file local; đã giữ nguyên file gốc.".to_string());
         }
@@ -1059,7 +1134,7 @@ impl CloudUploadQueue {
         Self {
             jobs: Mutex::new(Vec::new()),
             cancels: Mutex::new(HashMap::new()),
-            semaphore: Arc::new(Semaphore::new(2)),
+            semaphore: Arc::new(Semaphore::new(5)),
         }
     }
 
@@ -1095,13 +1170,22 @@ impl CloudUploadQueue {
             .collect()
     }
 
-    pub async fn remove_job(&self, job_id: &str, db: Option<&crate::db::Database>) {
-        {
+    pub async fn remove_job(
+        &self,
+        job_id: &str,
+        app: Option<&AppHandle>,
+        db: Option<&crate::db::Database>,
+    ) {
+        let snap = {
             let mut jobs = self.jobs.lock().await;
             jobs.retain(|j| j.job_id != job_id);
-        }
+            jobs.clone()
+        };
         if let Some(d) = db {
             let _ = d.delete_cloud_upload_job(job_id);
+        }
+        if let Some(a) = app {
+            let _ = a.emit("cloud-upload-queue-updated", &snap);
         }
     }
 
@@ -1359,13 +1443,10 @@ impl CloudUploadQueue {
         let job_created_at = job.created_at.clone();
         let queue = Arc::clone(self);
         tokio::spawn(async move {
-            let max_conc = settings.max_concurrent_uploads.clamp(1, 2) as usize;
-            let _permits = if max_conc == 1 {
-                // Acquire 2 permits when user prefers 1 concurrent upload
-                queue.semaphore.acquire_many(2).await.ok()
-            } else {
-                queue.semaphore.acquire_many(1).await.ok()
-            };
+            let max_conc = settings.max_concurrent_uploads.clamp(1, 5);
+            // Acquire (6 - max_conc) permits out of 5 so effective concurrency matches 1..=5.
+            let permits_needed = 6u32.saturating_sub(max_conc).clamp(1, 5);
+            let _permits = queue.semaphore.acquire_many(permits_needed).await.ok();
 
             if cancel_flag.load(Ordering::SeqCst) {
                 queue.cancels.lock().await.remove(&job_id);
@@ -1945,6 +2026,7 @@ async fn execute_rclone_upload(
         total_bytes,
         settings.delete_local_after_upload,
         proxy_url,
+        cancel_flag,
     )
     .await?;
     if cancel_flag.load(Ordering::SeqCst) {

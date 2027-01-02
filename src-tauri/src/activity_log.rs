@@ -1288,6 +1288,11 @@ pub fn clear_logs(category: Option<LogCategory>) -> Result<u64, String> {
     let Some(rt) = ACTIVITY_LOG.get() else {
         return Ok(0);
     };
+    // Flush queued writer entries BEFORE deleting so buffered logs don't reappear.
+    let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+    if rt.tx.send(WriterMsg::Flush(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
+    }
     let conn = open_and_init_schema(&rt.db_path)?;
     let deleted = match category {
         Some(cat) => conn
@@ -1303,22 +1308,57 @@ pub fn clear_logs(category: Option<LogCategory>) -> Result<u64, String> {
     Ok(deleted as u64)
 }
 
+fn user_home_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)([A-Za-z]:[\\/]Users[\\/][^\\/\s'\x22]+|/home/[^/\s'\x22]+)")
+            .expect("valid user home regex")
+    })
+}
+
 struct IdentityMasker {
     channel_aliases: HashMap<String, String>,
     next_index: usize,
     save_dir: String,
-    user_home_re: Regex,
+    user_home_re: &'static Regex,
 }
 
 impl IdentityMasker {
     fn new(save_dir: &str) -> Self {
-        let user_home_re = Regex::new(r"(?i)([A-Za-z]:[\\/]Users[\\/][^\\/\s'\x22]+|/home/[^/\s'\x22]+)")
-            .expect("valid user home regex");
         Self {
             channel_aliases: HashMap::new(),
             next_index: 1,
             save_dir: save_dir.trim().to_string(),
-            user_home_re,
+            user_home_re: user_home_regex(),
+        }
+    }
+
+    fn mask_entry(&mut self, entry: &ActivityLogEntry) -> ActivityLogEntry {
+        let alias = self.alias_for(entry.channel_id.as_deref(), entry.channel_name.as_deref());
+        ActivityLogEntry {
+            id: entry.id,
+            ts: entry.ts.clone(),
+            level: entry.level,
+            category: entry.category,
+            stage: entry.stage.clone(),
+            summary: self.mask_text(&entry.summary, entry.channel_name.as_deref(), alias.as_deref()),
+            channel_id: entry
+                .channel_id
+                .as_ref()
+                .map(|_| alias.clone().unwrap_or_else(|| "Channel #?".to_string())),
+            channel_name: alias.clone().or_else(|| entry.channel_name.clone()),
+            platform: entry.platform.clone(),
+            session_id: entry.session_id.clone(),
+            job_id: entry.job_id.clone(),
+            error_code: entry.error_code.clone(),
+            exit_code: entry.exit_code,
+            duration_ms: entry.duration_ms,
+            command: entry.command.as_ref().map(|c| {
+                self.mask_text(c, entry.channel_name.as_deref(), alias.as_deref())
+            }),
+            details: entry.details.as_ref().map(|d| {
+                self.mask_text(d, entry.channel_name.as_deref(), alias.as_deref())
+            }),
         }
     }
 
@@ -1376,41 +1416,16 @@ impl IdentityMasker {
     }
 }
 
+#[cfg(test)]
 pub fn mask_entry_for_export(
     entry: &ActivityLogEntry,
     save_dir: &str,
     existing_aliases: &mut HashMap<String, String>,
 ) -> ActivityLogEntry {
     let mut masker = IdentityMasker::new(save_dir);
-    masker.channel_aliases = existing_aliases.clone();
-    masker.next_index = existing_aliases.values().collect::<HashSet<_>>().len() + 1;
-
-    let alias = masker.alias_for(entry.channel_id.as_deref(), entry.channel_name.as_deref());
-    let masked = ActivityLogEntry {
-        id: entry.id,
-        ts: entry.ts.clone(),
-        level: entry.level,
-        category: entry.category,
-        stage: entry.stage.clone(),
-        summary: masker.mask_text(&entry.summary, entry.channel_name.as_deref(), alias.as_deref()),
-        channel_id: entry
-            .channel_id
-            .as_ref()
-            .map(|_| alias.clone().unwrap_or_else(|| "Channel #?".to_string())),
-        channel_name: alias.clone().or_else(|| entry.channel_name.clone()),
-        platform: entry.platform.clone(),
-        session_id: entry.session_id.clone(),
-        job_id: entry.job_id.clone(),
-        error_code: entry.error_code.clone(),
-        exit_code: entry.exit_code,
-        duration_ms: entry.duration_ms,
-        command: entry.command.as_ref().map(|c| {
-            masker.mask_text(c, entry.channel_name.as_deref(), alias.as_deref())
-        }),
-        details: entry.details.as_ref().map(|d| {
-            masker.mask_text(d, entry.channel_name.as_deref(), alias.as_deref())
-        }),
-    };
+    masker.channel_aliases = std::mem::take(existing_aliases);
+    masker.next_index = masker.channel_aliases.values().collect::<HashSet<_>>().len() + 1;
+    let masked = masker.mask_entry(entry);
     *existing_aliases = masker.channel_aliases;
     masked
 }
@@ -1428,15 +1443,11 @@ fn prepare_export_payload(
     env.save_dir = "<SAVE_DIR>".to_string();
     env.masked_identity = true;
 
-    let mut aliases: HashMap<String, String> = HashMap::new();
+    let mut masker = IdentityMasker::new(&save_dir_orig);
     let masked_entries = entries
         .iter()
-        .map(|e| mask_entry_for_export(e, &save_dir_orig, &mut aliases))
+        .map(|e| masker.mask_entry(e))
         .collect::<Vec<_>>();
-
-    let mut masker = IdentityMasker::new(&save_dir_orig);
-    masker.channel_aliases = aliases.clone();
-    masker.next_index = aliases.values().collect::<HashSet<_>>().len() + 1;
 
     let masked_clusters = clusters
         .into_iter()

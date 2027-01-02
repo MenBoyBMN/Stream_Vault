@@ -48,6 +48,12 @@ export function HotkeyModal({
           return;
         }
         if (MODIFIER_KEYS.has(e.key)) return;
+        if (e.ctrlKey || e.metaKey || e.altKey) {
+          setConflictText(
+            "Chỉ hỗ trợ phím đơn (không kèm Ctrl / Alt / Meta)."
+          );
+          return;
+        }
         const nextKey = normalizeKeyFromEvent(e);
         const conflict = findConflictingAction(hotkeys, capturingId, nextKey);
         if (conflict) {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
@@ -14,6 +14,7 @@ import {
 import { api } from "../lib/api";
 import { useEscapeKey } from "../hooks/useEscapeKey";
 import { formatBytes, formatError } from "../lib/format";
+import { ModalPortal } from "./ui/ModalPortal";
 import type { UninstallPreviewReport } from "../types";
 
 interface UninstallAppModalProps {
@@ -35,28 +36,41 @@ export function UninstallAppModal({ open, onClose }: UninstallAppModalProps) {
     text: string;
   } | null>(null);
 
+  const loadSeqRef = useRef(0);
   const loadPreview = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setFeedback(null);
+    setReport(null);
     try {
       const data = await api.getUninstallPreview();
-      setReport(data);
+      if (loadSeqRef.current === seq) {
+        setReport(data);
+      }
     } catch (err) {
-      setFeedback({ type: "err", text: formatError(err) });
+      if (loadSeqRef.current === seq) {
+        setFeedback({ type: "err", text: formatError(err) });
+      }
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      loadSeqRef.current += 1;
+      setReport(null);
+      return;
+    }
     setConfirmInput("");
     setBusyUninstall(false);
     setFeedback(null);
     void loadPreview();
   }, [open, loadPreview]);
 
-  useEscapeKey(open && !busyUninstall, onClose);
+  useEscapeKey(open && !busyUninstall && !exportingBackup, onClose);
 
   if (!open) return null;
 
@@ -119,23 +133,24 @@ export function UninstallAppModal({ open, onClose }: UninstallAppModalProps) {
       : "Bản chạy trực tiếp (Portable)";
 
   return (
-    <div
-      className="fixed inset-0 z-50 bg-[var(--sv-overlay)] backdrop-blur-sm flex items-center justify-center p-4 sv-backdrop-in"
-      onClick={() => {
-        if (!busyUninstall) onClose();
-      }}
-    >
+    <ModalPortal>
+      <div
+        className="fixed inset-0 z-50 bg-[var(--sv-overlay)] flex items-center justify-center p-4 sv-backdrop-in"
+        onClick={() => {
+          if (!busyUninstall && !exportingBackup) onClose();
+        }}
+      >
       <div
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-2xl max-h-[90vh] rounded-[16px] sv-glass-float border border-rose-500/30 shadow-2xl flex flex-col overflow-hidden sv-modal-in"
+        className="w-full max-w-2xl max-h-[90vh] rounded-[16px] sv-glass-float border border-[var(--sv-border-strong)] shadow-2xl flex flex-col overflow-hidden sv-modal-in"
       >
         {/* Header */}
         <div className="px-5 py-4 border-b border-[var(--sv-border)] flex items-center justify-between gap-3 bg-rose-500/[0.06]">
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-rose-500/15 border border-rose-500/35 flex items-center justify-center text-[var(--sv-rec)] shrink-0">
+            <div className="w-9 h-9 rounded-xl sv-icon-box flex items-center justify-center text-[var(--sv-rec)] shrink-0">
               <ShieldAlert className="w-5 h-5" />
             </div>
             <div>
@@ -150,7 +165,7 @@ export function UninstallAppModal({ open, onClose }: UninstallAppModalProps) {
 
           <button
             type="button"
-            disabled={busyUninstall}
+            disabled={busyUninstall || exportingBackup}
             onClick={onClose}
             aria-label="Đóng hộp thoại"
             className="p-1.5 rounded-lg text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] hover:bg-[var(--sv-glass-pill)] disabled:opacity-40 cursor-pointer transition-colors"
@@ -171,7 +186,7 @@ export function UninstallAppModal({ open, onClose }: UninstallAppModalProps) {
               {/* Summary row */}
               <div className="flex items-center justify-between flex-wrap gap-2 rounded-xl sv-well px-3.5 py-2.5 border border-[var(--sv-border)]">
                 <div className="flex items-center gap-2 text-[11px] text-[var(--sv-ink-2)]">
-                  <span className="px-2 py-0.5 rounded bg-white/[0.07] text-[var(--sv-ink-2)] font-medium">
+                  <span className="px-2 py-0.5 rounded bg-[var(--sv-tag-bg)] border border-[var(--sv-border)] text-[var(--sv-ink-2)] font-medium">
                     {installKindLabel}
                   </span>
                   <span className="text-[var(--sv-ink-3)]">•</span>
@@ -195,10 +210,10 @@ export function UninstallAppModal({ open, onClose }: UninstallAppModalProps) {
 
               {/* Active blocker warning */}
               {!report.canProceed && report.blockerMessage && (
-                <div className="rounded-xl bg-amber-500/12 border border-amber-500/35 px-3.5 py-3 flex items-start gap-2.5 text-[var(--sv-pend)]">
+                <div className="rounded-xl sv-banner sv-banner-pend px-3.5 py-3 flex items-start gap-2.5">
                   <AlertTriangle className="w-4 h-4 text-[var(--sv-pend)] shrink-0 mt-0.5" />
                   <div className="space-y-1">
-                    <div className="font-semibold text-amber-100">
+                    <div className="font-semibold text-[var(--sv-ink)]">
                       Đang có tác vụ hoạt động
                     </div>
                     <p className="text-[11px] leading-relaxed text-[var(--sv-pend)]/90">
@@ -214,7 +229,7 @@ export function UninstallAppModal({ open, onClose }: UninstallAppModalProps) {
                   <Trash2 className="w-3.5 h-3.5" />
                   <span>Các mục sẽ bị xóa vĩnh viễn</span>
                 </div>
-                <div className="rounded-xl border border-rose-500/20 bg-rose-500/[0.04] divide-y divide-[var(--sv-border)]">
+                <div className="rounded-xl sv-card border-l-[2.5px] border-l-[var(--sv-rec)] divide-y divide-[var(--sv-border)]">
                   {report.removeItems.map((item) => (
                     <div
                       key={item.id}
@@ -246,7 +261,7 @@ export function UninstallAppModal({ open, onClose }: UninstallAppModalProps) {
                   <FolderCheck className="w-3.5 h-3.5" />
                   <span>Các mục được giữ nguyên an toàn</span>
                 </div>
-                <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/[0.04] divide-y divide-[var(--sv-border)]">
+                <div className="rounded-xl sv-card border-l-[2.5px] border-l-[var(--sv-ok)] divide-y divide-[var(--sv-border)]">
                   {report.keepItems.map((item) => (
                     <div key={item.id} className="px-3.5 py-2.5 flex items-start gap-2.5">
                       <CheckCircle2 className="w-3.5 h-3.5 text-[var(--sv-ok)] shrink-0 mt-0.5" />
@@ -290,7 +305,7 @@ export function UninstallAppModal({ open, onClose }: UninstallAppModalProps) {
                   className="block text-[11px] text-[var(--sv-ink-2)]"
                 >
                   Nhập{" "}
-                  <code className="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/35 text-[var(--sv-rec)] font-mono font-semibold">
+                  <code className="px-1.5 py-0.5 rounded bg-[var(--sv-bg-well)] border border-[var(--sv-border-strong)] text-[var(--sv-rec)] font-mono font-semibold">
                     {CONFIRM_KEYWORD}
                   </code>{" "}
                   để mở khóa nút xóa vĩnh viễn:
@@ -314,8 +329,8 @@ export function UninstallAppModal({ open, onClose }: UninstallAppModalProps) {
             <div
               className={`rounded-lg px-3.5 py-2.5 text-[11px] border ${
                 feedback.type === "ok"
-                  ? "bg-emerald-500/12 border-emerald-500/30 text-[var(--sv-ok)]"
-                  : "bg-rose-500/12 border-rose-500/30 text-[var(--sv-rec)]"
+                  ? "sv-banner sv-banner-ok"
+                  : "sv-banner sv-banner-rec"
               }`}
             >
               {feedback.text}
@@ -337,7 +352,7 @@ export function UninstallAppModal({ open, onClose }: UninstallAppModalProps) {
             type="button"
             disabled={!canSubmit}
             onClick={() => void handleConfirmUninstall()}
-            className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:bg-rose-900/40 disabled:text-[var(--sv-rec)]/40 disabled:cursor-not-allowed text-xs font-semibold text-white transition-colors cursor-pointer"
+            className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--sv-rec)] hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-semibold text-white transition-opacity cursor-pointer"
           >
             {busyUninstall ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -350,6 +365,7 @@ export function UninstallAppModal({ open, onClose }: UninstallAppModalProps) {
           </button>
         </div>
       </div>
-    </div>
+      </div>
+    </ModalPortal>
   );
 }

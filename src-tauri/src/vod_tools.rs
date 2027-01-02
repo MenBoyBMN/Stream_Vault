@@ -191,6 +191,7 @@ struct QuickMergeState {
     jobs: Vec<QuickMergeJob>,
     pending_requests: HashMap<String, MergeRecordingsRequest>,
     worker_running: bool,
+    shutting_down: bool,
     active_cancel_flag: Option<(String, Arc<AtomicBool>)>,
 }
 
@@ -490,6 +491,11 @@ impl QuickMergeManager {
             loop {
                 let next_opt = {
                     let mut state = mgr.state.lock().await;
+                    if state.shutting_down {
+                        state.worker_running = false;
+                        state.active_cancel_flag = None;
+                        break;
+                    }
                     let idx_opt = state
                         .jobs
                         .iter()
@@ -663,8 +669,17 @@ impl QuickMergeManager {
 
     pub async fn cancel_all_and_wait(&self, timeout_ms: u64) {
         let (persisted, flag_opt) = {
-            let state = self.state.lock().await;
+            let mut state = self.state.lock().await;
+            state.shutting_down = true;
             let persisted = state.persist_items();
+            // Transition in-memory queued jobs to Paused BEFORE tripping the active flag so
+            // spawn_worker never starts the next queued job during app shutdown.
+            for job in &mut state.jobs {
+                if job.status == QuickMergeStatus::Queued {
+                    job.status = QuickMergeStatus::Paused;
+                    job.status_text = "Đã tạm dừng khi thoát ứng dụng".to_string();
+                }
+            }
             let flag = state.active_cancel_flag.as_ref().map(|(_, f)| Arc::clone(f));
             (persisted, flag)
         };
@@ -1297,19 +1312,28 @@ impl VodDownloadQueue {
         urls: Vec<String>,
         resolution_cap: ResolutionCap,
     ) -> Result<Vec<VodDownloadJob>, String> {
-        let mut created = Vec::new();
+        // Validate ALL URLs before mutating state or spawning any downloads.
+        let mut valid_urls: Vec<String> = Vec::new();
         for raw_url in urls {
             let trimmed = raw_url.trim();
             if trimmed.is_empty() {
                 continue;
             }
             validate_stream_url_arg(trimmed)?;
+            valid_urls.push(trimmed.to_string());
+        }
+        if valid_urls.is_empty() {
+            return Err("Chưa nhập URL video nào hợp lệ.".to_string());
+        }
+
+        let mut created = Vec::with_capacity(valid_urls.len());
+        for trimmed in valid_urls {
             let job_id = Uuid::new_v4().to_string();
             let cancel_flag = Arc::new(AtomicBool::new(false));
             let job = VodDownloadJob {
                 job_id: job_id.clone(),
-                url: trimmed.to_string(),
-                title: trimmed.to_string(),
+                url: trimmed.clone(),
+                title: trimmed.clone(),
                 resolution_cap,
                 status: VodDownloadStatus::Queued,
                 percent: 0.0,
@@ -1329,7 +1353,7 @@ impl VodDownloadQueue {
             let q = Arc::clone(self);
             let core_c = Arc::clone(&core);
             let app_c = app.clone();
-            let url_owned = trimmed.to_string();
+            let url_owned = trimmed;
             tokio::spawn(async move {
                 let _permit = q.semaphore.acquire().await.ok();
                 if cancel_flag.load(Ordering::SeqCst) {
@@ -1378,9 +1402,6 @@ impl VodDownloadQueue {
             });
         }
         self.emit_snapshot(&app).await;
-        if created.is_empty() {
-            return Err("Chưa nhập URL video nào hợp lệ.".to_string());
-        }
         Ok(created)
     }
 }
@@ -1496,24 +1517,42 @@ async fn run_single_vod_download(
     let stderr = child.stderr.take();
     let final_path_holder = Arc::new(Mutex::new(None::<String>));
     let stderr_tail = Arc::new(Mutex::new(String::new()));
+    let last_activity_at = Arc::new(std::sync::atomic::AtomicU64::new(
+        Utc::now().timestamp().max(0) as u64,
+    ));
 
     let out_task = stdout.map(|so| {
         let q = Arc::clone(queue);
         let a = app.clone();
         let jid = job_id.to_string();
         let fp = Arc::clone(&final_path_holder);
+        let act = Arc::clone(&last_activity_at);
         tokio::spawn(async move {
             let mut lines = BufReader::new(so).lines();
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
             while let Ok(Some(line)) = lines.next_line().await {
+                act.store(Utc::now().timestamp().max(0) as u64, Ordering::Relaxed);
                 if let Some((pct, spd)) = parse_ytdlp_progress_line(&line) {
-                    q.mutate_job(&jid, &a, |j| {
-                        j.percent = pct;
-                        j.speed_text = spd;
-                        if pct >= 99.9 {
-                            j.status = VodDownloadStatus::Processing;
-                        }
-                    })
-                    .await;
+                    let is_processing = pct >= 99.9;
+                    if is_processing || last_emit.elapsed() >= Duration::from_millis(350) {
+                        last_emit = Instant::now();
+                        q.mutate_job(&jid, &a, |j| {
+                            if matches!(
+                                j.status,
+                                VodDownloadStatus::Done
+                                    | VodDownloadStatus::Failed
+                                    | VodDownloadStatus::Cancelled
+                            ) {
+                                return;
+                            }
+                            j.percent = pct;
+                            j.speed_text = spd;
+                            if is_processing {
+                                j.status = VodDownloadStatus::Processing;
+                            }
+                        })
+                        .await;
+                    }
                 } else {
                     let trimmed = line.trim();
                     if !trimmed.is_empty() && Path::new(trimmed).is_file() {
@@ -1526,9 +1565,11 @@ async fn run_single_vod_download(
 
     let err_task = stderr.map(|se| {
         let t = Arc::clone(&stderr_tail);
+        let act = Arc::clone(&last_activity_at);
         tokio::spawn(async move {
             let mut lines = BufReader::new(se).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                act.store(Utc::now().timestamp().max(0) as u64, Ordering::Relaxed);
                 if !line.trim().is_empty() {
                     let mut guard = t.lock().await;
                     if guard.len() > 1500 {
@@ -1541,15 +1582,42 @@ async fn run_single_vod_download(
         })
     });
 
+    const VOD_STALL_TIMEOUT_SECS: u64 = 300;
     let status = loop {
         if cancel_flag.load(Ordering::SeqCst) {
             crate::tools::kill_process_tree(&mut child).await;
+            if let Some(t) = out_task {
+                let _ = t.await;
+            }
+            if let Some(t) = err_task {
+                let _ = t.await;
+            }
             return Err("Đã hủy tải video.".to_string());
+        }
+        let now_secs = Utc::now().timestamp().max(0) as u64;
+        if now_secs.saturating_sub(last_activity_at.load(Ordering::Relaxed)) > VOD_STALL_TIMEOUT_SECS {
+            crate::tools::kill_process_tree(&mut child).await;
+            if let Some(t) = out_task {
+                let _ = t.await;
+            }
+            if let Some(t) = err_task {
+                let _ = t.await;
+            }
+            return Err("Quá thời gian tải video (yt-dlp không phản hồi quá 5 phút).".to_string());
         }
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => tokio::time::sleep(Duration::from_millis(250)).await,
-            Err(e) => return Err(format!("Lỗi tiến trình yt-dlp: {}", e)),
+            Err(e) => {
+                crate::tools::kill_process_tree(&mut child).await;
+                if let Some(t) = out_task {
+                    let _ = t.await;
+                }
+                if let Some(t) = err_task {
+                    let _ = t.await;
+                }
+                return Err(format!("Lỗi tiến trình yt-dlp: {}", e));
+            }
         }
     };
 
@@ -1806,6 +1874,37 @@ mod tests {
         assert_eq!(snap2.jobs[0].status, QuickMergeStatus::Cancelled);
         assert!(!dir.join("quick_merge_queue.json").exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn quick_merge_cancel_all_marks_queued_jobs_paused_and_sets_shutdown() {
+        let dir = std::env::temp_dir().join(format!("sv_qm_shut_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = QuickMergeManager::new_with_persist(&dir);
+        {
+            let mut st = mgr.state.lock().await;
+            st.jobs.push(QuickMergeJob {
+                job_id: "q1".to_string(),
+                status: QuickMergeStatus::Queued,
+                percent: 0.0,
+                status_text: "Đang chờ".to_string(),
+                output_file_name: "a.mp4".to_string(),
+                item_count: 2,
+                total_duration_secs: 10,
+                total_size_bytes: 100,
+                faststart_mode: QuickMergeFaststartMode::Auto,
+                result: None,
+                error: None,
+                created_at: Utc::now().to_rfc3339(),
+                finished_at: None,
+            });
+        }
+        mgr.cancel_all_and_wait(200).await;
+        let snap = mgr.snapshot().await;
+        assert_eq!(snap.queued_count, 0);
+        assert_eq!(snap.paused_count, 1);
+        assert_eq!(snap.jobs[0].status, QuickMergeStatus::Paused);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

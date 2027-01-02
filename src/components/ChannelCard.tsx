@@ -1,5 +1,4 @@
 import { memo, useRef, type DragEvent } from "react";
-import { motion } from "motion/react";
 import { CHANNEL_DRAG_MIME } from "./ChannelGroupBar";
 import { api } from "../lib/api";
 import {
@@ -213,6 +212,7 @@ export const ChannelCard = memo(function ChannelCard({
 
   const cardRectRef = useRef<DOMRect | null>(null);
   const spotlightRef = useRef<HTMLSpanElement | null>(null);
+  const spotlightRafRef = useRef<number | null>(null);
 
   const handlePointerEnter = (e: React.PointerEvent<HTMLElement>) => {
     cardRectRef.current = e.currentTarget.getBoundingClientRect();
@@ -220,13 +220,23 @@ export const ChannelCard = memo(function ChannelCard({
 
   const handlePointerMove = (e: React.PointerEvent<HTMLElement>) => {
     const orb = spotlightRef.current;
-    if (!orb) return;
-    const rect = cardRectRef.current ?? e.currentTarget.getBoundingClientRect();
-    cardRectRef.current = rect;
-    orb.style.transform = `translate3d(${e.clientX - rect.left}px, ${e.clientY - rect.top}px, 0)`;
+    if (!orb || spotlightRafRef.current !== null) return;
+    const target = e.currentTarget;
+    const cx = e.clientX;
+    const cy = e.clientY;
+    spotlightRafRef.current = window.requestAnimationFrame(() => {
+      spotlightRafRef.current = null;
+      const rect = target.getBoundingClientRect();
+      cardRectRef.current = rect;
+      orb.style.transform = `translate3d(${cx - rect.left}px, ${cy - rect.top}px, 0)`;
+    });
   };
 
   const handlePointerLeave = () => {
+    if (spotlightRafRef.current !== null) {
+      window.cancelAnimationFrame(spotlightRafRef.current);
+      spotlightRafRef.current = null;
+    }
     cardRectRef.current = null;
   };
 
@@ -251,20 +261,29 @@ export const ChannelCard = memo(function ChannelCard({
   return (
     <article
       draggable={!selectionMode}
+      tabIndex={0}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          if (selectionMode) onToggleSelect?.(channel.id);
+          else onSelectChannel?.(channel);
+        }
+      }}
       onDragStart={handleCardDragStart}
       onDragEnd={() => onDragEndChannel?.()}
       onPointerEnter={handlePointerEnter}
       onPointerMove={handlePointerMove}
       onPointerLeave={handlePointerLeave}
       onClick={handleCardClick}
-      aria-selected={isSelected || undefined}
-      className={`group sv-spotlight sv-card sv-card-interactive relative rounded-[14px] px-3.5 py-3 flex items-center gap-3.5 cursor-pointer ${
+      data-selected={isSelected || undefined}
+      className={`group sv-spotlight sv-card sv-card-interactive relative rounded-[14px] px-3.5 py-3 flex items-center flex-wrap gap-3.5 cursor-pointer ${
         selectionMode && selected
           ? "border-[var(--sv-accent)] ring-2 ring-[var(--sv-accent-soft)]"
           : isSelected
-          ? "border-[var(--sv-accent-line)] ring-[3px] ring-[var(--sv-accent-soft)]"
+          ? "sv-card-selected"
           : isPendingApproval
-          ? "border-[var(--sv-pend-line)]"
+          ? "border-l-[2.5px] border-l-[var(--sv-pend)] border-[var(--sv-border-strong)]"
           : !channel.enabled
           ? "opacity-70"
           : ""
@@ -335,7 +354,7 @@ export const ChannelCard = memo(function ChannelCard({
       )}
 
       {/* Main glanceable metadata */}
-      <div className="flex-1 min-w-0 space-y-1">
+      <div className="flex-1 min-w-[180px] space-y-1">
         <div className="flex items-center gap-2 min-w-0">
           <span className={`w-[7px] h-[7px] rounded-full shrink-0 ${sMeta.dotClass}`} />
           <h3 className="text-[14.5px] font-semibold tracking-tight text-[var(--sv-ink)] truncate">
@@ -345,11 +364,8 @@ export const ChannelCard = memo(function ChannelCard({
             {pMeta.label}
           </span>
           {onToggleStar && (
-            <motion.button
+            <button
               type="button"
-              whileHover={{ scale: 1.18 }}
-              whileTap={{ scale: 0.78, rotate: -18 }}
-              transition={{ type: "spring", stiffness: 500, damping: 18 }}
               aria-pressed={channel.isStarred}
               aria-label={
                 channel.isStarred
@@ -365,14 +381,14 @@ export const ChannelCard = memo(function ChannelCard({
                 e.stopPropagation();
                 onToggleStar(channel);
               }}
-              className={`p-1 rounded-md transition-colors cursor-pointer shrink-0 ${
+              className={`p-1 rounded-md transition-[color,opacity,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:scale-110 active:scale-90 cursor-pointer shrink-0 ${
                 channel.isStarred
                   ? "text-[var(--sv-accent)]"
                   : "text-[var(--sv-ink-3)] opacity-45 hover:opacity-100 hover:text-[var(--sv-accent)]"
               }`}
             >
               <SvStarIcon className="w-3.5 h-3.5" filled={channel.isStarred} />
-            </motion.button>
+            </button>
           )}
         </div>
 
@@ -545,14 +561,14 @@ export const ChannelCard = memo(function ChannelCard({
             </div>
           )}
 
-          <div className="pointer-events-none absolute bottom-1 left-1 px-1.5 py-[1px] rounded-full bg-black/68 backdrop-blur-sm border border-white/15 text-[9px] font-num tabular-nums text-white">
+          <div className="pointer-events-none absolute bottom-1 left-1 px-1.5 py-[1px] rounded-full bg-black/75 border border-white/12 text-[9px] font-num tabular-nums text-white">
             {snapTimeText || `${effectiveScreenshotInterval}s`}
           </div>
         </div>
       )}
 
       {/* Essential primary action only (deep settings moved to Right Inspector) */}
-      <div className="flex items-center gap-1.5 shrink-0">
+      <div className="flex items-center gap-1.5 shrink-0 ml-auto">
         {isPendingApproval && (
           <>
             <button
@@ -639,7 +655,7 @@ export const ChannelCard = memo(function ChannelCard({
 
         {isFinalizing && (
           <div
-            className="inline-flex items-center gap-1.5 h-[30px] px-2.5 rounded-[9px] text-xs font-medium text-[var(--sv-accent)] bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-line)] whitespace-nowrap"
+            className="sv-status-chip h-[30px] px-2.5 text-xs"
             title={channel.statusDetail ?? "Đang đóng gói MP4..."}
           >
             <SvRefreshIcon className="w-3.5 h-3.5 animate-spin shrink-0" />

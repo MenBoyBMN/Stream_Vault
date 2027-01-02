@@ -36,9 +36,9 @@ export class ErrorBoundary extends React.Component<
 
     return (
       <div className="h-full w-full flex items-center justify-center bg-[var(--sv-bg-well)] text-[var(--sv-ink)] p-6">
-        <div className="max-w-md w-full rounded-[16px] sv-glass-float border border-rose-500/30 p-6 shadow-2xl space-y-4">
+        <div className="max-w-md w-full rounded-[16px] sv-glass-float border border-[var(--sv-border-strong)] p-6 shadow-2xl space-y-4">
           <div className="flex items-start gap-3">
-            <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-[var(--sv-rec)] shrink-0">
+            <div className="p-2.5 rounded-xl sv-icon-box text-[var(--sv-rec)] shrink-0">
               <AlertTriangle className="w-5 h-5" />
             </div>
             <div className="space-y-1 min-w-0">

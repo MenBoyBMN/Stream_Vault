@@ -83,9 +83,9 @@ function StoryboardCard({
       className={`group rounded-xl overflow-hidden border cursor-pointer transition-[background-color,border-color,opacity] duration-150 flex flex-col ${
         block.selectedToKeep
           ? isAutoDead
-            ? "bg-amber-500/10 border-amber-400/50 hover:border-amber-300"
-            : "bg-[var(--sv-accent-soft)] border-teal-400/55 hover:border-teal-300"
-          : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] hover:border-rose-400/45 opacity-60 hover:opacity-90"
+            ? "bg-[var(--sv-pend-soft)] border-[var(--sv-pend-line)]"
+            : "bg-[var(--sv-accent-soft)] border-[var(--sv-accent-line)]"
+          : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] hover:border-[var(--sv-rec-line)] opacity-60 hover:opacity-90"
       }`}
     >
       <div
@@ -134,7 +134,7 @@ function StoryboardCard({
             )}
           </span>
           {isAutoDead && (
-            <span className="px-1.5 py-0.5 rounded bg-black/75 border border-rose-400/50 text-[9px] text-[var(--sv-rec)] font-medium">
+            <span className="px-1.5 py-0.5 rounded bg-black/75 border border-[var(--sv-rec-line)] text-[9px] text-[var(--sv-rec)] font-medium">
               {block.autoDeadReasons.slice(0, 2).map(formatDeadReasonLabel).join(" • ")}
             </span>
           )}
@@ -182,7 +182,7 @@ export function StoryboardModal({
   const [chunkSecs, setChunkSecs] = useState<ChunkOption>(60);
   const [filter, setFilter] = useState<FilterTab>("all");
   const [blocks, setBlocks] = useState<StoryboardBlock[]>([]);
-  const lastClickedIdxRef = useRef<number | null>(null);
+  const lastClickedBlockIdRef = useRef<string | null>(null);
   const prevInitKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -194,8 +194,12 @@ export function StoryboardModal({
     if (prevInitKeyRef.current === initKey) return;
     prevInitKeyRef.current = initKey;
     setBlocks(buildStoryboardBlocks(analysis, deadRegions, currentSegments, chunkSecs));
-    lastClickedIdxRef.current = null;
+    lastClickedBlockIdRef.current = null;
   }, [open, analysis, deadRegions, currentSegments, chunkSecs]);
+
+  useEffect(() => {
+    lastClickedBlockIdRef.current = null;
+  }, [filter]);
 
   useEffect(() => {
     if (!open) return;
@@ -232,9 +236,12 @@ export function StoryboardModal({
       const visibleIdx = filteredBlocks.findIndex((b) => b.id === blockId);
       if (visibleIdx < 0) return;
 
-      if (shiftKey && lastClickedIdxRef.current !== null) {
-        const a = Math.min(lastClickedIdxRef.current, visibleIdx);
-        const b = Math.max(lastClickedIdxRef.current, visibleIdx);
+      const lastIdx = lastClickedBlockIdRef.current
+        ? filteredBlocks.findIndex((b) => b.id === lastClickedBlockIdRef.current)
+        : -1;
+      if (shiftKey && lastIdx >= 0) {
+        const a = Math.min(lastIdx, visibleIdx);
+        const b = Math.max(lastIdx, visibleIdx);
         const targetState = !filteredBlocks[visibleIdx].selectedToKeep;
         const rangeIds = new Set(filteredBlocks.slice(a, b + 1).map((x) => x.id));
         setBlocks((prev) =>
@@ -253,7 +260,7 @@ export function StoryboardModal({
           )
         );
       }
-      lastClickedIdxRef.current = visibleIdx;
+      lastClickedBlockIdRef.current = blockId;
     },
     [filteredBlocks]
   );
@@ -267,7 +274,7 @@ export function StoryboardModal({
         role="dialog"
         aria-modal="true"
         aria-label={`Lưới cảnh — ${clipName}`}
-        className="fixed inset-0 z-50 bg-[var(--sv-overlay)] backdrop-blur-sm flex items-center justify-center p-4 sv-backdrop-in"
+        className="fixed inset-0 z-50 bg-[var(--sv-overlay)] flex items-center justify-center p-4 sv-backdrop-in"
       >
       <div
         onMouseDown={(e) => e.stopPropagation()}
@@ -353,7 +360,7 @@ export function StoryboardModal({
                   onClick={() => setFilter(t.id)}
                   className={`px-2.5 py-1 rounded-lg border cursor-pointer transition-colors ${
                     filter === t.id
-                      ? "bg-teal-500/20 border-[var(--sv-accent-line)] text-[var(--sv-accent)]"
+                      ? "bg-[var(--sv-accent-soft)] border-[var(--sv-accent-line)] text-[var(--sv-ink)]"
                       : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] text-[var(--sv-ink-3)] hover:text-[var(--sv-ink-2)]"
                   }`}
                 >
@@ -374,7 +381,7 @@ export function StoryboardModal({
                   }))
                 )
               }
-              className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-[var(--sv-pend)] cursor-pointer"
+              className="sv-btn sv-btn-pend px-2.5 py-1 text-xs"
             >
               <Sparkles className="w-3 h-3" />
               <span>Áp dụng gợi ý tự động</span>
@@ -398,7 +405,7 @@ export function StoryboardModal({
                   )
                 );
               }}
-              className="px-2.5 py-1 rounded-lg bg-rose-500/12 hover:bg-rose-500/22 border border-rose-500/25 text-[var(--sv-rec)] cursor-pointer"
+              className="sv-btn sv-btn-danger px-2.5 py-1 text-xs"
             >
               Bỏ cảnh đang lọc
             </button>

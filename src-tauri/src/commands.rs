@@ -10,8 +10,9 @@ use crate::channel_share::{
 };
 use crate::cleaner::{CleanJunkRequest, CleanJunkResult, JunkScanReport};
 use crate::editor::{
-    create_preview_proxy_file_with_limit, detect_available_video_encoders, probe_media_file,
-    remove_proxy_for_source_in_roots, run_editor_export_with_temp_root,
+    create_preview_proxy_file_with_options, detect_available_video_encoders, probe_media_file,
+    remove_proxy_for_source_in_roots, resolve_editor_temp_subdir,
+    run_editor_export_with_temp_root,
     AvailableVideoEncoder, DeferredSourceDelete, EditorExportQueueJob, EditorExportRequest,
     EditorExportResult, EditorImageInfo, EditorMediaInfo, ExportEncoder,
 };
@@ -919,6 +920,7 @@ pub async fn delete_recording(
     let _ = core.db.delete_recording(&id)?;
     remove_recording_thumbnail(&core, &id).await;
     if delete_file {
+        core.invalidate_save_dir_bytes_cache().await;
         core.refresh_engine_status().await;
         core.recover_storage_full_channels(&app).await;
         core.emit_state(&app);
@@ -1150,6 +1152,9 @@ pub async fn update_settings(
     }
     if boss_key_changed {
         let _ = crate::register_boss_key_shortcut(&app, &core);
+    }
+    if prev_settings_snapshot.save_dir != settings.save_dir {
+        core.invalidate_save_dir_bytes_cache().await;
     }
     core.finalize_gate
         .set_limit(settings.max_concurrent_finalizes as usize);
@@ -1415,23 +1420,81 @@ pub fn open_logs_folder(core: State<'_, Arc<AppCore>>) -> Result<(), String> {
     open_in_file_explorer(&logs_dir.to_string_lossy())
 }
 
-fn register_media_token(core: &AppCore, path: &Path) -> String {
-    const MAX_EDITOR_MEDIA_TOKENS: usize = 512;
+fn register_media_token_in(
+    media_map: &std::sync::RwLock<std::collections::HashMap<String, PathBuf>>,
+    media_order: &std::sync::Mutex<std::collections::VecDeque<String>>,
+    path: &Path,
+    max_tokens: usize,
+) -> String {
     let target_str = path.to_string_lossy().to_string();
-    let mut map = core.editor_media.write_unpoisoned();
+    let mut map = media_map.write_unpoisoned();
     for (tok, existing) in map.iter() {
         if existing.to_string_lossy().eq_ignore_ascii_case(&target_str) {
             return tok.clone();
         }
     }
-    if map.len() >= MAX_EDITOR_MEDIA_TOKENS {
-        if let Some(evict_key) = map.keys().next().cloned() {
+    let mut order = media_order.lock().unwrap_or_else(|e| e.into_inner());
+    while map.len() >= max_tokens {
+        if let Some(evict_key) = order.pop_front() {
             map.remove(&evict_key);
+        } else {
+            break;
         }
     }
     let token = Uuid::new_v4().to_string();
     map.insert(token.clone(), path.to_path_buf());
+    order.push_back(token.clone());
     token
+}
+
+fn register_media_token(core: &AppCore, path: &Path) -> String {
+    const MAX_EDITOR_MEDIA_TOKENS: usize = 512;
+    register_media_token_in(
+        &core.editor_media,
+        &core.editor_media_order,
+        path,
+        MAX_EDITOR_MEDIA_TOKENS,
+    )
+}
+
+#[tauri::command]
+pub async fn set_app_locked(
+    locked: bool,
+    app: AppHandle,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<(), String> {
+    let core = state.inner();
+    core.app_locked
+        .store(locked, std::sync::atomic::Ordering::Release);
+    if locked {
+        crate::hide_alert_window(&app);
+    } else if !core
+        .boss_key_hidden
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        core.sync_alert_window(&app);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_active_editor_media_paths(
+    paths: Vec<String>,
+    state: State<'_, Arc<AppCore>>,
+) -> Result<(), String> {
+    let mut normalized = HashSet::new();
+    for raw in paths {
+        let t = raw.trim();
+        if !t.is_empty() {
+            let key = crate::library_sync::normalize_path_key(Path::new(t));
+            if !key.is_empty() {
+                normalized.insert(key);
+            }
+        }
+    }
+    let mut active = state.active_editor_paths.write_unpoisoned();
+    *active = normalized;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1552,11 +1615,22 @@ pub async fn create_editor_preview_proxy(
     let ffmpeg_path = resolve_ffmpeg_path(&settings, &core.app_data_dir)
         .ok_or_else(|| "Chưa tìm thấy FFmpeg trên hệ thống.".to_string())?;
 
-    let proxy_path = create_preview_proxy_file_with_limit(
-        &ffmpeg_path,
+    let (proxy_root, _, _) = resolve_editor_temp_subdir(
         settings.effective_scratch_dir(),
+        &settings.save_dir,
+        &[".tmp_editor", "proxies"],
+        2 * 1024 * 1024 * 1024,
+        "tạo proxy",
+    )
+    .await?;
+
+    let is_recording_active = !core.sessions.lock().await.is_empty();
+    let proxy_path = create_preview_proxy_file_with_options(
+        &ffmpeg_path,
+        &proxy_root,
         &path,
         settings.proxy_max_cache_gb,
+        is_recording_active,
         Some(&app),
     )
         .await
@@ -2565,7 +2639,12 @@ pub async fn import_channels_bundle(
                 Vec::new()
             };
             let display_name = item.display_name.trim().to_string();
+            let norm_inc = crate::filename_template::normalize_keywords(&item.title_include_keywords);
+            let norm_exc = crate::filename_template::normalize_keywords(&item.title_exclude_keywords);
+            let mut should_stop_active = false;
+            let mut should_wake_enabled = false;
             core.update_channel_state(&existing_id, |ch| {
+                let was_enabled = ch.enabled;
                 if !display_name.is_empty() {
                     ch.display_name = display_name.clone();
                 }
@@ -2578,8 +2657,8 @@ pub async fn import_channels_bundle(
                 if let Some(starred) = item.is_starred {
                     ch.is_starred = starred;
                 }
-                ch.title_include_keywords = item.title_include_keywords.clone();
-                ch.title_exclude_keywords = item.title_exclude_keywords.clone();
+                ch.title_include_keywords = norm_inc.clone();
+                ch.title_exclude_keywords = norm_exc.clone();
                 ch.auto_split_max_minutes_override = item
                     .auto_split_max_minutes_override
                     .filter(|&v| v > 0);
@@ -2588,14 +2667,40 @@ pub async fn import_channels_bundle(
                 if !saved_avatars.is_empty() && ch.avatar_images.is_empty() {
                     ch.avatar_images = saved_avatars.clone();
                 }
-                if !ch.enabled && ch.status != ChannelStatus::Recording {
-                    ch.status = ChannelStatus::Idle;
-                    ch.status_detail = Some("Đã tắt theo dõi".to_string());
-                } else if ch.enabled && ch.status == ChannelStatus::Idle {
+                if was_enabled && !ch.enabled {
+                    should_stop_active = true;
+                } else if !was_enabled && ch.enabled && ch.status == ChannelStatus::Idle {
                     ch.status = ChannelStatus::Monitoring;
                     ch.status_detail = Some("Sẵn sàng kiểm tra".to_string());
+                    should_wake_enabled = true;
                 }
             });
+            if should_stop_active {
+                {
+                    let mut pa = core.pending_approvals.lock().await;
+                    pa.remove(&existing_id);
+                }
+                {
+                    let mut ds = core.declined_offline_streak.lock().await;
+                    ds.remove(&existing_id);
+                }
+                {
+                    let mut lock = core.sessions.lock().await;
+                    if let Some(sess) = lock.get_mut(&existing_id) {
+                        sess.stop_requested_by_user = true;
+                    }
+                }
+                core.enqueue_finalize_session(
+                    Some(app.clone()),
+                    &existing_id,
+                    ChannelStatus::Idle,
+                    Some("Đã tắt theo dõi".to_string()),
+                )
+                .await;
+                core.sync_alert_window(&app);
+            } else if should_wake_enabled {
+                enabled_added_ids.push(existing_id.clone());
+            }
             eligible_url_to_id.insert(norm_url.to_ascii_lowercase(), existing_id);
             updated_count += 1;
             changed = true;
@@ -2655,8 +2760,8 @@ pub async fn import_channels_bundle(
             live_title: None,
             live_viewer_count: None,
             live_category: None,
-            title_include_keywords: item.title_include_keywords,
-            title_exclude_keywords: item.title_exclude_keywords,
+            title_include_keywords: crate::filename_template::normalize_keywords(&item.title_include_keywords),
+            title_exclude_keywords: crate::filename_template::normalize_keywords(&item.title_exclude_keywords),
             auto_split_max_minutes_override: item
                 .auto_split_max_minutes_override
                 .filter(|&v| v > 0),
@@ -3166,6 +3271,7 @@ pub async fn delete_recordings_bulk(
 
     let temp_roots = core.settings.read_unpoisoned().all_temp_roots();
     let active_upload_keys = core.cloud_upload_queue.active_upload_path_keys().await;
+    let merge_ids = core.quick_merge_manager.active_source_recording_ids().await;
     let mut deleted_ids: Vec<String> = Vec::new();
     let mut deleted_count = 0usize;
     let mut freed_bytes = 0u64;
@@ -3192,6 +3298,13 @@ pub async fn delete_recordings_bulk(
         if active_upload_keys.contains(&key) {
             errors.push(format!(
                 "{}: Video đang trong hàng đợi tải lên Google Drive",
+                rec.file_name
+            ));
+            continue;
+        }
+        if merge_ids.contains(&rec.id) {
+            errors.push(format!(
+                "{}: Video đang nằm trong hàng đợi ghép nhanh",
                 rec.file_name
             ));
             continue;
@@ -3233,6 +3346,7 @@ pub async fn delete_recordings_bulk(
 
     if deleted_count > 0 {
         if delete_files {
+            core.invalidate_save_dir_bytes_cache().await;
             core.refresh_engine_status().await;
             core.recover_storage_full_channels(&app).await;
             core.emit_state(&app);
@@ -3594,7 +3708,7 @@ pub fn set_window_backdrop_effect(
     #[cfg(target_os = "windows")]
     {
         if let Some(win) = app.get_webview_window("main") {
-            let pct = opacity.unwrap_or(65).clamp(35, 90);
+            let pct = opacity.unwrap_or(82).clamp(50, 96);
             let win_clone = win.clone();
             win.run_on_main_thread(move || {
                 let _ = win_clone.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
@@ -4059,10 +4173,10 @@ pub async fn retry_cloud_upload_job_cmd(
     // Enqueue the replacement job BEFORE removing the failed job so errors never lose the job.
     let new_job = core
         .cloud_upload_queue
-        .enqueue(Arc::clone(&core), app, rec, true)
+        .enqueue(Arc::clone(&core), app.clone(), rec, true)
         .await?;
     core.cloud_upload_queue
-        .remove_job(&job_id, Some(&core.db))
+        .remove_job(&job_id, Some(&app), Some(&core.db))
         .await;
     Ok(new_job)
 }
@@ -4461,4 +4575,28 @@ pub async fn trigger_boss_key_cmd(
 ) -> Result<(), String> {
     crate::toggle_boss_key_windows(&app, state.inner());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn register_media_token_works_inside_tokio_runtime_and_evicts_fifo() {
+        let map = std::sync::RwLock::new(std::collections::HashMap::new());
+        let order = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+        let t1 = register_media_token_in(&map, &order, Path::new(r"C:\videos\a.mp4"), 2);
+        let t1_dup = register_media_token_in(&map, &order, Path::new(r"C:\VIDEOS\A.MP4"), 2);
+        assert_eq!(t1, t1_dup);
+
+        let t2 = register_media_token_in(&map, &order, Path::new(r"C:\videos\b.mp4"), 2);
+        let t3 = register_media_token_in(&map, &order, Path::new(r"C:\videos\c.mp4"), 2);
+
+        let guard = map.read_unpoisoned();
+        assert_eq!(guard.len(), 2);
+        assert!(!guard.contains_key(&t1));
+        assert!(guard.contains_key(&t2));
+        assert!(guard.contains_key(&t3));
+    }
 }

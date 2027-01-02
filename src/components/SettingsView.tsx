@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { AnimatePresence, motion } from "motion/react";
 import {
   SvBellIcon,
   SvCheckIcon,
@@ -21,6 +20,8 @@ import {
   DESIGN_STYLE_OPTIONS,
   GLASS_ACCENT_PRESETS,
   DEFAULT_GLASS_OPACITY,
+  GLASS_OPACITY_MIN,
+  GLASS_OPACITY_MAX,
   contrastInkForHex,
   isValidHexColor,
   resolveGlassAccentHex,
@@ -546,9 +547,8 @@ export function SettingsView({
         ? { ghostMode: true, autoStart: true, minimizeToTray: true }
         : { [key]: enabled };
 
+    const prevVal = prevDraft[key];
     const nextDraft: AppSettings = { ...prevDraft, ...patch };
-    const targetSeq = saveSeqRef.current + 1;
-    saveSeqRef.current = targetSeq;
     latestDraftRef.current = nextDraft;
     setDraft(nextDraft);
     setSavingToggleKey(key);
@@ -556,8 +556,23 @@ export function SettingsView({
     setNotice(null);
 
     try {
-      lastSyncedJsonRef.current = JSON.stringify(nextDraft);
-      await onSaveSettingsRef.current(nextDraft);
+      // Wait for any in-flight save loop to settle so toggles don't race against auto-save.
+      let waitLoops = 0;
+      while (inFlightSaveRef.current && waitLoops < 100) {
+        await new Promise((r) => window.setTimeout(r, 20));
+        waitLoops += 1;
+      }
+      const baseToSave: AppSettings = { ...latestDraftRef.current, ...patch };
+      const targetSeq = saveSeqRef.current + 1;
+      saveSeqRef.current = targetSeq;
+      latestDraftRef.current = baseToSave;
+      lastSyncedJsonRef.current = JSON.stringify(baseToSave);
+      inFlightSaveRef.current = true;
+      try {
+        await onSaveSettingsRef.current(baseToSave);
+      } finally {
+        inFlightSaveRef.current = false;
+      }
       if (saveSeqRef.current === targetSeq) {
         dirtyRef.current = false;
         if (mountedRef.current) {
@@ -574,8 +589,18 @@ export function SettingsView({
         });
       }
     } catch (err) {
-      latestDraftRef.current = prevDraft;
-      setDraft(prevDraft);
+      inFlightSaveRef.current = false;
+      const reverted: AppSettings =
+        key === "ghostMode" && enabled
+          ? {
+              ...latestDraftRef.current,
+              ghostMode: prevDraft.ghostMode,
+              autoStart: prevDraft.autoStart,
+              minimizeToTray: prevDraft.minimizeToTray,
+            }
+          : { ...latestDraftRef.current, [key]: prevVal };
+      latestDraftRef.current = reverted;
+      setDraft(reverted);
       lastSyncedJsonRef.current = JSON.stringify(settings);
       setAutoSaveState("error");
       setNotice({
@@ -984,10 +1009,8 @@ export function SettingsView({
           {notice && (
             <div
               role="status"
-              className={`px-4 py-2.5 rounded-[12px] border text-xs font-medium ${
-                notice.type === "ok"
-                  ? "bg-[var(--sv-ok-soft)] border-[var(--sv-ok-line)] text-[var(--sv-ok)]"
-                  : "bg-[var(--sv-rec-soft)] border-[var(--sv-rec-line)] text-[var(--sv-rec)]"
+              className={`px-4 py-2.5 rounded-[11px] sv-banner text-xs font-medium ${
+                notice.type === "ok" ? "sv-banner-ok" : "sv-banner-rec"
               }`}
             >
               {notice.text}
@@ -1002,13 +1025,13 @@ export function SettingsView({
                   Giao diện
                 </h1>
                 <p className="text-xs text-[var(--sv-ink-3)] mt-1">
-                  Phong cách thiết kế và chế độ Sáng/Tối hoạt động độc lập — mỗi phong cách đều có đủ bản Sáng và bản Tối riêng.
+                  Phong cách thiết kế và chế độ Sáng/Tối hoạt động độc lập. Mỗi phong cách có đủ bản Sáng và Tối riêng.
                 </p>
               </div>
 
               {/* Part A: Color Mode */}
-              <section className="rounded-[14px] sv-card p-4 flex items-center justify-between gap-4 flex-wrap">
-                <div>
+              <section className="rounded-[13px] sv-card p-4 flex items-center justify-between gap-4 flex-wrap">
+                <div className="min-w-[180px] flex-1">
                   <div className="text-[13px] font-semibold text-[var(--sv-ink)]">
                     Chế độ màu
                   </div>
@@ -1019,8 +1042,24 @@ export function SettingsView({
                 <div
                   role="group"
                   aria-label="Chọn chế độ màu"
-                  className="inline-flex items-center p-1 rounded-[11px] sv-well gap-1"
+                  className="relative grid grid-cols-3 items-center p-1 rounded-[10px] sv-well w-full sm:w-auto sm:min-w-[296px] max-w-full shrink-0"
                 >
+                  {(() => {
+                    const activeIdx = Math.max(
+                      0,
+                      COLOR_MODE_OPTIONS.findIndex((o) => o.id === colorMode)
+                    );
+                    return (
+                      <span
+                        aria-hidden="true"
+                        className="sv-segmented-thumb"
+                        style={{
+                          width: "calc((100% - 8px) / 3)",
+                          transform: `translate3d(calc(${activeIdx} * 100%), 0, 0)`,
+                        }}
+                      />
+                    );
+                  })()}
                   {COLOR_MODE_OPTIONS.map((opt) => {
                     const active = colorMode === opt.id;
                     return (
@@ -1029,24 +1068,13 @@ export function SettingsView({
                         type="button"
                         onClick={() => onChangeColorMode?.(opt.id)}
                         aria-pressed={active}
-                        className={`relative px-3.5 py-1.5 rounded-[8px] text-xs font-medium transition-colors cursor-pointer ${
+                        className={`relative z-10 px-3 py-1.5 rounded-[7px] text-xs font-medium text-center transition-colors cursor-pointer whitespace-nowrap ${
                           active
-                            ? "text-[var(--sv-ink)]"
+                            ? "text-[var(--sv-ink)] font-semibold"
                             : "text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)]"
                         }`}
                       >
-                        {active && (
-                          <motion.span
-                            layoutId="sv-color-mode-pill"
-                            transition={{
-                              type: "spring",
-                              stiffness: 420,
-                              damping: 32,
-                            }}
-                            className="absolute inset-0 rounded-[8px] bg-[var(--sv-glass-pill)] border border-[var(--sv-border-strong)] shadow-sm"
-                          />
-                        )}
-                        <span className="relative z-10">{opt.label}</span>
+                        {opt.label}
                       </button>
                     );
                   })}
@@ -1059,12 +1087,12 @@ export function SettingsView({
                   <h2 className="text-[13px] font-semibold text-[var(--sv-ink)]">
                     Phong cách thiết kế
                   </h2>
-                  <span className="text-[11px] font-mono text-[var(--sv-ink-3)]">
+                  <span className="text-[11px] text-[var(--sv-ink-3)]">
                     Đang xem bản {resolvedMode === "dark" ? "Tối" : "Sáng"}
                   </span>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {DESIGN_STYLE_OPTIONS.map((opt) => {
                     const selected = designStyle === opt.id;
                     const basePreview = opt.preview[resolvedMode];
@@ -1079,23 +1107,20 @@ export function SettingsView({
                     const isMono = opt.id === "monochrome";
                     const isArt = opt.id === "art";
                     return (
-                      <motion.button
+                      <button
                         key={opt.id}
                         type="button"
-                        whileHover={{ y: -3, scale: 1.012 }}
-                        whileTap={{ scale: 0.982 }}
-                        transition={{ type: "spring", stiffness: 420, damping: 26 }}
                         onClick={() => onChangeStyle?.(opt.id)}
                         aria-pressed={selected}
-                        className={`group text-left rounded-[14px] p-3.5 border transition-colors cursor-pointer space-y-3 ${
+                        className={`group sv-style-card relative text-left rounded-[13px] p-3 border cursor-pointer space-y-2.5 ${
                           selected
-                            ? "border-[var(--sv-accent)] bg-[var(--sv-accent-soft)] ring-2 ring-[var(--sv-accent-soft)]"
+                            ? "border-[var(--sv-accent)] bg-[var(--sv-glass-card-hover)]"
                             : "sv-card hover:border-[var(--sv-border-strong)]"
                         }`}
                       >
-                        {/* Live-synced mini preview matching style language & current Light/Dark mode */}
+                        {/* Clean miniature UI skeleton preview synced to current Light/Dark mode */}
                         <div
-                          className="h-24 p-2.5 flex gap-2 overflow-hidden transition-colors"
+                          className="h-[88px] p-2.5 flex gap-2 overflow-hidden transition-colors"
                           style={{
                             backgroundColor: p.bg,
                             backgroundImage: p.dotPattern,
@@ -1118,61 +1143,59 @@ export function SettingsView({
                               style={{ background: p.accent }}
                             />
                             <span
-                              className="w-4/5 h-1 rounded-full opacity-35"
+                              className="w-4/5 h-1 rounded-full opacity-25"
                               style={{ background: p.ink }}
                             />
                             <span
-                              className="w-3/5 h-1 rounded-full opacity-25"
+                              className="w-3/5 h-1 rounded-full opacity-18"
                               style={{ background: p.ink }}
                             />
                           </div>
 
-                          <div className="flex-1 flex flex-col gap-2 min-w-0">
+                          <div
+                            className="flex-1 flex flex-col gap-1.5 min-w-0"
+                          >
                             <div
                               className="flex-1 p-2 flex flex-col justify-between"
                               style={{
-                                background: p.surface,
+                                backgroundColor: p.surface,
                                 borderRadius: p.radius,
                                 border: `${isAnime ? "1.5px" : "1px"} solid ${p.border}`,
                                 boxShadow: p.shadow,
+                                backgroundImage: isArt
+                                  ? "linear-gradient(90deg, #ff2291 0%, #c8ff00 50%, #00f0ff 100%)"
+                                  : undefined,
+                                backgroundSize: isArt ? "100% 2.5px" : undefined,
+                                backgroundRepeat: isArt ? "no-repeat" : undefined,
+                                backgroundPosition: isArt ? "top left" : undefined,
                               }}
                             >
-                              <div
-                                className="text-[11px] leading-none truncate"
-                                style={{
-                                  color: p.ink,
-                                  fontFamily: isArt
-                                    ? '"Bricolage Grotesque", "Be Vietnam Pro", sans-serif'
-                                    : isAnime
-                                    ? '"Bricolage Grotesque", "Be Vietnam Pro", sans-serif'
-                                    : isMono
-                                    ? '"JetBrains Mono", monospace'
-                                    : '"Be Vietnam Pro", sans-serif',
-                                  fontWeight: isAnime || isArt ? 800 : 600,
-                                  letterSpacing: isMono ? "0.02em" : undefined,
-                                }}
-                              >
-                                {isMono ? "STREAM · 01" : isArt ? "ARENA // LIVE" : "Theo dõi kênh"}
-                              </div>
                               <div className="flex items-center justify-between gap-2">
                                 <span
-                                  className="h-1.5 flex-1 rounded-full opacity-20"
+                                  className="h-1.5 w-16 rounded-full opacity-65"
                                   style={{ background: p.ink }}
                                 />
                                 <span
-                                  className="h-3.5 w-11 shrink-0 origin-right transition-transform duration-200 group-hover:scale-x-115"
+                                  className="w-1.5 h-1.5 rounded-full shrink-0"
+                                  style={{ background: p.accent }}
+                                />
+                              </div>
+                              <div className="flex items-center justify-between gap-2">
+                                <span
+                                  className="h-1.5 flex-1 rounded-full opacity-16"
+                                  style={{ background: p.ink }}
+                                />
+                                <span
+                                  className="h-3 w-9 shrink-0 origin-right transition-transform duration-150 group-hover:scale-x-110"
                                   style={{
                                     background: p.accent,
                                     borderRadius: isArt
-                                      ? "3px 8px 3px 8px"
+                                      ? "2px 6px 2px 6px"
                                       : isMono
                                       ? "2px"
                                       : isAnime
                                       ? "4px"
                                       : "9999px",
-                                    border: isAnime || isArt
-                                      ? `1.5px solid ${p.border}`
-                                      : "none",
                                   }}
                                 />
                               </div>
@@ -1186,16 +1209,18 @@ export function SettingsView({
                               <span
                                 className="text-[13.5px] font-semibold text-[var(--sv-ink)]"
                                 style={
-                                  isArt
-                                    ? { fontFamily: '"Bricolage Grotesque", "Be Vietnam Pro", sans-serif', fontWeight: 800 }
-                                    : isAnime
-                                    ? { fontFamily: '"Bricolage Grotesque", "Be Vietnam Pro", sans-serif', fontWeight: 700 }
+                                  isArt || isAnime
+                                    ? {
+                                        fontFamily:
+                                          '"Bricolage Grotesque", "Be Vietnam Pro", sans-serif',
+                                        fontWeight: 700,
+                                      }
                                     : undefined
                                 }
                               >
                                 {opt.name}
                               </span>
-                              <span className="sv-plat-tag text-[9.5px] px-1.5 py-0.5 rounded-full font-medium">
+                              <span className="sv-plat-tag text-[10px] px-1.5 py-[1px] rounded-[5px] font-medium">
                                 {opt.badge}
                               </span>
                             </div>
@@ -1203,180 +1228,171 @@ export function SettingsView({
                               {opt.subtitle}
                             </div>
                           </div>
-                          {selected && (
-                            <span className="w-5 h-5 rounded-full bg-[var(--sv-accent)] text-[var(--sv-ink-inv)] flex items-center justify-center shrink-0">
-                              <SvCheckIcon className="w-3 h-3" />
-                            </span>
-                          )}
+                          <span
+                            className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 transition-[transform,opacity,background-color] duration-150 ${
+                              selected
+                                ? "bg-[var(--sv-accent)] text-[var(--sv-ink-inv)] scale-100 opacity-100"
+                                : "scale-75 opacity-0 pointer-events-none"
+                            }`}
+                          >
+                            <SvCheckIcon className="w-3 h-3" />
+                          </span>
                         </div>
-                      </motion.button>
+                      </button>
                     );
                   })}
                 </div>
               </div>
 
-              {/* Part C: Liquid Glass Customizer (Accent Colors + Native Windows Blur Backdrop) */}
-              <AnimatePresence initial={false}>
-                {designStyle === "glass" && (() => {
-                  const isCustomHex =
-                    glassAccent !== "default" &&
-                    !GLASS_ACCENT_PRESETS.some((pr) => pr.id === glassAccent) &&
-                    isValidHexColor(glassAccent);
-                  const currentHex =
-                    resolveGlassAccentHex(glassAccent, resolvedMode) ??
-                    (resolvedMode === "dark" ? "#5294ff" : "#2563eb");
+              {/* Part C: Liquid Glass Customizer (Accent Colors + Native Windows Backdrop) */}
+              {designStyle === "glass" && (() => {
+                const isCustomHex =
+                  glassAccent !== "default" &&
+                  !GLASS_ACCENT_PRESETS.some((pr) => pr.id === glassAccent) &&
+                  isValidHexColor(glassAccent);
+                const currentHex =
+                  resolveGlassAccentHex(glassAccent, resolvedMode) ??
+                  (resolvedMode === "dark" ? "#4c8bf5" : "#2563eb");
 
-                  return (
-                    <motion.section
-                      key="liquid-glass-customizer"
-                      initial={{ opacity: 0, y: 10 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      exit={{ opacity: 0, y: -6 }}
-                      transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-                      className="rounded-[14px] sv-card overflow-hidden divide-y divide-[var(--sv-border)]"
-                    >
-                      {/* Accent Color Row */}
-                      <div className="p-4 space-y-3">
-                        <div className="flex items-center justify-between gap-2 flex-wrap">
-                          <div>
-                            <div className="text-[13px] font-semibold text-[var(--sv-ink)]">
-                              Màu chủ đạo Liquid Glass
-                            </div>
-                            <div className="text-xs text-[var(--sv-ink-3)] mt-0.5">
-                              Chọn màu nhấn sẵn hoặc pha màu tùy thích cho nút, viền và ánh sáng nền.
-                            </div>
+                return (
+                  <section className="rounded-[13px] sv-card overflow-hidden divide-y divide-[var(--sv-border)] sv-view-enter">
+                    {/* Accent Color Row */}
+                    <div className="p-4 space-y-3">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div>
+                          <div className="text-[13px] font-semibold text-[var(--sv-ink)]">
+                            Màu chủ đạo Liquid Glass
                           </div>
-                          {glassAccent !== "default" && (
-                            <button
-                              type="button"
-                              onClick={() => onChangeGlassAccent?.("default")}
-                              className="sv-btn h-[26px] px-2.5 text-[11px]"
-                            >
-                              Mặc định
-                            </button>
-                          )}
+                          <div className="text-xs text-[var(--sv-ink-3)] mt-0.5">
+                            Chọn màu nhấn sẵn hoặc pha màu tùy thích cho nút, viền focus và nền dịu.
+                          </div>
                         </div>
-
-                        <div className="flex items-center gap-2 flex-wrap">
-                          {GLASS_ACCENT_PRESETS.map((preset) => {
-                            const active = glassAccent === preset.id;
-                            const hex =
-                              resolvedMode === "dark"
-                                ? preset.darkHex
-                                : preset.lightHex;
-                            return (
-                              <button
-                                key={preset.id}
-                                type="button"
-                                onClick={() => onChangeGlassAccent?.(preset.id)}
-                                title={preset.label}
-                                aria-label={`Màu ${preset.label}`}
-                                aria-pressed={active}
-                                className={`group relative w-8 h-8 rounded-full flex items-center justify-center transition-transform cursor-pointer hover:scale-110 active:scale-95 ${
-                                  active
-                                    ? "ring-2 ring-[var(--sv-ink)] ring-offset-2 ring-offset-[var(--sv-bg-surface)] scale-105"
-                                    : "border border-white/20"
-                                }`}
-                                style={{ backgroundColor: hex }}
-                              >
-                                {active && (
-                                  <SvCheckIcon
-                                    className="w-3.5 h-3.5"
-                                    style={{ color: contrastInkForHex(hex) }}
-                                  />
-                                )}
-                              </button>
-                            );
-                          })}
-
-                          {/* Free custom hex color picker */}
-                          <label
-                            title="Chọn màu tùy thích bất kỳ"
-                            className={`sv-btn h-[32px] px-2.5 text-xs gap-2 cursor-pointer ${
-                              isCustomHex ? "sv-btn-active" : ""
-                            }`}
+                        {glassAccent !== "default" && (
+                          <button
+                            type="button"
+                            onClick={() => onChangeGlassAccent?.("default")}
+                            className="sv-btn h-[26px] px-2.5 text-[11px]"
                           >
-                            <span
-                              className="w-4 h-4 rounded-full border border-white/30 shrink-0"
-                              style={{ backgroundColor: currentHex }}
-                            />
-                            <span className="font-mono text-[11px] uppercase">
-                              {isCustomHex ? glassAccent : "Tùy chọn"}
-                            </span>
-                            <input
-                              type="color"
-                              value={currentHex}
-                              onChange={(e) =>
-                                onChangeGlassAccent?.(e.target.value)
-                              }
-                              aria-label="Chọn mã màu tùy thích cho Liquid Glass"
-                              className="sr-only"
-                            />
-                          </label>
-                        </div>
+                            Mặc định
+                          </button>
+                        )}
                       </div>
 
-                      {/* Native Windows Backdrop Blur Row */}
-                      <div className="p-4 space-y-3">
-                        <div className="flex items-center justify-between gap-4">
-                          <div className="min-w-0">
-                            <div className="text-[13px] font-semibold text-[var(--sv-ink)]">
-                              Kính mờ xuyên nền
+                      <div className="flex items-center gap-2 flex-wrap">
+                        {GLASS_ACCENT_PRESETS.map((preset) => {
+                          const active = glassAccent === preset.id;
+                          const hex =
+                            resolvedMode === "dark"
+                              ? preset.darkHex
+                              : preset.lightHex;
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              onClick={() => onChangeGlassAccent?.(preset.id)}
+                              title={preset.label}
+                              aria-label={`Màu ${preset.label}`}
+                              aria-pressed={active}
+                              className={`group relative w-7 h-7 rounded-full flex items-center justify-center transition-transform duration-150 cursor-pointer hover:scale-110 active:scale-95 ${
+                                active
+                                  ? "ring-2 ring-[var(--sv-ink)] ring-offset-2 ring-offset-[var(--sv-bg-surface)]"
+                                  : "border border-white/15"
+                              }`}
+                              style={{ backgroundColor: hex }}
+                            >
+                              {active && (
+                                <SvCheckIcon
+                                  className="w-3.5 h-3.5"
+                                  style={{ color: contrastInkForHex(hex) }}
+                                />
+                              )}
+                            </button>
+                          );
+                        })}
+
+                        {/* Free custom hex color picker */}
+                        <label
+                          title="Chọn màu tùy thích bất kỳ"
+                          className={`sv-btn h-[30px] px-2.5 text-xs gap-2 cursor-pointer ${
+                            isCustomHex ? "sv-btn-active" : ""
+                          }`}
+                        >
+                          <span
+                            className="w-3.5 h-3.5 rounded-full border border-white/25 shrink-0"
+                            style={{ backgroundColor: currentHex }}
+                          />
+                          <span className="font-mono text-[11px] uppercase">
+                            {isCustomHex ? glassAccent : "Tùy chọn"}
+                          </span>
+                          <input
+                            type="color"
+                            value={currentHex}
+                            onChange={(e) =>
+                              onChangeGlassAccent?.(e.target.value)
+                            }
+                            aria-label="Chọn mã màu tùy thích cho Liquid Glass"
+                            className="sr-only"
+                          />
+                        </label>
+                      </div>
+                    </div>
+
+                    {/* Native Windows Backdrop Row */}
+                    <div className="p-4">
+                      <div className="flex items-center justify-between gap-4">
+                        <div className="min-w-0">
+                          <div className="text-[13px] font-semibold text-[var(--sv-ink)]">
+                            Kính mờ xuyên nền
+                          </div>
+                          <div className="text-xs text-[var(--sv-ink-3)] mt-0.5">
+                            Làm trong suốt nhẹ vỏ nền ngoài và phủ lớp mờ bảo vệ độ đọc trên thanh bên.
+                          </div>
+                        </div>
+
+                        <ToggleSwitch
+                          checked={glassBlur}
+                          onChange={(checked) => onChangeGlassBlur?.(checked)}
+                          ariaLabel="Bật kính mờ xuyên nền"
+                        />
+                      </div>
+
+                      <div
+                        className="sv-accordion"
+                        data-open={glassBlur ? "true" : "false"}
+                      >
+                        <div className="sv-accordion-inner">
+                          <div className="pt-3 mt-3 border-t border-[var(--sv-border)] space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-medium text-[var(--sv-ink-2)]">
+                                Độ mờ đục thanh bên
+                              </span>
+                              <span className="text-xs font-num tabular-nums text-[var(--sv-ink)]">
+                                {glassOpacity}%
+                              </span>
                             </div>
-                            <div className="text-xs text-[var(--sv-ink-3)] mt-0.5">
-                              Làm trong suốt vỏ nền ngoài và thanh bên; giữ khung thao tác chính đặc rõ ràng.
+                            <input
+                              type="range"
+                              min={GLASS_OPACITY_MIN}
+                              max={GLASS_OPACITY_MAX}
+                              step={1}
+                              value={glassOpacity}
+                              onChange={(e) =>
+                                onChangeGlassOpacity?.(Number(e.target.value))
+                              }
+                              aria-label="Điều chỉnh độ mờ đục kính mờ"
+                              className="sv-range w-full"
+                            />
+                            <div className="flex items-center justify-between text-[10.5px] text-[var(--sv-ink-3)]">
+                              <span>Thoáng hơn ({GLASS_OPACITY_MIN}%)</span>
+                              <span>Rõ nét nhất ({GLASS_OPACITY_MAX}%)</span>
                             </div>
                           </div>
-
-                          <ToggleSwitch
-                            checked={glassBlur}
-                            onChange={(checked) => onChangeGlassBlur?.(checked)}
-                            ariaLabel="Bật kính mờ xuyên nền"
-                          />
                         </div>
-
-                        <AnimatePresence initial={false}>
-                          {glassBlur && (
-                            <motion.div
-                              key="glass-opacity-slider"
-                              initial={{ opacity: 0, y: -4 }}
-                              animate={{ opacity: 1, y: 0 }}
-                              exit={{ opacity: 0, y: -4 }}
-                              transition={{ duration: 0.18 }}
-                              className="pt-3 border-t border-[var(--sv-border)] space-y-2"
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-xs font-medium text-[var(--sv-ink-2)]">
-                                  Độ mờ đục
-                                </span>
-                                <span className="text-xs font-num tabular-nums text-[var(--sv-ink)]">
-                                  {glassOpacity}%
-                                </span>
-                              </div>
-                              <input
-                                type="range"
-                                min={35}
-                                max={90}
-                                step={1}
-                                value={glassOpacity}
-                                onChange={(e) =>
-                                  onChangeGlassOpacity?.(Number(e.target.value))
-                                }
-                                aria-label="Điều chỉnh độ mờ đục kính mờ"
-                                className="sv-range w-full"
-                              />
-                              <div className="flex items-center justify-between text-[10.5px] text-[var(--sv-ink-3)]">
-                                <span>Trong hơn</span>
-                                <span>Đục hơn</span>
-                              </div>
-                            </motion.div>
-                          )}
-                        </AnimatePresence>
                       </div>
-                    </motion.section>
-                  );
-                })()}
-              </AnimatePresence>
+                    </div>
+                  </section>
+                );
+              })()}
             </>
           )}
 
@@ -1591,7 +1607,7 @@ export function SettingsView({
                         }
                         className={`px-2.5 py-1 rounded-[8px] border text-[11px] font-medium cursor-pointer transition-colors ${
                           active
-                            ? "bg-[var(--sv-accent-soft)] border-[var(--sv-accent-line)] text-[var(--sv-accent)]"
+                            ? "sv-btn-active"
                             : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] text-[var(--sv-ink-2)] hover:border-[var(--sv-border-strong)]"
                         }`}
                       >
@@ -1613,7 +1629,7 @@ export function SettingsView({
                     className="mt-0.5 accent-teal-500"
                   />
                   <span>
-                    Giữ lại phần đuôi Auto-Split &amp; phiên khôi phục sau crash dù ngắn hơn ngưỡng trên
+                    Giữ lại phần đuôi Auto-Split &amp; phiên khôi phục sau crash/tắt app dù ngắn hơn ngưỡng trên
                   </span>
                 </label>
               </div>
@@ -1690,16 +1706,23 @@ export function SettingsView({
                   engineStatus?.scratchDirActive &&
                     (engineStatus.scratchDiskTotalBytes ?? 0) > 0 &&
                     (engineStatus.scratchDiskTotalBytes ?? 0) <
-                      180 * 1024 * 1024 * 1024
+                      180 * 1024 * 1024 * 1024 &&
+                    !(
+                      draft.autoSplitMaxMinutes === 45 &&
+                      draft.autoSplitMaxMb === 1500 &&
+                      (draft.scratchMinFreeGb ?? 15) === 18 &&
+                      (draft.proxyMaxCacheGb ?? 12) === 12 &&
+                      (draft.maxConcurrentFinalizes ?? 1) === 1
+                    )
                 ) && (
-                  <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-3 flex items-center justify-between gap-3 flex-wrap">
+                  <div className="rounded-xl sv-banner sv-banner-ok p-3 flex items-center justify-between gap-3 flex-wrap">
                     <div className="text-[11.5px] text-[var(--sv-ink)]">
                       Phát hiện SSD dung lượng nhỏ (&lt;180 GB). Khuyên dùng preset chuẩn{" "}
                       <strong className="text-[var(--sv-ok)]">SSD 120GB</strong>: Auto-Split 45p / 1500 MB, trống tối thiểu 18 GB, trần Proxy 12 GB, Finalize 1 luồng.
                     </div>
                     <button
                       type="button"
-                      onClick={() =>
+                      onClick={() => {
                         updateDraft((p) => ({
                           ...p,
                           autoSplitMaxMinutes: 45,
@@ -1707,8 +1730,12 @@ export function SettingsView({
                           scratchMinFreeGb: 18,
                           proxyMaxCacheGb: 12,
                           maxConcurrentFinalizes: 1,
-                        }))
-                      }
+                        }));
+                        setNotice({
+                          type: "ok",
+                          text: "Đã áp dụng thông số chuẩn SSD 120GB (Auto-Split 45p / 1500 MB, trống tối thiểu 18 GB, Proxy 12 GB, Finalize 1 luồng).",
+                        });
+                      }}
                       className="sv-btn sv-btn-primary h-[30px] px-3 rounded-[8px] text-[11px] font-semibold shrink-0"
                     >
                       Áp dụng thông số chuẩn SSD 120GB
@@ -1940,7 +1967,9 @@ export function SettingsView({
 
               <StorageAutomationSection
                 draft={draft}
+                savedSettings={settings}
                 onUpdateDraft={updateDraft}
+                onFlushSave={flushAutoSave}
               />
             </>
           )}
@@ -1986,7 +2015,7 @@ export function SettingsView({
               </div>
 
               {draft.ghostMode && (
-                <div className="rounded-[12px] bg-[var(--sv-pend-soft)] border border-[var(--sv-pend-line)] px-4 py-2.5 text-xs text-[var(--sv-ink)]">
+                <div className="rounded-[12px] sv-banner sv-banner-pend px-4 py-2.5 text-xs">
                   Chế độ Bóng Ma đang bật: tự động ghi hình ngầm và tắt hoàn toàn popup/âm thanh.
                 </div>
               )}
@@ -2209,8 +2238,8 @@ export function SettingsView({
                               <span
                                 className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10.5px] font-medium border ${
                                   isExpired
-                                    ? "bg-[var(--sv-rec-soft)] border-[var(--sv-rec-line)] text-[var(--sv-rec)]"
-                                    : "bg-[var(--sv-ok-soft)] border-[var(--sv-ok-line)] text-[var(--sv-ok)]"
+                                    ? "sv-banner sv-banner-rec"
+                                    : "sv-banner sv-banner-ok"
                                 }`}
                               >
                                 {isExpired ? "Hết hạn" : "Đang hoạt động"}
@@ -2377,7 +2406,7 @@ export function SettingsView({
                         Cấu hình nâng cao riêng theo từng nền tảng
                       </span>
                       {customOverrideCount > 0 && (
-                        <span className="px-1.5 py-0.5 rounded-full text-[10.5px] font-num tabular-nums bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-line)] text-[var(--sv-accent)]">
+                        <span className="sv-count-badge">
                           {customOverrideCount} ghi đè
                         </span>
                       )}
@@ -2531,7 +2560,7 @@ export function SettingsView({
               toolUpdatePhase === "error"
                 ? "text-[var(--sv-rec)]"
                 : toolUpdatePhase === "deferredBusy"
-                ? "text-[var(--sv-warn)]"
+                ? "text-[var(--sv-pend)]"
                 : toolUpdatePhase === "checking" ||
                   toolUpdatePhase === "updatingYtdlp" ||
                   toolUpdatePhase === "updatingFfmpeg"
@@ -2952,10 +2981,10 @@ export function SettingsView({
                           key={item.platform}
                           className={`rounded-[10px] border p-2.5 text-xs ${
                             ok
-                              ? "bg-[var(--sv-ok-soft)] border-[var(--sv-ok-line)]"
+                              ? "sv-banner sv-banner-ok"
                               : item.status === "httpError"
-                              ? "bg-[var(--sv-warn-soft)] border-[var(--sv-warn-line)]"
-                              : "bg-[var(--sv-rec-soft)] border-[var(--sv-rec-line)]"
+                              ? "sv-banner sv-banner-pend"
+                              : "sv-banner sv-banner-rec"
                           }`}
                         >
                           <div className="flex items-center justify-between gap-2 font-semibold text-[var(--sv-ink)]">
@@ -3185,7 +3214,7 @@ export function SettingsView({
                 </div>
               </div>
 
-              <div className="rounded-[14px] sv-card border-[var(--sv-rec-line)] p-4 flex items-center justify-between gap-4 flex-wrap">
+              <div className="rounded-[13px] sv-banner sv-banner-rec p-4 flex items-center justify-between gap-4 flex-wrap">
                 <div className="min-w-0 flex-1">
                   <div className="text-[13px] font-semibold text-[var(--sv-rec)]">
                     Gỡ cài đặt StreamVault

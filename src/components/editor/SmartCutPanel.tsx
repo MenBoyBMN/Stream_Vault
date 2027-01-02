@@ -86,7 +86,7 @@ export function SmartCutPanel({
             <span>Phân tích cục bộ (100% Local)</span>
           </div>
           {hasAnalysis && clip.analysis?.fromCache && (
-            <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/25 text-[var(--sv-ok)]">
+            <span className="sv-status-chip text-[9.5px]">
               Cache
             </span>
           )}
@@ -114,7 +114,7 @@ export function SmartCutPanel({
             <button
               type="button"
               onClick={onCancelScan}
-              className="w-full py-1 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-[11px] font-medium text-[var(--sv-rec)] flex items-center justify-center gap-1.5 cursor-pointer"
+              className="sv-btn sv-btn-danger w-full py-1 text-[11px]"
             >
               <Square className="w-3 h-3 fill-current" />
               <span>Hủy quét</span>
@@ -163,7 +163,7 @@ export function SmartCutPanel({
         )}
 
         {clip.analysisError && !isScanning && (
-          <div className="text-[10.5px] text-[var(--sv-rec)] bg-rose-500/10 border border-rose-500/25 rounded-md px-2 py-1.5">
+          <div className="text-[10.5px] text-[var(--sv-rec)] bg-[var(--sv-rec-soft)] border border-[var(--sv-rec-line)] rounded-md px-2 py-1.5">
             {clip.analysisError}
           </div>
         )}
@@ -198,7 +198,7 @@ export function SmartCutPanel({
                     title={preset.description}
                     className={`py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors ${
                       active
-                        ? "bg-teal-500/20 border-teal-400 text-[var(--sv-accent)]"
+                        ? "bg-[var(--sv-accent-soft)] border-[var(--sv-accent)] text-[var(--sv-accent)]"
                         : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] text-[var(--sv-ink-2)] hover:border-[var(--sv-border-strong)]"
                     }`}
                   >
@@ -404,7 +404,7 @@ export function SmartCutPanel({
                 type="button"
                 disabled={smartCutResult.deadRegions.length === 0}
                 onClick={() => onApplySmartCut(smartCutResult.keptSegments)}
-                className="flex-1 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 disabled:opacity-35 text-[11px] font-semibold text-[var(--sv-pend)] flex items-center justify-center gap-1 cursor-pointer disabled:cursor-not-allowed"
+                className="sv-btn sv-btn-pend flex-1 py-1.5 text-[11px]"
               >
                 <Scissors className="w-3.5 h-3.5" />
                 <span>Áp dụng cắt</span>
@@ -431,7 +431,7 @@ export function SmartCutPanel({
                   <div
                     key={reg.id}
                     onClick={() => onSeekTo(reg.startSecs)}
-                    className="rounded-md bg-rose-500/8 hover:bg-rose-500/15 border border-rose-500/20 px-2 py-1 flex items-center justify-between gap-2 cursor-pointer transition-colors"
+                    className="rounded-md bg-[var(--sv-rec-soft)] border border-[var(--sv-rec-line)] px-2 py-1 flex items-center justify-between gap-2 cursor-pointer transition-opacity hover:opacity-90"
                   >
                     <div className="min-w-0">
                       <div className="text-[10.5px] font-num tabular-nums text-[var(--sv-ink-2)]">
@@ -444,7 +444,7 @@ export function SmartCutPanel({
                         {reg.reasons.map((r) => (
                           <span
                             key={r}
-                            className="text-[9px] px-1 rounded bg-rose-500/20 text-[var(--sv-rec)]"
+                            className="text-[9px] px-1 rounded bg-[var(--sv-rec-soft)] text-[var(--sv-rec)]"
                           >
                             {formatDeadReasonLabel(r)}
                           </span>

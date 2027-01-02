@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { motion } from "motion/react";
 import { api } from "../lib/api";
 import {
@@ -137,14 +137,39 @@ export function ChannelDetailInspector({
     text: string;
   } | null>(null);
 
-  useEscapeKey(!escapeDisabled, onClose);
+  const activeChannelIdRef = useRef(channel.id);
+  useEffect(() => {
+    activeChannelIdRef.current = channel.id;
+  }, [channel.id]);
+  const flashTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (flashTimerRef.current !== null) {
+        window.clearTimeout(flashTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEscapeKey(!escapeDisabled && !customIntervalMode, onClose);
+  useEscapeKey(customIntervalMode, () => setCustomIntervalMode(false));
 
   const incKey = (channel.titleIncludeKeywords ?? []).join("\0");
   const excKey = (channel.titleExcludeKeywords ?? []).join("\0");
 
   useEffect(() => {
     setDraftName(channel.displayName);
+  }, [channel.id, channel.displayName]);
+
+  useEffect(() => {
     setCustomIntervalMode(false);
+    setAutomationNotice(null);
+    setSavingName(false);
+    setSavingAutomation(false);
+    setCapturingNow(false);
+    setFlash(false);
+  }, [channel.id]);
+
+  useEffect(() => {
     setIncKeywordsDraft((channel.titleIncludeKeywords ?? []).join(", "));
     setExcKeywordsDraft((channel.titleExcludeKeywords ?? []).join(", "));
     setSplitMinsDraft(
@@ -153,12 +178,10 @@ export function ChannelDetailInspector({
     setSplitMbDraft(
       channel.autoSplitMaxMbOverride ? String(channel.autoSplitMaxMbOverride) : ""
     );
-    setAutomationNotice(null);
     // Use stable primitive keys so ~180ms state-updated broadcasts with fresh array refs do not wipe drafts.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     channel.id,
-    channel.displayName,
     incKey,
     excKey,
     channel.autoSplitMaxMinutesOverride,
@@ -166,6 +189,7 @@ export function ChannelDetailInspector({
   ]);
 
   const handleSaveAutomation = async () => {
+    const reqChannelId = channel.id;
     setSavingAutomation(true);
     setAutomationNotice(null);
     const parseKw = (raw: string) =>
@@ -180,19 +204,27 @@ export function ChannelDetailInspector({
       if (!Number.isFinite(n) || n <= 0) return null;
       return Math.max(1, Math.min(max, Math.floor(n)));
     };
+    const nextMins = parseClampedInt(splitMinsDraft, 1440);
+    const nextMb = parseClampedInt(splitMbDraft, 102400);
     try {
       await api.updateChannelAutomation(
-        channel.id,
+        reqChannelId,
         parseKw(incKeywordsDraft),
         parseKw(excKeywordsDraft),
-        parseClampedInt(splitMinsDraft, 1440),
-        parseClampedInt(splitMbDraft, 102400)
+        nextMins,
+        nextMb
       );
+      if (activeChannelIdRef.current !== reqChannelId) return;
+      setSplitMinsDraft(nextMins !== null ? String(nextMins) : "");
+      setSplitMbDraft(nextMb !== null ? String(nextMb) : "");
       setAutomationNotice({ type: "ok", text: "Đã lưu tự động hóa kênh." });
     } catch (err) {
+      if (activeChannelIdRef.current !== reqChannelId) return;
       setAutomationNotice({ type: "err", text: formatError(err) });
     } finally {
-      setSavingAutomation(false);
+      if (activeChannelIdRef.current === reqChannelId) {
+        setSavingAutomation(false);
+      }
     }
   };
 
@@ -236,6 +268,7 @@ export function ChannelDetailInspector({
 
   const commitName = async () => {
     if (savingName) return;
+    const reqChannelId = channel.id;
     const trimmed = draftName.trim();
     if (!trimmed || trimmed === channel.displayName) {
       setDraftName(channel.displayName);
@@ -245,21 +278,34 @@ export function ChannelDetailInspector({
     try {
       await onRename(channel, trimmed);
     } catch {
-      setDraftName(channel.displayName);
+      if (activeChannelIdRef.current === reqChannelId) {
+        setDraftName(channel.displayName);
+      }
     } finally {
-      setSavingName(false);
+      if (activeChannelIdRef.current === reqChannelId) {
+        setSavingName(false);
+      }
     }
   };
 
   const handleManualSnap = async () => {
     if (capturingNow) return;
+    const reqChannelId = channel.id;
     setCapturingNow(true);
     setFlash(true);
     try {
-      await onCaptureScreenshotNow(channel.id);
+      await onCaptureScreenshotNow(reqChannelId);
     } finally {
-      setCapturingNow(false);
-      window.setTimeout(() => setFlash(false), 380);
+      if (activeChannelIdRef.current === reqChannelId) {
+        setCapturingNow(false);
+        if (flashTimerRef.current !== null) {
+          window.clearTimeout(flashTimerRef.current);
+        }
+        flashTimerRef.current = window.setTimeout(() => {
+          setFlash(false);
+          flashTimerRef.current = null;
+        }, 380);
+      }
     }
   };
 
@@ -351,7 +397,7 @@ export function ChannelDetailInspector({
             )}
 
             <div className="pointer-events-none absolute top-2 left-2 right-2 flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-black/68 backdrop-blur-sm border border-white/15 text-[10px] font-mono text-white">
+              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-black/75 border border-white/12 text-[10px] font-mono text-white">
                 <span
                   className="w-1.5 h-1.5 rounded-full"
                   style={{
@@ -379,7 +425,7 @@ export function ChannelDetailInspector({
                 {sMeta.label}
               </span>
               {channel.resolvedResolution && (
-                <span className="px-2 py-0.5 rounded-full bg-black/68 backdrop-blur-sm border border-white/15 text-[10px] font-num text-white">
+                <span className="px-2 py-0.5 rounded-full bg-black/75 border border-white/12 text-[10px] font-num text-white">
                   {channel.resolvedResolution}
                 </span>
               )}
@@ -488,7 +534,7 @@ export function ChannelDetailInspector({
                 <button
                   type="button"
                   disabled
-                  className="sv-btn w-full h-[32px] text-xs text-[var(--sv-accent)] border-[var(--sv-accent-line)] bg-[var(--sv-accent-soft)]"
+                  className="sv-btn w-full h-[32px] text-xs"
                 >
                   <SvRefreshIcon className="w-3.5 h-3.5 animate-spin" />
                   <span className="font-num tabular-nums">
@@ -580,9 +626,9 @@ export function ChannelDetailInspector({
                 <div
                   className={`text-[11px] rounded-[8px] px-2.5 py-1.5 border break-words space-y-2 ${
                     isErrorBanner
-                      ? "text-[var(--sv-rec)] bg-[var(--sv-rec-soft)] border-[var(--sv-rec-line)]"
+                      ? "text-[var(--sv-rec)] bg-[var(--sv-tag-bg)] border-[var(--sv-border-strong)]"
                       : isWarnBanner
-                      ? "text-[var(--sv-pend)] bg-[var(--sv-pend-soft)] border-[var(--sv-pend-line)]"
+                      ? "text-[var(--sv-pend)] bg-[var(--sv-tag-bg)] border-[var(--sv-border-strong)]"
                       : "text-[var(--sv-ink-2)] bg-[var(--sv-bg-well)] border-[var(--sv-border)]"
                   }`}
                 >
@@ -892,7 +938,7 @@ export function ChannelDetailInspector({
                 </span>
                 <input
                   type="number"
-                  min={0}
+                  min={1}
                   max={1440}
                   aria-label="Chia file riêng theo phút"
                   value={splitMinsDraft}
@@ -907,7 +953,7 @@ export function ChannelDetailInspector({
                 </span>
                 <input
                   type="number"
-                  min={0}
+                  min={1}
                   max={102400}
                   aria-label="Chia file riêng theo MB"
                   value={splitMbDraft}

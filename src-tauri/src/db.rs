@@ -138,6 +138,8 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_cloud_upload_jobs_status
                 ON cloud_upload_jobs(status, created_at ASC);
+            CREATE INDEX IF NOT EXISTS idx_cloud_upload_jobs_recording_id
+                ON cloud_upload_jobs(recording_id);
             CREATE INDEX IF NOT EXISTS idx_recordings_file_path_nocase
                 ON recordings(file_path COLLATE NOCASE);
             "#,
@@ -1309,6 +1311,17 @@ impl Database {
         )
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub fn delete_unlinked_bookmarks_for_session(&self, session_id: &str) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let count = conn
+            .execute(
+                "DELETE FROM session_bookmarks WHERE session_id = ?1 AND (recording_id IS NULL OR recording_id = '')",
+                params![session_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(count)
     }
 
     pub fn delete_recording(&self, id: &str) -> Result<Option<String>, String> {

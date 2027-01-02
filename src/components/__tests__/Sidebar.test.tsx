@@ -96,7 +96,7 @@ describe("Sidebar storage widget", () => {
     const fill = screen
       .getByRole("progressbar")
       .querySelector("div") as HTMLElement;
-    expect(fill.style.width).toBe("2%");
+    expect(fill.style.transform).toBe("scaleX(0.02)");
   });
 
   it("falls back to disk usage bar when maxFolderSizeGb is 0", () => {
@@ -302,5 +302,27 @@ describe("Sidebar storage widget", () => {
     expect(tooltip).toContain("Ổ tạm SSD (E:): 24%");
     expect(tooltip).toContain("trống 12 GB");
     expect(tooltip).toContain("gói 150 Mbps");
+  });
+
+  it("starts telemetry accordion collapsed and expands smoothly on click", () => {
+    renderSidebar({
+      systemPerf: {
+        cpuPercent: 32,
+        gpuPercent: 18,
+        diskPercent: 10,
+        netPercent: 1,
+        netRxBps: 1024 * 1024,
+        netTxBps: 0,
+        netLinkBps: 1_000_000_000,
+        ramPercent: 48,
+        ramUsedBytes: 5.7 * GIB,
+        ramTotalBytes: 12 * GIB,
+      },
+    });
+
+    const toggle = screen.getByRole("button", { name: /CPU 32% · RAM 48%/i });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
   });
 });

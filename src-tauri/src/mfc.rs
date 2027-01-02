@@ -91,6 +91,8 @@ fn build_mfc_http_client(
         let proxy = reqwest::Proxy::all(proxy_str)
             .map_err(|e| format!("Cấu hình Proxy không hợp lệ cho MyFreeCams: {}", e))?;
         builder = builder.proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
     }
     let client = builder
         .build()
@@ -870,6 +872,7 @@ pub async fn probe_myfreecams_native(
             }
             continue;
         }
+        let final_candidate_url = resp.url().to_string();
         let body = match resp.text().await {
             Ok(b) => b,
             Err(_) => {
@@ -882,9 +885,10 @@ pub async fn probe_myfreecams_native(
         }
 
         let (stream_url, chosen_height) =
-            match crate::resolver::parse_hls_master_variant(&candidate_url, &body, max_height) {
+            match crate::resolver::parse_hls_master_variant(&final_candidate_url, &body, max_height)
+            {
                 Some((variant_url, h)) => (variant_url, h),
-                None => (candidate_url.clone(), None),
+                None => (final_candidate_url, None),
             };
 
         let mut headers = HashMap::new();

@@ -50,9 +50,12 @@ export function LiveAlertPopup() {
       ).length;
       if (count === 0) {
         setAlertActive(false);
+        setIsHovered(false);
+        setErrors({});
       } else if (prevPendingCountRef.current === 0 && count > 0) {
         setRemainingMs(AUTO_DISMISS_MS);
         setAlertActive(true);
+        setIsHovered(false);
       }
       prevPendingCountRef.current = count;
     });
@@ -60,13 +63,24 @@ export function LiveAlertPopup() {
       if (!mounted) return;
       setRemainingMs(AUTO_DISMISS_MS);
       setAlertActive(true);
+      setIsHovered(false);
+      setErrors({});
       if (payload.playSound) {
         playAlertChime();
       }
     });
 
+    const resetHover = () => setIsHovered(false);
+    const onVisibility = () => {
+      if (document.hidden) setIsHovered(false);
+    };
+    window.addEventListener("blur", resetHover);
+    document.addEventListener("visibilitychange", onVisibility);
+
     return () => {
       mounted = false;
+      window.removeEventListener("blur", resetHover);
+      document.removeEventListener("visibilitychange", onVisibility);
       unlistenState.then((u) => u()).catch(() => {});
       unlistenTrigger.then((u) => u()).catch(() => {});
     };
@@ -75,7 +89,8 @@ export function LiveAlertPopup() {
   const pendingChannels =
     state?.channels.filter((c) => c.status === "pendingApproval") ?? [];
   const maskDetails = state?.settings.alertMaskDetails ?? false;
-  const hasBusyAction = batchBusy || Object.values(busyIds).some(Boolean);
+  const hasBusyAction =
+    batchBusy || Object.values(busyIds).some(Boolean) || Object.keys(errors).length > 0;
 
   useEffect(() => {
     if (!alertActive || pendingChannels.length === 0 || isHovered || hasBusyAction) {
@@ -160,7 +175,7 @@ export function LiveAlertPopup() {
     <div
       onMouseEnter={() => setIsHovered(true)}
       onMouseLeave={() => setIsHovered(false)}
-      className="h-full w-full flex flex-col bg-[var(--sv-bg)] text-[var(--sv-ink)] border border-[var(--sv-pend-line)] rounded-[14px] overflow-hidden shadow-2xl select-none sv-modal-in"
+      className="h-full w-full flex flex-col bg-[var(--sv-bg)] text-[var(--sv-ink)] border border-[var(--sv-border-strong)] border-l-[3px] border-l-[var(--sv-pend)] rounded-[14px] overflow-hidden shadow-2xl select-none sv-modal-in"
     >
       {/* Compact Header synced with active DesignStyle & Light/Dark mode */}
       <div className="relative flex items-center justify-between px-3 py-2 sv-glass-float border-b border-[var(--sv-border)] shrink-0">
@@ -188,6 +203,8 @@ export function LiveAlertPopup() {
             type="button"
             onClick={() => {
               setAlertActive(false);
+              setIsHovered(false);
+              api.dismissAlertPopup().catch(() => {});
               api.showMainWindow().catch(() => {});
             }}
             title="Mở cửa sổ chính StreamVault"
@@ -201,6 +218,7 @@ export function LiveAlertPopup() {
             type="button"
             onClick={() => {
               setAlertActive(false);
+              setIsHovered(false);
               api.dismissAlertPopup().catch(() => {});
             }}
             title="Thu gọn thông báo (vẫn giữ chờ duyệt trong app)"

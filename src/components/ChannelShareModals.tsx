@@ -233,8 +233,10 @@ export function ExportChannelsModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-[var(--sv-overlay)] backdrop-blur-sm flex items-center justify-center p-4 sv-backdrop-in"
-      onClick={onClose}
+      className="fixed inset-0 z-50 bg-[var(--sv-overlay)] flex items-center justify-center p-4 sv-backdrop-in"
+      onClick={() => {
+        if (!busy) onClose();
+      }}
     >
       <div
         role="dialog"
@@ -245,7 +247,7 @@ export function ExportChannelsModal({
       >
         <div className="px-5 py-4 border-b border-[var(--sv-border)] flex items-center justify-between">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-line)] flex items-center justify-center text-[var(--sv-accent)]">
+            <div className="w-8 h-8 rounded-lg sv-icon-box flex items-center justify-center text-[var(--sv-accent)]">
               <Download className="w-4 h-4" />
             </div>
             <div>
@@ -373,7 +375,7 @@ export function ExportChannelsModal({
                         {ch.displayName}
                       </span>
                       {groupName && includeGroups && (
-                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] border border-teal-500/25 truncate max-w-[160px]">
+                        <span className="sv-status-chip text-[10px] truncate max-w-[160px]">
                           {groupName}
                         </span>
                       )}
@@ -407,8 +409,8 @@ export function ExportChannelsModal({
             <div
               className={`rounded-lg px-3 py-2 text-xs flex items-center gap-2 border ${
                 feedback.type === "ok"
-                  ? "bg-emerald-500/10 border-emerald-500/30 text-[var(--sv-ok)]"
-                  : "bg-rose-500/10 border-rose-500/30 text-[var(--sv-rec)]"
+                  ? "sv-banner sv-banner-ok"
+                  : "sv-banner sv-banner-rec"
               }`}
             >
               {feedback.type === "ok" ? (
@@ -529,7 +531,7 @@ export function ImportChannelsModal({
       applyPreview(p);
     } catch (err) {
       setPreview(null);
-      setError(typeof err === "string" ? err : String(err));
+      setError(formatError(err));
     } finally {
       setLoadingPreview(false);
     }
@@ -550,7 +552,7 @@ export function ImportChannelsModal({
       applyPreview(p);
     } catch (err) {
       setPreview(null);
-      setError(typeof err === "string" ? err : String(err));
+      setError(formatError(err));
     } finally {
       setLoadingPreview(false);
     }
@@ -575,7 +577,7 @@ export function ImportChannelsModal({
       );
       setResult(res);
     } catch (err) {
-      setError(typeof err === "string" ? err : String(err));
+      setError(formatError(err));
     } finally {
       setImporting(false);
     }
@@ -601,8 +603,10 @@ export function ImportChannelsModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-[var(--sv-overlay)] backdrop-blur-sm flex items-center justify-center p-4 sv-backdrop-in"
-      onClick={onClose}
+      className="fixed inset-0 z-50 bg-[var(--sv-overlay)] flex items-center justify-center p-4 sv-backdrop-in"
+      onClick={() => {
+        if (!loadingPreview && !importing) onClose();
+      }}
     >
       <div
         role="dialog"
@@ -613,7 +617,7 @@ export function ImportChannelsModal({
       >
         <div className="px-5 py-4 border-b border-[var(--sv-border)] flex items-center justify-between">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-line)] flex items-center justify-center text-[var(--sv-accent)]">
+            <div className="w-8 h-8 rounded-lg sv-icon-box flex items-center justify-center text-[var(--sv-accent)]">
               <Upload className="w-4 h-4" />
             </div>
             <div>
@@ -641,7 +645,7 @@ export function ImportChannelsModal({
               type="button"
               onClick={handlePickFile}
               disabled={loadingPreview || importing}
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-teal-600/20 hover:bg-teal-600/30 border border-[var(--sv-accent-line)] text-xs font-medium text-[var(--sv-accent)] transition-colors cursor-pointer"
+              className="sv-btn sv-btn-active px-3.5 py-2 text-xs"
             >
               <FolderOpen className="w-3.5 h-3.5" />
               <span>Chọn file .json từ máy</span>
@@ -698,19 +702,19 @@ export function ImportChannelsModal({
             <>
               <div className="flex items-center justify-between gap-2 text-[11px] pb-1 flex-wrap">
                 <div className="flex items-center gap-2 flex-wrap">
-                  <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-[var(--sv-ok)] border border-emerald-500/30 font-num">
+                  <span className="sv-status-chip text-[11px] font-num">
                     {preview.newCount} mới
                   </span>
-                  <span className="px-2 py-0.5 rounded bg-amber-500/15 text-[var(--sv-pend)] border border-amber-500/30 font-num">
+                  <span className="sv-status-chip sv-status-chip-warn text-[11px] font-num">
                     {preview.duplicateCount} trùng URL
                   </span>
                   {preview.groups.length > 0 && (
-                    <span className="px-2 py-0.5 rounded bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] border border-[var(--sv-accent-line)] font-num">
+                    <span className="sv-count-badge">
                       {preview.groups.length} nhóm
                     </span>
                   )}
                   {preview.invalidCount > 0 && (
-                    <span className="px-2 py-0.5 rounded bg-rose-500/15 text-[var(--sv-rec)] border border-rose-500/30 font-num">
+                    <span className="sv-status-chip sv-status-chip-rec text-[11px] font-num">
                       {preview.invalidCount} lỗi
                     </span>
                   )}
@@ -742,7 +746,7 @@ export function ImportChannelsModal({
                     key={item.index}
                     className={`flex items-center gap-3 px-3 py-2 rounded-lg border transition-colors ${
                       !item.valid
-                        ? "bg-rose-500/5 border-rose-500/25 opacity-75"
+                        ? "bg-[var(--sv-bg-well)] border-[var(--sv-border)] opacity-70"
                         : checked
                         ? "bg-[var(--sv-glass-card)] border-[var(--sv-accent-line)] cursor-pointer"
                         : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] opacity-65 cursor-pointer"
@@ -762,7 +766,7 @@ export function ImportChannelsModal({
                         {meta.label}
                       </span>
                     ) : (
-                      <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border shrink-0 bg-rose-500/15 text-[var(--sv-rec)] border-rose-500/30">
+                      <span className="sv-status-chip sv-status-chip-rec text-[10px] font-mono font-bold shrink-0">
                         ERR
                       </span>
                     )}
@@ -776,16 +780,16 @@ export function ImportChannelsModal({
                             {item.error ?? "Không hợp lệ"}
                           </span>
                         ) : item.isDuplicate ? (
-                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-amber-500/15 text-[var(--sv-pend)] border border-amber-500/30">
+                          <span className="sv-status-chip sv-status-chip-warn text-[10px]">
                             {overwriteDuplicates ? "Sẽ cập nhật đè" : "Đã có (bỏ qua)"}
                           </span>
                         ) : (
-                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-500/15 text-[var(--sv-ok)] border border-emerald-500/30">
+                          <span className="sv-status-chip text-[10px]">
                             Mới
                           </span>
                         )}
                         {item.groupName && applyGroups && (
-                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] border border-teal-500/25 truncate max-w-[160px]">
+                          <span className="sv-status-chip text-[10px] truncate max-w-[160px]">
                             {item.groupName}
                           </span>
                         )}
@@ -808,14 +812,14 @@ export function ImportChannelsModal({
 
         <div className="px-5 py-3.5 border-t border-[var(--sv-border)] bg-[var(--sv-bg-well)] space-y-2.5">
           {error && (
-            <div className="rounded-lg px-3 py-2 text-xs flex items-center gap-2 border bg-rose-500/10 border-rose-500/30 text-[var(--sv-rec)]">
+            <div className="rounded-lg px-3 py-2 text-xs flex items-center gap-2 sv-banner sv-banner-rec">
               <AlertCircle className="w-3.5 h-3.5 shrink-0" />
               <span>{error}</span>
             </div>
           )}
 
           {result && (
-            <div className="rounded-lg px-3 py-2 text-xs flex items-center gap-2 border bg-emerald-500/10 border-emerald-500/30 text-[var(--sv-ok)]">
+            <div className="rounded-lg px-3 py-2 text-xs flex items-center gap-2 sv-banner sv-banner-ok">
               <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
               <span>
                 Hoàn tất: đã thêm mới <strong>{result.addedCount}</strong> kênh

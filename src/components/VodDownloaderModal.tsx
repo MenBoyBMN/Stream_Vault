@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   CheckCircle2,
   Download,
@@ -32,6 +32,12 @@ export function VodDownloaderModal({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!open) {
+      setError(null);
+    }
+  }, [open]);
+
   const safeClose = () => {
     if (!busy) onClose();
   };
@@ -40,11 +46,11 @@ export function VodDownloaderModal({
 
   if (!open) return null;
 
-  const handleRetryUrl = async (url: string) => {
+  const handleRetryUrl = async (url: string, cap?: ResolutionCap) => {
     setBusy(true);
     setError(null);
     try {
-      await api.enqueueVodDownloads([url], resolution);
+      await api.enqueueVodDownloads([url], cap ?? resolution);
       const latest = await api.listVodDownloadQueue();
       onQueueUpdated(latest);
     } catch (err) {
@@ -92,7 +98,7 @@ export function VodDownloaderModal({
   return (
     <div
       onClick={safeClose}
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 sv-backdrop-in"
+      className="fixed inset-0 z-50 bg-[var(--sv-overlay)] flex items-center justify-center p-4 sv-backdrop-in"
     >
       <div
         onClick={(e) => e.stopPropagation()}
@@ -129,7 +135,7 @@ export function VodDownloaderModal({
               value={urlText}
               onChange={(e) => setUrlText(e.target.value)}
               placeholder={"https://www.youtube.com/watch?v=...\nhttps://www.twitch.tv/videos/..."}
-              className="w-full rounded-xl bg-[var(--sv-bg-well)] border border-[var(--sv-border)] p-3 text-xs font-mono text-[var(--sv-ink)] focus:outline-none focus:border-teal-500/50"
+              className="w-full rounded-xl sv-input p-3 text-xs font-mono"
             />
           </div>
 
@@ -165,7 +171,7 @@ export function VodDownloaderModal({
           </div>
 
           {error && (
-            <div className="rounded-xl bg-rose-500/12 border border-rose-500/30 px-3 py-2 text-xs text-[var(--sv-rec)]">
+            <div className="rounded-xl sv-banner sv-banner-rec px-3 py-2 text-xs">
               {error}
             </div>
           )}
@@ -226,8 +232,8 @@ export function VodDownloaderModal({
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => void handleRetryUrl(job.url)}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-line)] text-[10px] text-[var(--sv-accent)] shrink-0 cursor-pointer disabled:opacity-45"
+                          onClick={() => void handleRetryUrl(job.url, job.resolutionCap)}
+                          className="sv-btn px-2 py-0.5 text-[10px] shrink-0"
                         >
                           <RotateCcw className="w-2.5 h-2.5" />
                           <span>Tải lại</span>
@@ -284,8 +290,8 @@ export function VodDownloaderModal({
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => void handleRetryUrl(job.url)}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-line)] text-[10px] text-[var(--sv-accent)] shrink-0 cursor-pointer disabled:opacity-45"
+                          onClick={() => void handleRetryUrl(job.url, job.resolutionCap)}
+                          className="sv-btn px-2 py-0.5 text-[10px] shrink-0"
                         >
                           <RotateCcw className="w-2.5 h-2.5" />
                           <span>Thử lại</span>

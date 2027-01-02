@@ -469,6 +469,8 @@ fn build_fast_status_client(proxy_url: Option<&str>, force_ipv4: bool) -> Option
             }
         };
         builder = builder.proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
     }
     let client = builder.build().ok()?;
     if let Ok(mut guard) = cache.lock() {
@@ -2280,6 +2282,10 @@ pub fn build_ytdlp_common_network_args(
     if let Some(proxy) = effective_proxy.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--proxy".to_string());
         args.push(proxy.to_string());
+    } else {
+        // Prevent yt-dlp from implicitly picking up OS/env proxy when direct mode is selected.
+        args.push("--proxy".to_string());
+        args.push(String::new());
     }
 
     (args, used_browser_cookies)
@@ -2564,24 +2570,30 @@ async fn probe_via_ytdlp(
             ProbeResult::Error(msg)
         }
         Err(YtdlpAttemptError::Stderr(mut stderr)) => {
-            // Fallback once without `--js-runtimes` on older yt-dlp builds
-            if is_js_runtimes_unsupported_error(&stderr)
-                && args.iter().any(|a| a == "--js-runtimes")
-            {
-                let mut no_js_args: Vec<String> = Vec::with_capacity(args.len());
+            // Keep stripped flags across sequential retries so fallbacks stay cumulative.
+            let mut current_args = args.clone();
+            let strip_flag_with_value = |input: &[String], flag: &str| -> Vec<String> {
+                let mut out: Vec<String> = Vec::with_capacity(input.len());
                 let mut skip_next = false;
-                for a in &args {
+                for a in input {
                     if skip_next {
                         skip_next = false;
                         continue;
                     }
-                    if a == "--js-runtimes" {
+                    if a == flag {
                         skip_next = true;
                         continue;
                     }
-                    no_js_args.push(a.clone());
+                    out.push(a.clone());
                 }
-                match execute_ytdlp_probe(ytdlp_path, &no_js_args).await {
+                out
+            };
+            // Fallback once without `--js-runtimes` on older yt-dlp builds
+            if is_js_runtimes_unsupported_error(&stderr)
+                && current_args.iter().any(|a| a == "--js-runtimes")
+            {
+                current_args = strip_flag_with_value(&current_args, "--js-runtimes");
+                match execute_ytdlp_probe(ytdlp_path, &current_args).await {
                     Ok(json_val) => {
                         return json_to_probe_result(&json_val, channel.platform, max_height);
                     }
@@ -2595,26 +2607,14 @@ async fn probe_via_ytdlp(
             }
             // Fallback once without `--impersonate chrome` when yt-dlp build lacks `curl_cffi`
             if is_impersonate_unavailable_error(&stderr)
-                && args.iter().any(|a| a == "--impersonate")
+                && current_args.iter().any(|a| a == "--impersonate")
             {
                 crate::logger::warn(&format!(
                     "yt-dlp lacks curl_cffi impersonate support; retrying [{}] without --impersonate",
                     channel.display_name
                 ));
-                let mut no_imp_args: Vec<String> = Vec::with_capacity(args.len());
-                let mut skip_next = false;
-                for a in &args {
-                    if skip_next {
-                        skip_next = false;
-                        continue;
-                    }
-                    if a == "--impersonate" {
-                        skip_next = true;
-                        continue;
-                    }
-                    no_imp_args.push(a.clone());
-                }
-                match execute_ytdlp_probe(ytdlp_path, &no_imp_args).await {
+                current_args = strip_flag_with_value(&current_args, "--impersonate");
+                match execute_ytdlp_probe(ytdlp_path, &current_args).await {
                     Ok(json_val) => {
                         return json_to_probe_result(&json_val, channel.platform, max_height);
                     }
@@ -2627,14 +2627,7 @@ async fn probe_via_ytdlp(
                 }
             }
             if used_browser_cookies && is_browser_cookie_db_error(&stderr) {
-                let (retry_args, _) = build_ytdlp_probe_args(
-                    channel,
-                    max_height,
-                    effective_platform_cfg,
-                    effective_proxy,
-                    force_ipv4,
-                    false,
-                );
+                let retry_args = strip_flag_with_value(&current_args, "--cookies-from-browser");
                 let retry_cmd_preview = crate::activity_log::format_command_preview(&ytdlp_str, &retry_args);
                 return match execute_ytdlp_probe(ytdlp_path, &retry_args).await {
                     Ok(json_val) => {
@@ -2746,7 +2739,10 @@ pub(crate) fn parse_streamlink_cookies_from_netscape(
             continue;
         }
         // Preserve Netscape `#HttpOnly_` cookies (cf_clearance, sessionid, auth_token).
-        let t = if raw.len() >= 10 && raw[..10].eq_ignore_ascii_case("#HttpOnly_") {
+        let t = if raw
+            .get(..10)
+            .is_some_and(|p| p.eq_ignore_ascii_case("#HttpOnly_"))
+        {
             raw[10..].trim()
         } else if raw.starts_with('#') {
             continue;
@@ -3383,14 +3379,15 @@ async fn probe_cam4_native(
             .await
         {
             if pl_resp.status().is_success() {
+                let final_pl_url = pl_resp.url().to_string();
                 if let Ok(body) = pl_resp.text().await {
                     if body.contains("#EXTM3U") {
                         if let Some((variant_url, h)) =
-                            parse_hls_master_variant(playlist_url, &body, max_height)
+                            parse_hls_master_variant(&final_pl_url, &body, max_height)
                         {
                             chosen = Some((variant_url, h));
                         } else {
-                            chosen = Some((playlist_url.clone(), None));
+                            chosen = Some((final_pl_url, None));
                         }
                         break;
                     }
@@ -3524,6 +3521,15 @@ async fn probe_bigo_native(
         .header("Accept", "application/json")
         .form(&[("siteId", site_id.as_str()), ("verify", "")]);
 
+    let has_cookies_path = platform_cfg
+        .and_then(|c| c.cookies_path.as_deref())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let has_browser_cookies = platform_cfg
+        .and_then(|c| c.cookies_from_browser.as_deref())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
     if let Some(path_str) = platform_cfg
         .and_then(|c| c.cookies_path.as_deref())
         .map(str::trim)
@@ -3554,7 +3560,14 @@ async fn probe_bigo_native(
     }
     let text = resp.text().await.ok()?;
     let json: Value = serde_json::from_str(&text).ok()?;
-    parse_bigo_studio_info_json(&json)
+    let parsed = parse_bigo_studio_info_json(&json)?;
+    if matches!(parsed, ProbeResult::LoginRequired(_))
+        && !has_cookies_path
+        && has_browser_cookies
+    {
+        return None;
+    }
+    Some(parsed)
 }
 
 #[derive(Debug, Clone)]
@@ -3933,6 +3946,8 @@ fn build_facebook_http_client(proxy_url: Option<&str>, force_ipv4: bool) -> Opti
             }
         };
         builder = builder.proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
     }
     let client = builder.build().ok()?;
     if let Ok(mut guard) = cache.lock() {
@@ -4044,6 +4059,12 @@ async fn probe_facebook_native(
     let html = String::from_utf8_lossy(&buf);
 
     let parsed = parse_facebook_live_html(&html, &channel.url, max_height)?;
+    if matches!(parsed, ProbeResult::LoginRequired(_))
+        && !has_cookies_path
+        && has_browser_cookies
+    {
+        return None;
+    }
     if let ProbeResult::Live(ref stream) = parsed {
         let dur_ms = started_inst.elapsed().as_millis() as i64;
         crate::activity_log::record(
@@ -5226,5 +5247,17 @@ mod tests {
             ),
             Some(ProbeResult::Offline)
         ));
+    }
+
+    #[test]
+    fn parse_streamlink_cookies_handles_multibyte_utf8_comments_without_panic() {
+        let content = "# Đăng nhập kênh Việt\n#HttpOnly_example.com\tTRUE\t/\tTRUE\t9999999999\tsid\tabc123\n";
+        let (pairs, _) = parse_streamlink_cookies_from_netscape(
+            content,
+            "https://example.com/live",
+            Platform::Generic,
+            0,
+        );
+        assert_eq!(pairs, vec![("sid".to_string(), "abc123".to_string())]);
     }
 }

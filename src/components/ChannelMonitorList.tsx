@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { Check, FolderPlus, X } from "lucide-react";
+import { useEscapeKey } from "../hooks/useEscapeKey";
 import {
   assignChannelToGroup,
   createChannelGroup,
@@ -54,6 +55,7 @@ export function ChannelMonitorList({
   const [draggingGroupId, setDraggingGroupId] = useState<string | null>(null);
   const [isUngroupDropOver, setIsUngroupDropOver] = useState(false);
   const createInputRef = useRef<HTMLInputElement | null>(null);
+  useEscapeKey(creatingGroup, onCloseCreateGroup);
 
   useEffect(() => {
     if (creatingGroup) {
@@ -153,7 +155,7 @@ export function ChannelMonitorList({
     <div className="space-y-3">
       {/* Inline Create Group Row */}
       {creatingGroup && (
-        <div className="rounded-[12px] sv-card border-[var(--sv-accent-line)] px-3 py-2 flex items-center gap-2 flex-wrap">
+        <div className="rounded-[12px] sv-card px-3 py-2 flex items-center gap-2 flex-wrap">
           <FolderPlus className="w-4 h-4 text-[var(--sv-accent)] shrink-0" />
           <input
             ref={createInputRef}
@@ -290,7 +292,7 @@ export function ChannelMonitorList({
                 <div
                   className={`rounded-[12px] border border-dashed px-3.5 py-2.5 text-center text-xs transition-colors ${
                     isUngroupDropOver
-                      ? "border-[var(--sv-pend-line)] bg-[var(--sv-pend-soft)] text-[var(--sv-pend)]"
+                      ? "border-[var(--sv-border-strong)] bg-[var(--sv-glass-pill)] text-[var(--sv-ink)]"
                       : "border-[var(--sv-border-strong)] sv-well text-[var(--sv-ink-3)]"
                   }`}
                 >

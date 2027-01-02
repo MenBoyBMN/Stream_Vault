@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import Hls from "hls.js";
+import { useEscapeKey } from "../hooks/useEscapeKey";
 import {
   Bookmark,
   Grid2x2,
@@ -85,10 +86,27 @@ export function MultiViewModal({
     };
   }, []);
 
+  useEscapeKey(open, onClose);
+
+  useEffect(() => {
+    if (!open) {
+      setUnmutedId(null);
+      setFocusedId(null);
+      setPage(0);
+    }
+  }, [open]);
+
+  const visibleIdsKey = visibleChannels.map((c) => c.id).join(",");
+  useEffect(() => {
+    if (!open) return;
+    const visibleSet = new Set(visibleIdsKey ? visibleIdsKey.split(",") : []);
+    setFocusedId((prev) => (prev && !visibleSet.has(prev) ? null : prev));
+    setUnmutedId((prev) => (prev && !visibleSet.has(prev) ? null : prev));
+  }, [open, visibleIdsKey]);
+
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
       if (
         (e.key === "b" || e.key === "B") &&
         focusedId &&
@@ -103,7 +121,44 @@ export function MultiViewModal({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, focusedId, onClose]);
+  }, [open, focusedId]);
+
+  const handleTileFocus = useCallback((id: string) => setFocusedId(id), []);
+  const handleTileToggleMute = useCallback(
+    (id: string) => setUnmutedId((curr) => (curr === id ? null : id)),
+    []
+  );
+  const handleTileBookmark = useCallback(async (id: string, name: string) => {
+    try {
+      const bm = await api.addLiveBookmark(id);
+      showToast(`Đã đánh dấu ${name}: ${bm.label}`);
+    } catch (err) {
+      showToast(formatError(err));
+    }
+  }, []);
+  const handleTileInstantReplay = useCallback(
+    async (id: string, name: string, secs: number) => {
+      if (replayBusyRef.current.has(id)) return;
+      replayBusyRef.current.add(id);
+      try {
+        showToast(`Đang cắt nóng ${secs}s cho ${name}...`);
+        const rec = await api.createInstantReplayClip(id, secs);
+        showToast(`Đã lưu clip: ${rec.fileName}`);
+      } catch (err) {
+        showToast(formatError(err));
+      } finally {
+        replayBusyRef.current.delete(id);
+      }
+    },
+    []
+  );
+  const handleTileExpand = useCallback(
+    (id: string) => {
+      onClose();
+      onOpenSingle(id);
+    },
+    [onClose, onOpenSingle]
+  );
 
   if (!open) return null;
 
@@ -121,7 +176,7 @@ export function MultiViewModal({
       role="dialog"
       aria-modal="true"
       aria-label="Live Multi-View"
-      className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex flex-col p-4 gap-3"
+      className="fixed inset-0 z-50 bg-black/92 flex flex-col p-4 gap-3 sv-backdrop-in"
     >
       <div className="flex items-center justify-between gap-3 flex-wrap shrink-0">
         <div className="flex items-center gap-3 flex-wrap">
@@ -167,7 +222,7 @@ export function MultiViewModal({
                   onClick={() => setLayout(opt.id)}
                   className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs cursor-pointer ${
                     layout === opt.id
-                      ? "bg-teal-500/30 text-white"
+                      ? "bg-white/18 text-white font-semibold"
                       : "text-zinc-300 hover:text-white"
                   }`}
                 >
@@ -178,7 +233,7 @@ export function MultiViewModal({
             })}
           </div>
           {toast && (
-            <span className="px-2.5 py-1 rounded-full bg-amber-500/20 border border-amber-400/35 text-xs text-amber-200">
+            <span className="px-2.5 py-1 rounded-full bg-white/10 border border-white/20 text-xs text-white/90">
               {toast}
             </span>
           )}
@@ -208,36 +263,12 @@ export function MultiViewModal({
               muted={unmutedId !== ch.id}
               focused={focusedId === ch.id}
               spotlight={layout === "1+3" && idx === 0}
-              onFocus={() => setFocusedId(ch.id)}
-              onToggleMute={() =>
-                setUnmutedId((curr) => (curr === ch.id ? null : ch.id))
-              }
-              onBookmark={async () => {
-                try {
-                  const bm = await api.addLiveBookmark(ch.id);
-                  showToast(`Đã đánh dấu ${ch.displayName}: ${bm.label}`);
-                } catch (err) {
-                  showToast(formatError(err));
-                }
-              }}
-              onInstantReplay={async (secs) => {
-                if (replayBusyRef.current.has(ch.id)) return;
-                replayBusyRef.current.add(ch.id);
-                try {
-                  showToast(`Đang cắt nóng ${secs}s cho ${ch.displayName}...`);
-                  const rec = await api.createInstantReplayClip(ch.id, secs);
-                  showToast(`Đã lưu clip: ${rec.fileName}`);
-                } catch (err) {
-                  showToast(formatError(err));
-                } finally {
-                  replayBusyRef.current.delete(ch.id);
-                }
-              }}
-              onExpand={() => {
-                onClose();
-                onOpenSingle(ch.id);
-              }}
-              onStop={() => onStopChannel(ch.id)}
+              onFocus={handleTileFocus}
+              onToggleMute={handleTileToggleMute}
+              onBookmark={handleTileBookmark}
+              onInstantReplay={handleTileInstantReplay}
+              onExpand={handleTileExpand}
+              onStop={onStopChannel}
             />
           ))}
         </div>
@@ -252,15 +283,15 @@ interface MultiViewTileProps {
   muted: boolean;
   focused: boolean;
   spotlight: boolean;
-  onFocus: () => void;
-  onToggleMute: () => void;
-  onBookmark: () => void;
-  onInstantReplay: (secs: number) => void;
-  onExpand: () => void;
-  onStop: () => void;
+  onFocus: (id: string) => void;
+  onToggleMute: (id: string) => void;
+  onBookmark: (id: string, name: string) => void;
+  onInstantReplay: (id: string, name: string, secs: number) => void;
+  onExpand: (id: string) => void;
+  onStop: (id: string) => void;
 }
 
-function MultiViewTile({
+const MultiViewTile = memo(function MultiViewTile({
   channel,
   previewPort,
   muted,
@@ -274,10 +305,13 @@ function MultiViewTile({
   onStop,
 }: MultiViewTileProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [tileError, setTileError] = useState(false);
+  const [reloadSeq, setReloadSeq] = useState(0);
 
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !channel.activeSessionId || !previewPort) return;
+    setTileError(false);
     const src = `http://127.0.0.1:${previewPort}/live/${encodeURIComponent(
       channel.activeSessionId
     )}/index.m3u8`;
@@ -313,6 +347,7 @@ function MultiViewTile({
         } else {
           hls.destroy();
           hls = null;
+          setTileError(true);
         }
       });
     } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
@@ -329,7 +364,7 @@ function MultiViewTile({
       video.removeAttribute("src");
       video.load();
     };
-  }, [channel.activeSessionId, previewPort]);
+  }, [channel.activeSessionId, previewPort, reloadSeq]);
 
   useEffect(() => {
     if (videoRef.current) videoRef.current.muted = muted;
@@ -337,7 +372,7 @@ function MultiViewTile({
 
   return (
     <div
-      onClick={onFocus}
+      onClick={() => onFocus(channel.id)}
       className={`relative rounded-xl overflow-hidden bg-black border transition-colors min-h-0 aspect-video md:aspect-auto md:h-full ${
         spotlight ? "md:col-span-2 md:row-span-3" : ""
       } ${focused ? "border-teal-400" : "border-white/15"}`}
@@ -349,11 +384,26 @@ function MultiViewTile({
         autoPlay
         className="absolute inset-0 w-full h-full object-contain bg-black"
       />
+      {tileError && (
+        <div className="z-[5] absolute inset-0 bg-black/75 flex flex-col items-center justify-center gap-2 p-2 text-center">
+          <span className="text-[11px] text-rose-300">Mất tín hiệu xem trước</span>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setReloadSeq((n) => n + 1);
+            }}
+            className="sv-btn h-[26px] px-2.5 text-[11px]"
+          >
+            Thử lại
+          </button>
+        </div>
+      )}
       <div className="z-10 absolute inset-x-0 top-0 px-2.5 py-1.5 bg-gradient-to-b from-black/80 to-transparent flex items-center justify-between gap-2">
         <span className="text-xs font-medium text-white truncate">
           {channel.displayName}
         </span>
-        <span className="px-1.5 py-0.5 rounded bg-rose-500/80 text-[10px] font-semibold text-white">
+        <span className="px-1.5 py-0.5 rounded bg-[var(--sv-rec)] text-[10px] font-semibold text-white">
           REC
         </span>
       </div>
@@ -363,7 +413,7 @@ function MultiViewTile({
             type="button"
             onClick={(e) => {
               e.stopPropagation();
-              onToggleMute();
+              onToggleMute(channel.id);
             }}
             aria-label={muted ? "Bật tiếng" : "Tắt tiếng"}
             className="p-1.5 rounded-lg bg-black/60 hover:bg-white/20 text-white cursor-pointer"
@@ -378,10 +428,10 @@ function MultiViewTile({
             type="button"
             onClick={(e) => {
               e.stopPropagation();
-              onBookmark();
+              onBookmark(channel.id, channel.displayName);
             }}
             title="Đánh dấu highlight (B)"
-            className="p-1.5 rounded-lg bg-black/60 hover:bg-amber-500/30 text-amber-300 cursor-pointer"
+            className="p-1.5 rounded-lg bg-black/65 hover:bg-black/85 text-amber-300 cursor-pointer"
           >
             <Bookmark className="w-3.5 h-3.5" />
           </button>
@@ -389,10 +439,10 @@ function MultiViewTile({
             type="button"
             onClick={(e) => {
               e.stopPropagation();
-              onInstantReplay(30);
+              onInstantReplay(channel.id, channel.displayName, 30);
             }}
             title="Cắt nóng 30 giây vừa qua"
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-black/60 hover:bg-teal-500/30 text-[10px] font-medium text-teal-200 cursor-pointer"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-black/65 hover:bg-black/85 text-[10px] font-medium text-white cursor-pointer"
           >
             <Scissors className="w-3 h-3" />
             <span>30s</span>
@@ -401,10 +451,10 @@ function MultiViewTile({
             type="button"
             onClick={(e) => {
               e.stopPropagation();
-              onInstantReplay(60);
+              onInstantReplay(channel.id, channel.displayName, 60);
             }}
             title="Cắt nóng 60 giây vừa qua"
-            className="px-1.5 py-1 rounded-lg bg-black/60 hover:bg-teal-500/30 text-[10px] font-medium text-teal-200 cursor-pointer"
+            className="px-1.5 py-1 rounded-lg bg-black/65 hover:bg-black/85 text-[10px] font-medium text-white cursor-pointer"
           >
             60s
           </button>
@@ -414,7 +464,7 @@ function MultiViewTile({
             type="button"
             onClick={(e) => {
               e.stopPropagation();
-              onExpand();
+              onExpand(channel.id);
             }}
             title="Phóng to"
             className="p-1.5 rounded-lg bg-black/60 hover:bg-white/20 text-white cursor-pointer"
@@ -425,10 +475,10 @@ function MultiViewTile({
             type="button"
             onClick={(e) => {
               e.stopPropagation();
-              onStop();
+              onStop(channel.id);
             }}
             title="Dừng ghi"
-            className="p-1.5 rounded-lg bg-rose-600/70 hover:bg-rose-500 text-white cursor-pointer"
+            className="p-1.5 rounded-lg bg-[var(--sv-rec)] hover:opacity-90 text-white cursor-pointer"
           >
             <Square className="w-3.5 h-3.5" />
           </button>
@@ -436,4 +486,4 @@ function MultiViewTile({
       </div>
     </div>
   );
-}
+});

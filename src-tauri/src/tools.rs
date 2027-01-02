@@ -306,7 +306,12 @@ struct VerifiedToolCache {
     ffmpeg: Option<(String, PathBuf, PathBuf)>,
     ytdlp: Option<(String, PathBuf, PathBuf)>,
     streamlink: Option<(String, PathBuf, PathBuf)>,
+    ffmpeg_missing: Option<(String, PathBuf, std::time::Instant)>,
+    ytdlp_missing: Option<(String, PathBuf, std::time::Instant)>,
+    streamlink_missing: Option<(String, PathBuf, std::time::Instant)>,
 }
+
+const TOOL_NEGATIVE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 static VERIFIED_TOOL_CACHE: OnceLock<RwLock<VerifiedToolCache>> = OnceLock::new();
 
@@ -741,13 +746,18 @@ pub fn resolve_ffmpeg_path(settings: &AppSettings, app_data_dir: &Path) -> Optio
                 return Some(p.clone());
             }
         }
+        if let Some((ref k, ref cached_app_dir, ts)) = guard.ffmpeg_missing {
+            if *k == ov_key && cached_app_dir == app_data_dir && ts.elapsed() < TOOL_NEGATIVE_CACHE_TTL {
+                return None;
+            }
+        }
     }
     #[cfg(windows)]
     let exe_names = ["ffmpeg.exe"];
     #[cfg(not(windows))]
     let exe_names = ["ffmpeg", "ffmpeg.exe"];
 
-    collect_tool_candidates(
+    let found = collect_tool_candidates(
         settings.ffmpeg_path_override.as_deref(),
         app_data_dir,
         "ffmpeg.exe",
@@ -757,7 +767,13 @@ pub fn resolve_ffmpeg_path(settings: &AppSettings, app_data_dir: &Path) -> Optio
         &[],
     )
     .into_iter()
-    .next()
+    .next();
+    if found.is_none() {
+        if let Ok(mut guard) = verified_tool_cache().write() {
+            guard.ffmpeg_missing = Some((ov_key, app_data_dir.to_path_buf(), std::time::Instant::now()));
+        }
+    }
+    found
 }
 
 pub fn resolve_ytdlp_path(settings: &AppSettings, app_data_dir: &Path) -> Option<PathBuf> {
@@ -777,6 +793,11 @@ pub fn resolve_ytdlp_path(settings: &AppSettings, app_data_dir: &Path) -> Option
                 return Some(p.clone());
             }
         }
+        if let Some((ref k, ref cached_app_dir, ts)) = guard.ytdlp_missing {
+            if *k == ov_key && cached_app_dir == app_data_dir && ts.elapsed() < TOOL_NEGATIVE_CACHE_TTL {
+                return None;
+            }
+        }
     }
     let mut sibling_dirs = Vec::new();
     if let Some(ref fov) = settings.ffmpeg_path_override {
@@ -789,7 +810,7 @@ pub fn resolve_ytdlp_path(settings: &AppSettings, app_data_dir: &Path) -> Option
     #[cfg(not(windows))]
     let exe_names = ["yt-dlp", "yt-dlp.exe"];
 
-    collect_tool_candidates(
+    let found = collect_tool_candidates(
         settings.ytdlp_path_override.as_deref(),
         app_data_dir,
         "yt-dlp.exe",
@@ -799,7 +820,13 @@ pub fn resolve_ytdlp_path(settings: &AppSettings, app_data_dir: &Path) -> Option
         &sibling_dirs,
     )
     .into_iter()
-    .next()
+    .next();
+    if found.is_none() {
+        if let Ok(mut guard) = verified_tool_cache().write() {
+            guard.ytdlp_missing = Some((ov_key, app_data_dir.to_path_buf(), std::time::Instant::now()));
+        }
+    }
+    found
 }
 
 pub fn resolve_streamlink_path(settings: &AppSettings, app_data_dir: &Path) -> Option<PathBuf> {
@@ -819,13 +846,18 @@ pub fn resolve_streamlink_path(settings: &AppSettings, app_data_dir: &Path) -> O
                 return Some(p.clone());
             }
         }
+        if let Some((ref k, ref cached_app_dir, ts)) = guard.streamlink_missing {
+            if *k == ov_key && cached_app_dir == app_data_dir && ts.elapsed() < TOOL_NEGATIVE_CACHE_TTL {
+                return None;
+            }
+        }
     }
     #[cfg(windows)]
     let exe_names = ["streamlink.exe"];
     #[cfg(not(windows))]
     let exe_names = ["streamlink", "streamlink.exe"];
 
-    collect_tool_candidates(
+    let found = collect_tool_candidates(
         settings.streamlink_path_override.as_deref(),
         app_data_dir,
         "streamlink.exe",
@@ -835,7 +867,13 @@ pub fn resolve_streamlink_path(settings: &AppSettings, app_data_dir: &Path) -> O
         &[],
     )
     .into_iter()
-    .next()
+    .next();
+    if found.is_none() {
+        if let Ok(mut guard) = verified_tool_cache().write() {
+            guard.streamlink_missing = Some((ov_key, app_data_dir.to_path_buf(), std::time::Instant::now()));
+        }
+    }
+    found
 }
 
 pub fn resolve_ffprobe_path_from_ffmpeg(ffmpeg_path: &Path) -> Option<PathBuf> {
@@ -1452,6 +1490,8 @@ fn build_tool_http_client_with_redirect(
         let proxy = reqwest::Proxy::all(p)
             .map_err(|e| format!("Cấu hình Proxy không hợp lệ: {}", e))?;
         builder = builder.proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
     }
     builder
         .build()
@@ -1620,6 +1660,8 @@ fn build_tool_http_client(
         let proxy = reqwest::Proxy::all(p)
             .map_err(|e| format!("Cấu hình Proxy không hợp lệ: {}", e))?;
         builder = builder.proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
     }
     builder
         .build()
@@ -1658,10 +1700,13 @@ fn invalidate_verified_tool_cache(clear_ffmpeg: bool, clear_ytdlp: bool) {
     if let Ok(mut guard) = verified_tool_cache().write() {
         if clear_ffmpeg {
             guard.ffmpeg = None;
+            guard.ffmpeg_missing = None;
         }
         if clear_ytdlp {
             guard.ytdlp = None;
+            guard.ytdlp_missing = None;
         }
+        guard.streamlink_missing = None;
     }
 }
 
@@ -2252,6 +2297,8 @@ pub async fn diagnose_adult_network(settings: &AppSettings) -> NetworkDiagnostic
                     let p = reqwest::Proxy::all(p_str)
                         .map_err(|e| format!("Lỗi Proxy '{}': {}", p_str, e))?;
                     builder = builder.proxy(p);
+                } else {
+                    builder = builder.no_proxy();
                 }
 
                 builder

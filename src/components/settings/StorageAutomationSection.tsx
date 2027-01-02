@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { FolderTree, Scissors, ShieldCheck, Trash2 } from "lucide-react";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { api } from "../../lib/api";
@@ -39,12 +39,16 @@ const SPLIT_MB_PRESETS = [
 
 interface StorageAutomationSectionProps {
   draft: AppSettings;
+  savedSettings?: AppSettings;
   onUpdateDraft: (updater: (prev: AppSettings) => AppSettings) => void;
+  onFlushSave?: () => Promise<void>;
 }
 
 export function StorageAutomationSection({
   draft,
+  savedSettings,
   onUpdateDraft,
+  onFlushSave,
 }: StorageAutomationSectionProps) {
   const preset: FolderLayoutPreset =
     draft.folderLayoutPreset ?? "platformChannel";
@@ -94,28 +98,24 @@ export function StorageAutomationSection({
     }
   };
 
-  const pruneMountRef = useRef(true);
+  // Re-fetch prune preview from persisted backend settings so it is never one edit behind debounce.
   useEffect(() => {
-    if (pruneMountRef.current) {
-      pruneMountRef.current = false;
-      void refreshPrunePreview();
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      void refreshPrunePreview();
-    }, 250);
-    return () => window.clearTimeout(timer);
+    void refreshPrunePreview();
   }, [
-    draft.maxFolderSizeGb,
-    pruneEnabled,
-    pruneTargetPct,
-    pruneAgeDays,
+    savedSettings?.maxFolderSizeGb,
+    savedSettings?.autoPruneEnabled,
+    savedSettings?.autoPruneTargetPercent,
+    savedSettings?.autoPruneMaxAgeDays,
+    savedSettings?.saveDir,
   ]);
 
   const handleRunPruneNow = async () => {
     setRunningPrune(true);
     setPruneNotice(null);
     try {
+      if (onFlushSave) {
+        await onFlushSave();
+      }
       const res = await api.runAutoPruneNow();
       if (res.deletedCount > 0) {
         setPruneNotice({
@@ -293,7 +293,7 @@ export function StorageAutomationSection({
                       }
                       className={`px-2 py-0.5 rounded-md text-[10.5px] border transition-colors cursor-pointer ${
                         splitMins === p.value
-                          ? "bg-[var(--sv-accent-soft)] border-[var(--sv-accent-line)] text-[var(--sv-accent)]"
+                          ? "sv-chip-selected"
                           : "sv-well border-transparent text-[var(--sv-ink-3)] hover:text-[var(--sv-ink-2)]"
                       }`}
                     >
@@ -341,7 +341,7 @@ export function StorageAutomationSection({
                       }
                       className={`px-2 py-0.5 rounded-md text-[10.5px] border transition-colors cursor-pointer ${
                         splitMb === p.value
-                          ? "bg-[var(--sv-accent-soft)] border-[var(--sv-accent-line)] text-[var(--sv-accent)]"
+                          ? "sv-chip-selected"
                           : "sv-well border-transparent text-[var(--sv-ink-3)] hover:text-[var(--sv-ink-2)]"
                       }`}
                     >
@@ -503,8 +503,8 @@ export function StorageAutomationSection({
             <div
               className={`rounded-lg px-3 py-2 text-[11px] border ${
                 pruneNotice.type === "ok"
-                  ? "bg-emerald-500/10 border-emerald-500/25 text-[var(--sv-ok)]"
-                  : "bg-rose-500/10 border-rose-500/25 text-[var(--sv-rec)]"
+                  ? "sv-banner sv-banner-ok"
+                  : "sv-banner sv-banner-rec"
               }`}
             >
               {pruneNotice.text}

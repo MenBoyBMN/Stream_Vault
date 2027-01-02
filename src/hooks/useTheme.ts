@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 export type DesignStyle = "glass" | "monochrome" | "anime" | "art";
@@ -12,10 +12,10 @@ export const GLASS_ACCENT_STORAGE_KEY = "streamvault.glassAccent";
 export const GLASS_BACKDROP_STORAGE_KEY = "streamvault.glassBackdrop";
 export const GLASS_OPACITY_STORAGE_KEY = "streamvault.glassOpacity";
 
-export const DEFAULT_GLASS_OPACITY = 65;
-export const GLASS_OPACITY_MIN = 35;
-export const GLASS_OPACITY_MAX = 90;
-export const GLASS_SHELL_OPACITY_OFFSET = 22;
+export const DEFAULT_GLASS_OPACITY = 82;
+export const GLASS_OPACITY_MIN = 50;
+export const GLASS_OPACITY_MAX = 96;
+export const GLASS_SHELL_OPACITY_OFFSET = 14;
 
 export interface GlassAccentPreset {
   id: string;
@@ -25,13 +25,13 @@ export interface GlassAccentPreset {
 }
 
 export const GLASS_ACCENT_PRESETS: GlassAccentPreset[] = [
-  { id: "default", label: "Cobalt", darkHex: "#5294ff", lightHex: "#2563eb" },
-  { id: "teal", label: "Ngọc bích", darkHex: "#2cc2b3", lightHex: "#0d9488" },
-  { id: "emerald", label: "Lục bảo", darkHex: "#34c77b", lightHex: "#16a34a" },
-  { id: "amber", label: "Hổ phách", darkHex: "#eea62b", lightHex: "#d97706" },
-  { id: "rose", label: "Hồng san hô", darkHex: "#f45d7a", lightHex: "#e11d48" },
-  { id: "iris", label: "Tím khói", darkHex: "#8f74ff", lightHex: "#7c3aed" },
-  { id: "slate", label: "Bạc đá", darkHex: "#94a3b8", lightHex: "#475569" },
+  { id: "default", label: "Cobalt", darkHex: "#4c8bf5", lightHex: "#2563eb" },
+  { id: "teal", label: "Ngọc lục lam", darkHex: "#2ba89a", lightHex: "#0f766e" },
+  { id: "emerald", label: "Lục bảo", darkHex: "#36a972", lightHex: "#15803d" },
+  { id: "amber", label: "Hổ phách", darkHex: "#d9982e", lightHex: "#b45309" },
+  { id: "rose", label: "San hô trầm", darkHex: "#e05570", lightHex: "#be123c" },
+  { id: "iris", label: "Tím đá", darkHex: "#8370e8", lightHex: "#6d28d9" },
+  { id: "slate", label: "Bạc xám", darkHex: "#8e99ad", lightHex: "#475569" },
 ];
 
 export interface StylePreviewPalette {
@@ -57,25 +57,25 @@ export const DESIGN_STYLE_OPTIONS: DesignStyleOption[] = [
   {
     id: "glass",
     name: "Liquid Glass",
-    subtitle: "Kính mờ nhiều lớp · Tùy chỉnh màu · Xuyên nền",
+    subtitle: "Kính mờ tinh giản, bề mặt sâu dịu mắt và tùy chỉnh màu nhấn",
     badge: "Mặc định",
     preview: {
       dark: {
-        bg: "#0b0d12",
-        surface: "rgba(30, 34, 44, 0.78)",
-        border: "rgba(255, 255, 255, 0.14)",
-        accent: "#5294ff",
-        ink: "#f5f6fa",
-        shadow: "0 8px 18px -10px rgba(0, 0, 0, 0.65)",
+        bg: "#0c0e13",
+        surface: "#1a1f2b",
+        border: "rgba(255, 255, 255, 0.11)",
+        accent: "#4c8bf5",
+        ink: "#f2f4f8",
+        shadow: "0 8px 18px -12px rgba(0, 0, 0, 0.65)",
         radius: "10px",
       },
       light: {
-        bg: "#e6eaf2",
-        surface: "rgba(255, 255, 255, 0.88)",
-        border: "rgba(20, 28, 46, 0.12)",
+        bg: "#e9edf4",
+        surface: "#ffffff",
+        border: "rgba(18, 24, 38, 0.10)",
         accent: "#2563eb",
-        ink: "#14161b",
-        shadow: "0 6px 14px -8px rgba(15, 23, 42, 0.16)",
+        ink: "#14171f",
+        shadow: "0 6px 14px -10px rgba(15, 23, 42, 0.16)",
         radius: "10px",
       },
     },
@@ -83,49 +83,45 @@ export const DESIGN_STYLE_OPTIONS: DesignStyleOption[] = [
   {
     id: "monochrome",
     name: "Monochrome",
-    subtitle: "Trắng đen Thụy Sĩ · Góc sắc · Đường kẻ tinh giản",
+    subtitle: "Trắng đen kiến trúc Thụy Sĩ, sắc nét và tương phản chuẩn mực",
     badge: "Tối giản",
     preview: {
       dark: {
-        bg: "#0a0a0a",
-        surface: "#151515",
-        border: "rgba(255, 255, 255, 0.28)",
-        accent: "#f5f5f5",
-        ink: "#f5f5f5",
+        bg: "#0b0b0c",
+        surface: "#161619",
+        border: "rgba(255, 255, 255, 0.18)",
+        accent: "#f4f4f5",
+        ink: "#f4f4f5",
         shadow: "none",
-        radius: "2px",
-        dotPattern:
-          "radial-gradient(rgba(255,255,255,0.12) 1px, transparent 1px)",
+        radius: "3px",
       },
       light: {
-        bg: "#f2f2ef",
+        bg: "#f1f0ec",
         surface: "#ffffff",
-        border: "rgba(17, 17, 17, 0.28)",
-        accent: "#111111",
-        ink: "#111111",
+        border: "rgba(20, 20, 22, 0.20)",
+        accent: "#18181b",
+        ink: "#18181b",
         shadow: "none",
-        radius: "2px",
-        dotPattern:
-          "radial-gradient(rgba(17,17,17,0.12) 1px, transparent 1px)",
+        radius: "3px",
       },
     },
   },
   {
     id: "anime",
     name: "Anime",
-    subtitle: "Cel-Manga hiện đại · Viền mực · Bóng lệch xúc giác",
+    subtitle: "Cel-Manga cá tính với viền mực, bóng cứng và nội dung thoáng sạch",
     badge: "Cel-Manga",
     preview: {
       dark: {
         bg: "#07080f",
         surface: "#1b2036",
-        border: "#5d6cb0",
+        border: "#5664a3",
         accent: "#ff3868",
         ink: "#fbfcff",
-        shadow: "3px 3px 0 #03040a, 4.5px 4.5px 0 #ff3868",
+        shadow: "2.5px 2.5px 0 #03040a",
         radius: "6px",
         dotPattern:
-          "radial-gradient(rgba(160,174,255,0.24) 1.2px, transparent 1.2px)",
+          "radial-gradient(rgba(160,174,255,0.20) 1.1px, transparent 1.1px)",
       },
       light: {
         bg: "#f8f4eb",
@@ -133,40 +129,40 @@ export const DESIGN_STYLE_OPTIONS: DesignStyleOption[] = [
         border: "#1a1b26",
         accent: "#ee2b57",
         ink: "#141520",
-        shadow: "3px 3px 0 #1a1b26",
+        shadow: "2.5px 2.5px 0 #1a1b26",
         radius: "6px",
         dotPattern:
-          "radial-gradient(rgba(26,27,38,0.12) 1.2px, transparent 1.2px)",
+          "radial-gradient(rgba(26,27,38,0.12) 1.1px, transparent 1.1px)",
       },
     },
   },
   {
     id: "art",
     name: "Cyberpop Arena",
-    subtitle: "Esports · Cyberpop · Maximalism rực rỡ năng động",
+    subtitle: "Khung Esports năng lượng cao với góc vát cá tính và bố cục dễ đọc",
     badge: "Esports",
     preview: {
       dark: {
         bg: "#090418",
         surface: "#1b123c",
-        border: "#00f0ff",
+        border: "rgba(0, 240, 255, 0.58)",
         accent: "#c8ff00",
         ink: "#fdfbff",
-        shadow: "3px 3px 0 #ff2291, 5px 5px 0 #00f0ff",
+        shadow: "2.5px 2.5px 0 #ff2291",
         radius: "3px 9px 3px 9px",
         dotPattern:
-          "linear-gradient(rgba(0,240,255,0.16) 1px, transparent 1px), linear-gradient(90deg, rgba(255,34,145,0.16) 1px, transparent 1px)",
+          "linear-gradient(rgba(0,240,255,0.10) 1px, transparent 1px), linear-gradient(90deg, rgba(255,34,145,0.10) 1px, transparent 1px)",
       },
       light: {
         bg: "#eae4ff",
         surface: "#ffffff",
-        border: "#160933",
+        border: "#1e0f42",
         accent: "#ff1487",
         ink: "#160933",
-        shadow: "3px 3px 0 #7b2dff, 5px 5px 0 #d8ff29",
+        shadow: "2.5px 2.5px 0 rgba(123, 45, 255, 0.42)",
         radius: "3px 9px 3px 9px",
         dotPattern:
-          "linear-gradient(rgba(123,45,255,0.14) 1px, transparent 1px), linear-gradient(90deg, rgba(255,20,135,0.14) 1px, transparent 1px)",
+          "linear-gradient(rgba(123,45,255,0.10) 1px, transparent 1px), linear-gradient(90deg, rgba(255,20,135,0.10) 1px, transparent 1px)",
       },
     },
   },
@@ -401,6 +397,8 @@ export function readStoredGlassOpacity(): number {
   return DEFAULT_GLASS_OPACITY;
 }
 
+let lastSyncedBackdropKey: string | null = null;
+
 function syncNativeBackdrop(
   enabled: boolean,
   isDark: boolean,
@@ -409,12 +407,28 @@ function syncNativeBackdrop(
   if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
     return;
   }
+  const internals = (
+    window as unknown as {
+      __TAURI_INTERNALS__?: { metadata?: { currentWindow?: { label?: string } } };
+    }
+  ).__TAURI_INTERNALS__;
+  const label = internals?.metadata?.currentWindow?.label;
+  // Only the main window should drive its Win32 DWM backdrop to avoid duplicate IPCs from popups.
+  if (label && label !== "main") {
+    return;
+  }
+  const clamped = clampGlassOpacity(opacity);
+  const key = `${enabled ? 1 : 0}|${isDark ? 1 : 0}|${clamped}`;
+  if (lastSyncedBackdropKey === key) {
+    return;
+  }
+  lastSyncedBackdropKey = key;
   invoke("set_window_backdrop_effect", {
     enabled,
     isDark,
-    opacity: clampGlassOpacity(opacity),
+    opacity: clamped,
   }).catch(() => {
-    // Ignore if unsupported platform or window unavailable
+    lastSyncedBackdropKey = null;
   });
 }
 
@@ -518,6 +532,27 @@ export function initThemeSync(): {
   };
 }
 
+let themeTransitionTimer: number | null = null;
+
+function triggerThemeTransition(): void {
+  if (typeof document === "undefined" || typeof window === "undefined") return;
+  if (
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  ) {
+    return;
+  }
+  const root = document.documentElement;
+  root.classList.add("sv-theme-transition");
+  if (themeTransitionTimer !== null) {
+    window.clearTimeout(themeTransitionTimer);
+  }
+  themeTransitionTimer = window.setTimeout(() => {
+    root.classList.remove("sv-theme-transition");
+    themeTransitionTimer = null;
+  }, 240);
+}
+
 export function useTheme() {
   const [style, setStyleState] = useState<DesignStyle>(() => readStoredStyle());
   const [colorMode, setColorModeState] = useState<ColorModePreference>(() =>
@@ -585,6 +620,7 @@ export function useTheme() {
   }, []);
 
   const setStyle = useCallback((next: DesignStyle) => {
+    triggerThemeTransition();
     setStyleState(next);
     try {
       window.localStorage.setItem(STYLE_STORAGE_KEY, next);
@@ -594,6 +630,7 @@ export function useTheme() {
   }, []);
 
   const setColorMode = useCallback((next: ColorModePreference) => {
+    triggerThemeTransition();
     setColorModeState(next);
     try {
       window.localStorage.setItem(COLOR_MODE_STORAGE_KEY, next);
@@ -644,19 +681,35 @@ export function useTheme() {
     setColorMode(next);
   }, [resolvedMode, setColorMode]);
 
-  return {
-    style,
-    colorMode,
-    resolvedMode,
-    isDark: resolvedMode === "dark",
-    glassAccent,
-    glassBlur,
-    glassOpacity,
-    setStyle,
-    setColorMode,
-    setGlassAccent,
-    setGlassBlur,
-    setGlassOpacity,
-    toggleLightDark,
-  };
+  return useMemo(
+    () => ({
+      style,
+      colorMode,
+      resolvedMode,
+      isDark: resolvedMode === "dark",
+      glassAccent,
+      glassBlur,
+      glassOpacity,
+      setStyle,
+      setColorMode,
+      setGlassAccent,
+      setGlassBlur,
+      setGlassOpacity,
+      toggleLightDark,
+    }),
+    [
+      style,
+      colorMode,
+      resolvedMode,
+      glassAccent,
+      glassBlur,
+      glassOpacity,
+      setStyle,
+      setColorMode,
+      setGlassAccent,
+      setGlassBlur,
+      setGlassOpacity,
+      toggleLightDark,
+    ]
+  );
 }

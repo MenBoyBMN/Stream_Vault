@@ -395,6 +395,51 @@ fn build_http_client(
     builder.build().map_err(|e| e.to_string())
 }
 
+fn get_pooled_no_redirect_http_client(
+    proxy_url: Option<&str>,
+    use_system_proxy: bool,
+    force_ipv4: bool,
+    timeout_secs: u64,
+) -> Result<reqwest::Client, String> {
+    type Pool = std::sync::Mutex<std::collections::HashMap<(Option<String>, bool, bool, u64), reqwest::Client>>;
+    static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
+    let trimmed = proxy_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let key = (trimmed.clone(), use_system_proxy, force_ipv4, timeout_secs);
+    let pool = POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = pool.lock() {
+        if let Some(c) = guard.get(&key) {
+            return Ok(c.clone());
+        }
+    }
+    let mut builder = reqwest::Client::builder()
+        .use_native_tls()
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("StreamVault/1.0")
+        .connect_timeout(std::time::Duration::from_secs(8))
+        .timeout(std::time::Duration::from_secs(timeout_secs));
+    if force_ipv4 && !crate::tools::is_ipv6_proxy_url(proxy_url) {
+        builder = builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    }
+    if let Some(ref p) = trimmed {
+        let proxy = reqwest::Proxy::all(p)
+            .map_err(|e| format!("Proxy thông báo không hợp lệ: {}", e))?;
+        builder = builder.proxy(proxy);
+    } else if !use_system_proxy {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build().map_err(|e| format!("Không tạo được HTTP client cho webhook: {}", e))?;
+    if let Ok(mut guard) = pool.lock() {
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(key, client.clone());
+    }
+    Ok(client)
+}
+
 fn resolve_notification_proxy(settings: &AppSettings) -> Option<String> {
     if let Some(p) = settings
         .global_proxy_url
@@ -593,17 +638,21 @@ async fn send_custom_webhook(
     cfg: &crate::models::CustomWebhookConfig,
     payload: &NotificationPayload,
     priv_res: &ResolvedPrivacy,
+    proxy_url: Option<&str>,
+    use_system_proxy: bool,
+    force_ipv4: bool,
 ) -> Result<(), String> {
     let parsed_url = crate::security::validate_public_http_url_dns(&cfg.url)
         .await
         .map_err(|e| format!("Custom Webhook URL bị từ chối: {}", e))?;
-    // Disable redirects on custom webhooks so a 302 cannot pivot to loopback/LAN with secret headers.
-    let no_redirect_client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("StreamVault/1.0")
-        .build()
-        .map_err(|e| format!("Không tạo được HTTP client cho webhook: {}", e))?;
+    // Disable redirects on custom webhooks so a 302 cannot pivot to loopback/LAN with secret headers,
+    // while honoring proxy, no_proxy, force_ipv4, and native TLS settings.
+    let no_redirect_client = get_pooled_no_redirect_http_client(
+        proxy_url,
+        use_system_proxy,
+        force_ipv4,
+        12,
+    )?;
     let body = json!({
         "event": payload.kind.as_str(),
         "timestamp": Utc::now().to_rfc3339(),
@@ -777,6 +826,9 @@ pub fn dispatch_notification(core: Arc<AppCore>, payload: NotificationPayload) {
                 &settings.notifications.custom_webhook,
                 &payload_for_send,
                 &priv_res,
+                proxy.as_deref(),
+                settings.use_system_proxy,
+                settings.force_ipv4,
             )
             .await
             {
@@ -946,9 +998,17 @@ pub async fn send_test_notification(
             Ok(format!("Đã gửi embed kiểm tra tới Discord{}.", photo_note))
         }
         "customWebhook" => {
-            send_custom_webhook(&client, &notif.custom_webhook, &sample, &priv_res)
-                .await
-                .map_err(|e| redact_notification_error(&e, notif))?;
+            send_custom_webhook(
+                &client,
+                &notif.custom_webhook,
+                &sample,
+                &priv_res,
+                global_proxy,
+                use_system_proxy,
+                force_ipv4,
+            )
+            .await
+            .map_err(|e| redact_notification_error(&e, notif))?;
             Ok("Đã gửi payload JSON kiểm tra tới Custom Webhook.".to_string())
         }
         _ => Err("Kênh thông báo kiểm tra không hợp lệ.".to_string()),
@@ -1071,6 +1131,7 @@ pub fn spawn_telegram_polling_loop(core: Arc<AppCore>, app: AppHandle) {
         let startup_unix_ts = Utc::now().timestamp();
         let mut offset: i64 = 0;
         let mut initial_batch = true;
+        let mut last_token = String::new();
         let mut backoff_secs: u64 = 5;
 
         loop {
@@ -1095,6 +1156,11 @@ pub fn spawn_telegram_polling_loop(core: Arc<AppCore>, app: AppHandle) {
             }
 
             let token = tg.bot_token.trim().to_string();
+            if token != last_token {
+                offset = 0;
+                initial_batch = true;
+                last_token = token.clone();
+            }
             let configured_chat_id = tg.chat_id.trim().to_string();
             let proxy = resolve_notification_proxy(&settings);
             let client = match get_pooled_http_client(

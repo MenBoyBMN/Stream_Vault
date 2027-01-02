@@ -31,13 +31,17 @@ export function ChannelGroupPickerModal({
 
   useEscapeKey(open, onClose);
 
+  const groupId = group?.id ?? null;
   useEffect(() => {
     if (open && group) {
-      setSelectedIds(new Set(group.channelIds));
+      const validIds = new Set(channels.map((c) => c.id));
+      setSelectedIds(new Set(group.channelIds.filter((id) => validIds.has(id))));
       setQuery("");
       setScope("all");
     }
-  }, [open, group]);
+    // Reset only when opening or switching to a different group so live updates don't wipe selections.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, groupId]);
 
   const channelOtherGroupMap = useMemo(() => {
     const map = new Map<string, ChannelGroup>();
@@ -121,14 +125,14 @@ export function ChannelGroupPickerModal({
       title: "Ngoài nhóm (Chưa thuộc nhóm nào)",
       subtitle: "Ưu tiên hiển thị để thêm nhanh",
       items: partitioned.ungrouped,
-      headerClass: "text-[var(--sv-accent)] border-teal-500/25 bg-teal-500/[0.06]",
+      headerClass: "text-[var(--sv-ink-2)] border-[var(--sv-border)] bg-[var(--sv-bg-well)]",
     },
     {
       id: "otherGroup",
       title: "Đang ở nhóm khác",
       subtitle: "Tick để chuyển từ nhóm cũ sang nhóm này",
       items: partitioned.otherGroup,
-      headerClass: "text-[var(--sv-pend)] border-amber-500/25 bg-amber-500/[0.06]",
+      headerClass: "text-[var(--sv-ink-2)] border-[var(--sv-border)] bg-[var(--sv-bg-well)]",
     },
     {
       id: "currentGroup",
@@ -152,7 +156,7 @@ export function ChannelGroupPickerModal({
     <ModalPortal>
       <div
         onClick={onClose}
-        className="fixed inset-0 z-50 bg-[var(--sv-overlay)] backdrop-blur-md flex items-center justify-center p-4 sv-backdrop-in"
+        className="fixed inset-0 z-50 bg-[var(--sv-overlay)] flex items-center justify-center p-4 sv-backdrop-in"
       >
       <div
         role="dialog"
@@ -239,7 +243,7 @@ export function ChannelGroupPickerModal({
                   onClick={() => setScope(tab.id)}
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
                     active
-                      ? "bg-[var(--sv-accent-soft)] border-[var(--sv-accent-line)] text-[var(--sv-accent)]"
+                      ? "sv-chip-selected"
                       : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] text-[var(--sv-ink-3)] hover:text-[var(--sv-ink-2)]"
                   }`}
                 >
@@ -295,7 +299,7 @@ export function ChannelGroupPickerModal({
                       onClick={() => toggleChannel(ch.id)}
                       className={`w-full text-left rounded-lg border px-3 py-2 flex items-center gap-3 transition-colors cursor-pointer ${
                         checked
-                          ? "bg-teal-500/[0.08] border-teal-500/40"
+                          ? "sv-card-selected"
                           : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] hover:border-[var(--sv-border-strong)]"
                       }`}
                     >
@@ -303,7 +307,7 @@ export function ChannelGroupPickerModal({
                         className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 transition-colors ${
                           checked
                             ? "bg-teal-500 border-teal-400 text-zinc-950"
-                            : "bg-[var(--sv-bg-well)] border-white/[0.2]"
+                            : "bg-[var(--sv-bg-well)] border-[var(--sv-border-strong)]"
                         }`}
                       >
                         {checked && <Check className="w-3 h-3 stroke-[3]" />}
@@ -329,7 +333,7 @@ export function ChannelGroupPickerModal({
                             {sMeta.label}
                           </span>
                           {otherGroup && (
-                            <span className="inline-flex items-center gap-1 text-[10px] font-medium px-2 py-px rounded-md bg-amber-500/15 text-[var(--sv-pend)] border border-amber-500/35">
+                            <span className="sv-status-chip text-[10px]">
                               <FolderInput className="w-2.5 h-2.5 shrink-0" />
                               <span>Nhóm khác: {otherGroup.name}</span>
                             </span>

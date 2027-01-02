@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Lock, Loader2 } from "lucide-react";
 import { api } from "../lib/api";
+import { useEscapeKey } from "../hooks/useEscapeKey";
+import { ModalPortal } from "./ui/ModalPortal";
 
 interface PinLockOverlayProps {
   open: boolean;
@@ -13,6 +15,10 @@ export function PinLockOverlay({ open, onUnlocked }: PinLockOverlayProps) {
   const [busy, setBusy] = useState(false);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEscapeKey(open, () => {
+    // Keep lock screen active; swallow Escape before any underlying modal sees it.
+  });
 
   // Reset PIN input and error when overlay opens/closes and block keyboard shortcuts behind it.
   useEffect(() => {
@@ -29,19 +35,23 @@ export function PinLockOverlay({ open, onUnlocked }: PinLockOverlayProps) {
       const root = dialogRef.current;
       if (!root) return;
       if (e.key !== "Tab") {
-        // Allow typing digits / submitting inside the PIN input, but never let keys leak behind the lock screen.
-        const inInput = e.target === inputRef.current;
+        const target = e.target as HTMLElement | null;
+        const inInput = target === inputRef.current;
+        const inDialogButton =
+          target instanceof HTMLButtonElement &&
+          root.contains(target) &&
+          (e.key === "Enter" || e.key === " ");
         if (e.key === "Escape") {
           e.preventDefault();
-          e.stopPropagation();
+          e.stopImmediatePropagation();
           return;
         }
-        if (!inInput) {
-          e.preventDefault();
-          e.stopPropagation();
-        } else {
-          e.stopPropagation();
+        if (inDialogButton || inInput) {
+          e.stopImmediatePropagation();
+          return;
         }
+        e.preventDefault();
+        e.stopImmediatePropagation();
         return;
       }
       const focusables = Array.from(
@@ -82,7 +92,9 @@ export function PinLockOverlay({ open, onUnlocked }: PinLockOverlayProps) {
         setPin("");
         onUnlocked();
       } else {
+        setPin("");
         setError("Mã PIN không chính xác.");
+        inputRef.current?.focus();
       }
     } catch (err) {
       const msg = typeof err === "string" ? err : err instanceof Error ? err.message : "";
@@ -93,18 +105,19 @@ export function PinLockOverlay({ open, onUnlocked }: PinLockOverlayProps) {
   };
 
   return (
-    <div
-      ref={dialogRef}
-      role="dialog"
-      aria-modal="true"
-      aria-label="Ứng dụng đang bị khóa PIN"
-      className="fixed inset-x-0 top-[34px] bottom-0 z-[100] bg-zinc-950/95 backdrop-blur-2xl flex items-center justify-center p-4"
-    >
+    <ModalPortal>
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Ứng dụng đang bị khóa PIN"
+        className="fixed inset-x-0 top-[34px] bottom-0 z-[120] bg-zinc-950/97 flex items-center justify-center p-4"
+      >
       <form
         onSubmit={handleSubmit}
         className="w-full max-w-xs rounded-2xl sv-glass-float border border-[var(--sv-border-strong)] p-6 space-y-4 text-center shadow-2xl"
       >
-        <div className="w-12 h-12 rounded-2xl bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-line)] flex items-center justify-center mx-auto">
+        <div className="w-12 h-12 rounded-2xl sv-icon-box flex items-center justify-center mx-auto">
           <Lock className="w-6 h-6 text-[var(--sv-accent)]" />
         </div>
         <div>
@@ -142,6 +155,7 @@ export function PinLockOverlay({ open, onUnlocked }: PinLockOverlayProps) {
           <span>Mở khóa</span>
         </button>
       </form>
-    </div>
+      </div>
+    </ModalPortal>
   );
 }

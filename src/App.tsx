@@ -74,6 +74,7 @@ import { SettingsView, type SettingsCategory } from "./components/SettingsView";
 import { VideoEditorView } from "./components/VideoEditorView";
 import { UpdateModal } from "./components/UpdateModal";
 import { useAppUpdater } from "./hooks/useAppUpdater";
+import { useEscapeKey } from "./hooks/useEscapeKey";
 import { useTheme } from "./hooks/useTheme";
 import type {
   ActivityLogNavigationTarget,
@@ -229,6 +230,8 @@ export function App() {
   const [multiViewOpen, setMultiViewOpen] = useState(false);
   const [appLocked, setAppLocked] = useState(false);
   const pinInitializedRef = useRef(false);
+  const stateRef = useRef<AppStateSnapshot | null>(null);
+  stateRef.current = state;
 
   const handleRefreshRecordings = useCallback(async () => {
     const list = await api.listRecordings();
@@ -243,6 +246,9 @@ export function App() {
     setAppLocked(true);
   }, []);
 
+  const effectiveLocked =
+    appLocked || (!pinInitializedRef.current && Boolean(state?.settings.appPinEnabled));
+
   useEffect(() => {
     if (!state) return;
     if (!pinInitializedRef.current) {
@@ -252,6 +258,11 @@ export function App() {
       }
     }
   }, [state, lockAppNow]);
+
+  useEffect(() => {
+    if (!state) return;
+    api.setAppLocked(effectiveLocked).catch(() => {});
+  }, [state, effectiveLocked]);
 
   useEffect(() => {
     let active = true;
@@ -281,26 +292,16 @@ export function App() {
         setQuickMergeJob(snap.activeJob);
       })
       .catch(() => {});
-    const unlistenMerge = api.onQuickMergeUpdated((job) => {
-      if (!active) return;
-      setQuickMergeJob(job);
-      if (job?.status === "done") {
-        void handleRefreshRecordings().catch(() => {});
-      }
-    });
     const unlistenMergeQueue = api.onQuickMergeQueueUpdated((snap) => {
       if (!active) return;
       setQuickMergeQueue(snap);
       setQuickMergeJob(snap.activeJob);
-      if (snap.activeJob?.status === "done") {
-        void handleRefreshRecordings().catch(() => {});
-      }
     });
     const unlistenBoss = api.onBossKeyTriggered(({ hidden, lockPin }) => {
-      if (!active || !hidden) return;
+      if (!active) return;
       if (lockPin) {
         lockAppNow();
-      } else {
+      } else if (hidden) {
         setMultiViewOpen(false);
         setPreviewChannelId(null);
         setScreenshotLightboxChannelId(null);
@@ -311,11 +312,10 @@ export function App() {
       active = false;
       unlistenCloud.then((u) => u()).catch(() => {});
       unlistenVod.then((u) => u()).catch(() => {});
-      unlistenMerge.then((u) => u()).catch(() => {});
       unlistenMergeQueue.then((u) => u()).catch(() => {});
       unlistenBoss.then((u) => u()).catch(() => {});
     };
-  }, [handleRefreshRecordings, lockAppNow]);
+  }, [lockAppNow]);
 
   useEffect(() => {
     const mins = state?.settings.pinIdleLockMinutes ?? 0;
@@ -336,12 +336,21 @@ export function App() {
 
   const updateChannelGroups = useCallback(
     (updater: (prev: ChannelGroup[]) => ChannelGroup[]) => {
-      const next = updater(channelGroupsRef.current);
+      const prev = channelGroupsRef.current;
+      const next = updater(prev);
       channelGroupsRef.current = next;
       setChannelGroups(next);
-      api.saveChannelGroups(next).catch((err) => {
-        setBannerError(formatError(err));
-      });
+      api
+        .saveChannelGroups(next)
+        .then((cleaned) => {
+          channelGroupsRef.current = cleaned;
+          setChannelGroups(cleaned);
+        })
+        .catch((err) => {
+          channelGroupsRef.current = prev;
+          setChannelGroups(prev);
+          setBannerError(formatError(err));
+        });
     },
     []
   );
@@ -406,7 +415,54 @@ export function App() {
     const cancelLoad = loadInitialData();
 
     const unlistenStatePromise = api.onStateUpdated((snap) => {
-      if (mounted) setState(snap);
+      if (!mounted) return;
+      setState((prev) => {
+        if (!prev) return snap;
+        // Structural sharing: preserve unchanged Channel object references so React.memo
+        // on ChannelCard avoids re-rendering every idle card on every recording tick.
+        const prevById = new Map(prev.channels.map((c) => [c.id, c]));
+        let channelsChanged = prev.channels.length !== snap.channels.length;
+        const nextChannels = snap.channels.map((incoming, idx) => {
+          const existing = prevById.get(incoming.id);
+          if (existing) {
+            const keys = Object.keys(incoming) as (keyof Channel)[];
+            let same = true;
+            for (const k of keys) {
+              const a = existing[k];
+              const b = incoming[k];
+              if (a !== b) {
+                if (Array.isArray(a) && Array.isArray(b)) {
+                  if (a.length !== b.length || a.some((v, i) => v !== b[i])) {
+                    same = false;
+                    break;
+                  }
+                } else {
+                  same = false;
+                  break;
+                }
+              }
+            }
+            if (same) {
+              if (prev.channels[idx] !== existing) channelsChanged = true;
+              return existing;
+            }
+          }
+          channelsChanged = true;
+          return incoming;
+        });
+        const prevAuth = prev.settings.platformAuthSessions;
+        const nextAuth = snap.settings.platformAuthSessions;
+        const authSame =
+          prevAuth === nextAuth ||
+          (JSON.stringify(prevAuth ?? null) === JSON.stringify(nextAuth ?? null));
+        return {
+          ...snap,
+          channels: channelsChanged ? nextChannels : prev.channels,
+          settings: authSame
+            ? { ...snap.settings, platformAuthSessions: prevAuth }
+            : snap.settings,
+        };
+      });
     });
     const unlistenRecsPromise = api.onRecordingsUpdated((list) => {
       if (mounted) setRecordings(list);
@@ -455,11 +511,22 @@ export function App() {
       setChannelGroups(groups);
     });
     const unlistenActivityLogPromise = api.onActivityLogBatch((batch) => {
-      if (!mounted || activeTabRef.current === "logs") return;
+      if (!mounted) return;
       const errBatch = batch.filter((e) => e.level === "error");
-      if (errBatch.length > 0) {
-        setUnreadLogErrorCount((c) => c + errBatch.length);
+      if (errBatch.length === 0) return;
+      if (activeTabRef.current === "logs") {
+        try {
+          const maxErrId = Math.max(...errBatch.map((e) => e.id));
+          const prevSeen = Number(window.localStorage.getItem("streamvault.lastSeenLogErrorId") || "0");
+          if (maxErrId > prevSeen) {
+            window.localStorage.setItem("streamvault.lastSeenLogErrorId", String(maxErrId));
+          }
+        } catch {
+          // Ignore storage restrictions
+        }
+        return;
       }
+      setUnreadLogErrorCount((c) => c + errBatch.length);
     });
 
     api
@@ -490,20 +557,35 @@ export function App() {
     };
   }, [loadInitialData]);
 
-  const handleSkipUpdateVersion = useCallback(
-    async (version: string) => {
-      if (!state) return;
-      try {
-        await api.updateSettings({
-          ...state.settings,
-          skippedUpdateVersion: version,
-        });
-      } catch (err) {
+  const handleSkipUpdateVersion = useCallback(async (version: string) => {
+    const curr = stateRef.current;
+    if (!curr) return;
+    try {
+      await api.updateSettings({
+        ...curr.settings,
+        skippedUpdateVersion: version,
+      });
+    } catch (err) {
+      setBannerError(formatError(err));
+    }
+  }, []);
+
+  const handleUploadExportJobToDrive = useCallback((job: EditorExportQueueJob) => {
+    const recId = job.result?.recording?.id;
+    if (!recId) return;
+    api
+      .enqueueCloudUpload(recId)
+      .then((uploadJob) => {
+        setCloudUploadQueue((prev) => [
+          uploadJob,
+          ...prev.filter((u) => u.jobId !== uploadJob.jobId),
+        ]);
+        setCloudQueueOpen(true);
+      })
+      .catch((err) => {
         setBannerError(formatError(err));
-      }
-    },
-    [state]
-  );
+      });
+  }, []);
 
   const updater = useAppUpdater({
     autoCheckUpdates: state?.settings.autoCheckUpdates ?? false,
@@ -971,6 +1053,17 @@ export function App() {
     setLogNavigationTarget(null);
   }, []);
 
+  const handleViewEditorJobLogs = useCallback(
+    (jobId: string) => {
+      handleOpenLogsFor({
+        category: "editor",
+        jobId,
+        level: "all",
+      });
+    },
+    [handleOpenLogsFor]
+  );
+
   // Auto-reset stale platform filter when all channels for that platform are deleted.
   useEffect(() => {
     if (!state || platformFilter === "all") return;
@@ -1012,6 +1105,10 @@ export function App() {
       const next = new Set(Array.from(prev).filter((id) => valid.has(id)));
       return next.size === prev.size ? prev : next;
     });
+    setInspectedChannelId((prev) => (prev && !valid.has(prev) ? null : prev));
+    setPreviewChannelId((prev) => (prev && !valid.has(prev) ? null : prev));
+    setScreenshotLightboxChannelId((prev) => (prev && !valid.has(prev) ? null : prev));
+    setImageLightbox((prev) => (prev && !valid.has(prev.channelId) ? null : prev));
   }, [state]);
 
   const toggleChannelSelect = useCallback((channelId: string) => {
@@ -1036,15 +1133,23 @@ export function App() {
       const res = await api.deleteChannelsBulk(ids);
       if (res.errors.length > 0) {
         setBannerError(res.errors.join(" | "));
+        api
+          .getChannelGroups()
+          .then((groups) => {
+            channelGroupsRef.current = groups;
+            setChannelGroups(groups);
+          })
+          .catch(() => {});
+      } else {
+        const removedSet = new Set(ids);
+        const nextGroups = channelGroupsRef.current.map((g) => ({
+          ...g,
+          channelIds: g.channelIds.filter((cid) => !removedSet.has(cid)),
+        }));
+        channelGroupsRef.current = nextGroups;
+        setChannelGroups(nextGroups);
       }
-      const removedSet = new Set(ids);
-      const nextGroups = channelGroupsRef.current.map((g) => ({
-        ...g,
-        channelIds: g.channelIds.filter((cid) => !removedSet.has(cid)),
-      }));
-      channelGroupsRef.current = nextGroups;
-      setChannelGroups(nextGroups);
-      if (previewChannelId && removedSet.has(previewChannelId)) {
+      if (previewChannelId && ids.includes(previewChannelId)) {
         setPreviewChannelId(null);
       }
       setBulkDeleteChannelsOpen(false);
@@ -1084,17 +1189,10 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [screenshotLightboxChannelId]);
 
-  useEffect(() => {
-    if (!imageLightbox && !screenshotLightboxChannelId) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setImageLightbox(null);
-        setScreenshotLightboxChannelId(null);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [imageLightbox, screenshotLightboxChannelId]);
+  useEscapeKey(Boolean(imageLightbox), () => setImageLightbox(null));
+  useEscapeKey(Boolean(screenshotLightboxChannelId), () =>
+    setScreenshotLightboxChannelId(null)
+  );
 
   if (!state) {
     if (initError) {
@@ -1369,12 +1467,8 @@ export function App() {
 
   return (
     <div className="sv-app-shell h-screen w-screen flex flex-col bg-[var(--sv-bg)] text-[var(--sv-ink)] overflow-hidden relative isolate">
-      {/* Subtle drifting ambient light mesh behind frosted chrome */}
-      <div className="sv-mesh-bg" aria-hidden="true">
-        <div className="sv-mesh-orb sv-mesh-orb-1" />
-        <div className="sv-mesh-orb sv-mesh-orb-2" />
-        <div className="sv-mesh-orb sv-mesh-orb-3" />
-      </div>
+      {/* Subtle static zero-GPU ambient gradient behind studio surfaces */}
+      <div className="sv-mesh-bg" aria-hidden="true" />
 
       {/* Integrated frameless desktop titlebar */}
       <WindowTitleBar
@@ -1441,11 +1535,7 @@ export function App() {
       />
 
       <main
-        className={`flex-1 min-w-0 rounded-[15px] sv-glass-sheet overflow-hidden flex flex-col ${
-          activeTab === "editor" || activeTab === "logs" || activeTab === "settings" || activeTab === "channels"
-            ? ""
-            : "overflow-y-auto"
-        }`}
+        className={`flex-1 min-w-0 rounded-[15px] sv-glass-sheet overflow-hidden flex flex-col`}
       >
         <div
           className={
@@ -1467,11 +1557,11 @@ export function App() {
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 exit={{ opacity: 0, y: -6, scale: 0.99 }}
                 transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-                className="mx-5 mt-3 shrink-0 rounded-[12px] bg-[var(--sv-rec-soft)] border border-[var(--sv-rec-line)] px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-[var(--sv-rec)]"
+                className="mx-5 mt-3 shrink-0 rounded-[11px] sv-banner sv-banner-rec px-4 py-2.5 flex items-center justify-between gap-3 text-xs"
               >
                 <div className="flex items-center gap-2 min-w-0">
-                  <SvAlertIcon className="w-4 h-4 shrink-0" />
-                  <span className="break-words">{bannerError}</span>
+                  <SvAlertIcon className="w-4 h-4 text-[var(--sv-rec)] shrink-0" />
+                  <span className="break-words text-[var(--sv-ink)]">{bannerError}</span>
                 </div>
                 <button
                   type="button"
@@ -1486,7 +1576,7 @@ export function App() {
           </AnimatePresence>
 
           {!enginesReady && (
-            <div className="mx-5 mt-3 shrink-0 rounded-[12px] bg-[var(--sv-pend-soft)] border border-[var(--sv-pend-line)] p-3.5 flex items-center justify-between gap-4 flex-wrap">
+            <div className="mx-5 mt-3 shrink-0 rounded-[11px] sv-banner sv-banner-pend p-3.5 flex items-center justify-between gap-4 flex-wrap">
               <div className="flex items-start gap-3">
                 <SvAlertIcon className="w-4 h-4 text-[var(--sv-pend)] shrink-0 mt-0.5" />
                 <div className="text-xs space-y-0.5">
@@ -1538,10 +1628,10 @@ export function App() {
           )}
 
           {state.settings.globalMonitoringPaused && (
-            <div className="mx-5 mt-3 shrink-0 rounded-[12px] bg-[var(--sv-pend-soft)] border border-[var(--sv-pend-line)] px-4 py-2 flex items-center justify-between gap-3 text-xs text-[var(--sv-pend)]">
+            <div className="mx-5 mt-3 shrink-0 rounded-[11px] sv-banner sv-banner-pend px-4 py-2 flex items-center justify-between gap-3 text-xs">
               <div className="flex items-center gap-2">
-                <SvPauseIcon className="w-3.5 h-3.5 shrink-0" />
-                <span>
+                <SvPauseIcon className="w-3.5 h-3.5 text-[var(--sv-pend)] shrink-0" />
+                <span className="text-[var(--sv-ink)]">
                   Đang tạm dừng quét tự động toàn bộ kênh (các phiên đang quay vẫn tiếp tục).
                 </span>
               </div>
@@ -1591,11 +1681,11 @@ export function App() {
                         statusFilter === "recording" ? "all" : "recording"
                       )
                     }
-                    className={`sv-card sv-card-interactive sv-spotlight text-left rounded-[13px] px-3.5 py-2.5 cursor-pointer ${
+                    className={`sv-card sv-card-interactive sv-spotlight text-left rounded-[12px] px-3.5 py-2.5 cursor-pointer ${
                       statusFilter === "recording"
-                        ? "border-[var(--sv-rec-line)] ring-2 ring-[var(--sv-rec-soft)]"
+                        ? "border-[var(--sv-rec)]"
                         : recordingCount > 0
-                        ? "border-[var(--sv-rec-line)]"
+                        ? "border-l-[2.5px] border-l-[var(--sv-rec)] border-[var(--sv-border-strong)]"
                         : ""
                     }`}
                   >
@@ -1641,9 +1731,9 @@ export function App() {
                     }
                     className={`sv-card sv-card-interactive sv-spotlight text-left rounded-[13px] px-3.5 py-2.5 cursor-pointer ${
                       statusFilter === "pendingApproval"
-                        ? "border-[var(--sv-pend-line)] ring-2 ring-[var(--sv-pend-soft)]"
+                        ? "border-[var(--sv-pend)] border-l-[2.5px] border-l-[var(--sv-pend)]"
                         : pendingChannels.length > 0
-                        ? "border-[var(--sv-pend-line)] bg-[var(--sv-pend-soft)]"
+                        ? "border-l-[2.5px] border-l-[var(--sv-pend)] border-[var(--sv-border-strong)]"
                         : ""
                     }`}
                   >
@@ -1682,7 +1772,7 @@ export function App() {
                     }
                     className={`sv-card sv-card-interactive sv-spotlight text-left rounded-[13px] px-3.5 py-2.5 cursor-pointer ${
                       statusFilter === "monitoring"
-                        ? "border-[var(--sv-ok-line)] ring-2 ring-[var(--sv-ok-soft)]"
+                        ? "border-[var(--sv-ok)] border-l-[2.5px] border-l-[var(--sv-ok)]"
                         : ""
                     }`}
                   >
@@ -1718,7 +1808,7 @@ export function App() {
                       }
                       className={`sv-card sv-card-interactive sv-spotlight text-left rounded-[13px] px-3.5 py-2.5 cursor-pointer ${
                         statusFilter === "issues"
-                          ? "border-[var(--sv-rec-line)] ring-2 ring-[var(--sv-rec-soft)]"
+                          ? "border-[var(--sv-rec)] border-l-[2.5px] border-l-[var(--sv-rec)]"
                           : "border-[var(--sv-rec-line)]"
                       }`}
                     >
@@ -1781,7 +1871,7 @@ export function App() {
                         animate={{ opacity: 1, y: 0, scale: 1 }}
                         exit={{ opacity: 0, y: -4, scale: 0.99 }}
                         transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-                        className="rounded-[11px] bg-[var(--sv-pend-soft)] border border-[var(--sv-pend-line)] overflow-hidden"
+                        className="rounded-[11px] sv-banner sv-banner-pend overflow-hidden"
                       >
                         <div className="px-3 py-1.5 min-h-[38px] flex items-center justify-between gap-2.5 flex-wrap sm:flex-nowrap">
                           <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -1824,7 +1914,7 @@ export function App() {
                                   {previewNames}
                                 </span>
                                 {extraCount > 0 && (
-                                  <span className="hidden sm:inline-flex items-center px-1.5 py-[1px] rounded-full text-[10px] font-num bg-[var(--sv-bg-surface)]/70 border border-[var(--sv-pend-line)] text-[var(--sv-pend)] shrink-0">
+                                  <span className="hidden sm:inline-flex items-center sv-count-badge shrink-0">
                                     +{extraCount}
                                   </span>
                                 )}
@@ -1914,7 +2004,7 @@ export function App() {
                               animate={{ opacity: 1, y: 0 }}
                               exit={{ opacity: 0, y: -4 }}
                               transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
-                              className="max-h-[168px] overflow-y-auto divide-y divide-[var(--sv-border)] bg-[var(--sv-bg-surface)]/85 border-t border-[var(--sv-pend-line)]"
+                              className="max-h-[168px] overflow-y-auto divide-y divide-[var(--sv-border)] bg-[var(--sv-bg-well)] border-t border-[var(--sv-border)]"
                             >
                               {pendingChannels.map((ch) => {
                                 const pMeta = platformMeta(ch.platform);
@@ -1999,29 +2089,12 @@ export function App() {
                             role="tab"
                             aria-selected={active}
                             onClick={() => setStatusFilter(tab.id)}
-                            className={`relative inline-flex items-center gap-1.5 h-[28px] px-3 rounded-full text-xs transition-colors cursor-pointer whitespace-nowrap ${
+                            className={`relative inline-flex items-center gap-1.5 h-[28px] px-3 rounded-full text-xs border transition-[background-color,border-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer whitespace-nowrap ${
                               active
-                                ? "text-[var(--sv-ink)] font-semibold"
-                                : "text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] font-medium"
+                                ? "bg-[var(--sv-glass-pill)] border-[var(--sv-border-strong)] text-[var(--sv-ink)] font-semibold"
+                                : "border-transparent text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] font-medium"
                             }`}
                           >
-                            {active && (
-                              <motion.span
-                                layoutId="sv-channel-filter-pill"
-                                aria-hidden="true"
-                                transition={{
-                                  type: "spring",
-                                  stiffness: 420,
-                                  damping: 32,
-                                }}
-                                className="absolute inset-0 rounded-full border"
-                                style={{
-                                  background: "var(--sv-glass-pill)",
-                                  borderColor: "var(--sv-border-strong)",
-                                  boxShadow: "var(--sv-specular-soft)",
-                                }}
-                              />
-                            )}
                             <span className="relative z-10">{tab.label}</span>
                             <span
                               className={`relative z-10 text-[10.5px] font-num tabular-nums ${
@@ -2153,7 +2226,7 @@ export function App() {
 
                 {state.channels.length === 0 ? (
                   <div className="rounded-[15px] border border-dashed border-[var(--sv-border-strong)] sv-well p-14 text-center">
-                    <div className="w-12 h-12 rounded-[14px] bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-line)] flex items-center justify-center mx-auto mb-3.5 text-[var(--sv-accent)]">
+                    <div className="w-12 h-12 rounded-[14px] sv-icon-box flex items-center justify-center mx-auto mb-3.5 text-[var(--sv-accent)]">
                       <SvRadarIcon className="w-6 h-6" />
                     </div>
                     <div className="text-base font-semibold text-[var(--sv-ink)]">
@@ -2332,6 +2405,7 @@ export function App() {
               previewPort={state.previewPort}
               saveDir={state.settings.saveDir}
               discreetMode={state.settings.discreetMode || state.settings.ghostMode}
+              appLocked={effectiveLocked}
               exportQueue={exportQueue}
               cloudUploadQueue={cloudUploadQueue}
               vodDownloadQueue={vodDownloadQueue}
@@ -2390,39 +2464,21 @@ export function App() {
               previewPort={state.previewPort}
               saveDir={state.settings.saveDir}
               discreetMode={state.settings.discreetMode || state.settings.ghostMode}
+              appLocked={effectiveLocked}
               ffmpegAvailable={state.engineStatus.ffmpegAvailable}
-              cloudSyncEnabled={state.settings.cloudSync?.mode !== "disabled"}
+              cloudSyncEnabled={(state.settings.cloudSync?.mode ?? "disabled") !== "disabled"}
               cloudSyncAutoUpload={
-                state.settings.cloudSync?.mode !== "disabled" &&
-                state.settings.cloudSync?.trigger !== "manualOnly"
+                (state.settings.cloudSync?.mode ?? "disabled") !== "disabled" &&
+                (state.settings.cloudSync?.trigger === "editedOnly" ||
+                  state.settings.cloudSync?.trigger === "both")
               }
               pendingHandoff={editorHandoff}
               onConsumeHandoff={handleConsumeEditorHandoff}
               onGoToLibrary={handleGoToLibrary}
               exportQueue={exportQueue}
               onQueueUpdated={setExportQueue}
-              onUploadExportJobToDrive={(job) => {
-                const recId = job.result?.recording?.id;
-                if (!recId) return;
-                api
-                  .enqueueCloudUpload(recId)
-                  .then((uploadJob) => {
-                    setCloudUploadQueue((prev) => [
-                      uploadJob,
-                      ...prev.filter((u) => u.jobId !== uploadJob.jobId),
-                    ]);
-                  })
-                  .catch((err) => {
-                    setBannerError(formatError(err));
-                  });
-              }}
-              onViewJobLogs={(jobId) =>
-                handleOpenLogsFor({
-                  category: "editor",
-                  jobId,
-                  level: "all",
-                })
-              }
+              onUploadExportJobToDrive={handleUploadExportJobToDrive}
+              onViewJobLogs={handleViewEditorJobLogs}
             />
           </div>
 
@@ -2435,6 +2491,7 @@ export function App() {
               channels={state.channels}
               settings={state.settings}
               engineStatus={state.engineStatus}
+              supportedPlatforms={supportedPlatforms}
               navigationTarget={logNavigationTarget}
               onConsumeNavigationTarget={handleConsumeLogNavigation}
               onOpenSettings={(cat) => {
@@ -2616,6 +2673,7 @@ export function App() {
         onRetryJob={(jobId) =>
           void api
             .retryCloudUploadJob(jobId)
+            .then(() => api.listCloudUploadQueue().then(setCloudUploadQueue))
             .catch((err) => setBannerError(formatError(err)))
         }
         onClearFinished={() =>
@@ -2653,7 +2711,7 @@ export function App() {
               setQuickMergeEntries([]);
               setQuickMergeModalOpen(true);
             }}
-            className="fixed bottom-4 right-4 z-40 inline-flex items-center gap-2 px-3.5 py-2 rounded-full sv-glass-float border border-[var(--sv-accent-line)] shadow-xl text-xs font-medium text-[var(--sv-ink)] hover:border-[var(--sv-accent)] cursor-pointer transition-colors"
+            className="fixed bottom-4 right-4 z-40 inline-flex items-center gap-2 px-3.5 py-2 rounded-full sv-glass-float border border-[var(--sv-border-strong)] shadow-xl text-xs font-medium text-[var(--sv-ink)] hover:border-[var(--sv-accent)] cursor-pointer transition-colors"
             title="Mở lại hộp thoại ghép video đang chạy nền"
           >
             <Loader2 className="w-3.5 h-3.5 text-[var(--sv-accent)] animate-spin shrink-0" />
@@ -2681,7 +2739,7 @@ export function App() {
               setQuickMergeEntries([]);
               setQuickMergeModalOpen(true);
             }}
-            className="fixed bottom-4 right-4 z-40 inline-flex items-center gap-2 px-3.5 py-2 rounded-full sv-glass-float border border-amber-500/40 shadow-xl text-xs font-medium text-[var(--sv-ink)] hover:border-amber-400 cursor-pointer transition-colors"
+            className="fixed bottom-4 right-4 z-40 inline-flex items-center gap-2 px-3.5 py-2 rounded-full sv-glass-float border border-[var(--sv-border-strong)] shadow-xl text-xs font-medium text-[var(--sv-ink)] hover:border-[var(--sv-pend)] cursor-pointer transition-colors"
             title="Mở lại hàng đợi ghép bị gián đoạn để tiếp tục"
           >
             <span className="w-2 h-2 rounded-full bg-[var(--sv-pend)] shrink-0" />
@@ -2699,7 +2757,7 @@ export function App() {
       />
 
       <PinLockOverlay
-        open={appLocked}
+        open={effectiveLocked}
         onUnlocked={() => setAppLocked(false)}
       />
 
@@ -2777,7 +2835,7 @@ export function App() {
         lightboxChannel.avatarImages.length > 0 && (
           <div
             onClick={() => setImageLightbox(null)}
-            className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4"
+            className="fixed inset-0 z-50 bg-black/88 flex items-center justify-center p-4 sv-backdrop-in"
           >
             <div
               onClick={(e) => e.stopPropagation()}
@@ -2862,7 +2920,7 @@ export function App() {
               role="dialog"
               aria-modal="true"
               aria-label={`Ảnh chụp trực tiếp của ${screenshotLightboxChannel.displayName}`}
-              className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex flex-col sv-backdrop-in"
+              className="fixed inset-0 z-50 bg-black/92 flex flex-col sv-backdrop-in"
             >
               <header
                 onClick={(e) => e.stopPropagation()}
@@ -3016,8 +3074,8 @@ export function App() {
                         }
                         className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
                           en
-                            ? "bg-white/10 hover:bg-rose-500/20 border-white/10 hover:border-rose-500/35 text-zinc-100 hover:text-rose-200"
-                            : "bg-emerald-600 hover:bg-emerald-500 border-emerald-500/40 text-white"
+                            ? "bg-white/10 hover:bg-[var(--sv-rec)] border-white/12 hover:border-[var(--sv-rec)] text-white"
+                            : "bg-[var(--sv-ok)] hover:opacity-90 border-transparent text-white"
                         }`}
                       >
                         {en ? (
@@ -3042,7 +3100,7 @@ export function App() {
                       setScreenshotLightboxChannelId(null);
                       setPreviewChannelId(id);
                     }}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-xs font-semibold text-white transition-colors cursor-pointer"
+                    className="sv-btn sv-btn-primary px-3 py-1.5 text-xs"
                   >
                     <Eye className="w-3.5 h-3.5" />
                     <span>Xem video live</span>

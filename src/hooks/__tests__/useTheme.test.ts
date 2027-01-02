@@ -34,7 +34,7 @@ describe("useTheme (2-axis DesignStyle × ColorMode + Liquid Glass customization
       resolvedMode: "dark",
       glassAccent: "default",
       glassBlur: false,
-      glassOpacity: 65,
+      glassOpacity: 82,
     });
     expect(document.documentElement.dataset.style).toBe("glass");
     expect(document.documentElement.dataset.mode).toBe("dark");
@@ -97,24 +97,24 @@ describe("useTheme (2-axis DesignStyle × ColorMode + Liquid Glass customization
     act(() => {
       result.current.setGlassAccent("#ffaa00");
       result.current.setGlassBlur(true);
-      result.current.setGlassOpacity(50);
+      result.current.setGlassOpacity(64);
     });
 
     expect(window.localStorage.getItem(GLASS_ACCENT_STORAGE_KEY)).toBe("#ffaa00");
     expect(window.localStorage.getItem(GLASS_BACKDROP_STORAGE_KEY)).toBe("on");
-    expect(window.localStorage.getItem(GLASS_OPACITY_STORAGE_KEY)).toBe("50");
+    expect(window.localStorage.getItem(GLASS_OPACITY_STORAGE_KEY)).toBe("64");
     expect(document.documentElement.style.getPropertyValue("--sv-accent")).toBe("#ffaa00");
     expect(document.documentElement.style.getPropertyValue("--sv-ink-inv")).toBe("#0b0d12");
     expect(document.documentElement.dataset.backdrop).toBe("blur");
-    expect(document.documentElement.style.getPropertyValue("--sv-glass-opacity")).toBe("0.5");
-    expect(document.documentElement.style.getPropertyValue("--sv-glass-shell-opacity")).toBe("0.2800");
+    expect(document.documentElement.style.getPropertyValue("--sv-glass-opacity")).toBe("0.64");
+    expect(document.documentElement.style.getPropertyValue("--sv-glass-shell-opacity")).toBe("0.5000");
     const layerAlpha = Number(
       document.documentElement.style.getPropertyValue("--sv-glass-sidebar-layer-opacity")
     );
     const shellAlpha = Number(
       document.documentElement.style.getPropertyValue("--sv-glass-shell-opacity")
     );
-    expect(shellAlpha + layerAlpha * (1 - shellAlpha)).toBeCloseTo(0.5, 4);
+    expect(shellAlpha + layerAlpha * (1 - shellAlpha)).toBeCloseTo(0.64, 4);
 
     // Switching away from glass cleans up inline accent & resets data-backdrop to none
     act(() => {
@@ -130,23 +130,23 @@ describe("useTheme (2-axis DesignStyle × ColorMode + Liquid Glass customization
     expect(document.documentElement.style.getPropertyValue("--sv-accent")).toBe("#ffaa00");
     expect(document.documentElement.dataset.backdrop).toBe("blur");
 
-    // Clamps opacity to 35..90
+    // Clamps opacity to 50..96
     act(() => {
       result.current.setGlassOpacity(5);
     });
-    expect(result.current.glassOpacity).toBe(35);
+    expect(result.current.glassOpacity).toBe(50);
     act(() => {
       result.current.setGlassOpacity(99);
     });
-    expect(result.current.glassOpacity).toBe(90);
+    expect(result.current.glassOpacity).toBe(96);
 
-    // Direct helper check at default 65%
-    const alphas = computeGlassLayerAlphas(65);
-    expect(alphas.sidebarTarget).toBeCloseTo(0.65, 4);
-    expect(alphas.shellAlpha).toBeCloseTo(0.43, 4);
+    // Direct helper check at default 82%
+    const alphas = computeGlassLayerAlphas(82);
+    expect(alphas.sidebarTarget).toBeCloseTo(0.82, 4);
+    expect(alphas.shellAlpha).toBeCloseTo(0.68, 4);
     expect(
       alphas.shellAlpha + alphas.sidebarLayerAlpha * (1 - alphas.shellAlpha)
-    ).toBeCloseTo(0.65, 4);
+    ).toBeCloseTo(0.82, 4);
   });
 
   it("computes accessible contrast ink and migrates legacy theme & backdrop keys", () => {

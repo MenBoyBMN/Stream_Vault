@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Check,
   CheckSquare,
+  ChevronDown,
   Clock,
   Cloud,
   Download,
@@ -72,11 +73,169 @@ function normalizePathKey(raw: string): string {
   return normalized;
 }
 
+function QuickMergeGroupMenu({
+  groups,
+  onSelect,
+}: {
+  groups: RecordingEntry[][];
+  onSelect: (parts: RecordingEntry[]) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [search, setSearch] = useState("");
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  if (groups.length === 0) return null;
+
+  if (groups.length === 1) {
+    const only = groups[0];
+    return (
+      <button
+        type="button"
+        onClick={() => onSelect(only)}
+        title={`Ghép nhanh ${only.length} phần của ${only[0].channelName}`}
+        className="sv-btn h-[22px] px-2 text-[10.5px] whitespace-nowrap"
+      >
+        <Layers className="w-3 h-3 shrink-0" />
+        <span>Ghép ({only.length}p)</span>
+      </button>
+    );
+  }
+
+  const normalizedSearch = search.trim().toLowerCase();
+  const visibleGroups = normalizedSearch
+    ? groups.filter((parts) =>
+        parts[0].channelName.toLowerCase().includes(normalizedSearch)
+      )
+    : groups;
+
+  return (
+    <div ref={containerRef} className="relative">
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-haspopup="menu"
+        onClick={() => {
+          setOpen((v) => !v);
+          setSearch("");
+        }}
+        title={`${groups.length} nhóm video nhiều phần có thể ghép nhanh`}
+        className={`inline-flex items-center gap-1 h-[22px] px-2 rounded-md border text-[10.5px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+          open
+            ? "border-[var(--sv-accent)] bg-[var(--sv-glass-pill)] text-[var(--sv-ink)] font-semibold"
+            : "border-[var(--sv-border)] bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] text-[var(--sv-ink-2)] hover:text-[var(--sv-ink)]"
+        }`}
+      >
+        <Layers className="w-3 h-3 shrink-0" />
+        <span>Ghép nhanh ({groups.length})</span>
+        <ChevronDown
+          className={`w-3 h-3 shrink-0 transition-transform duration-150 ${
+            open ? "rotate-180" : ""
+          }`}
+        />
+      </button>
+
+      {open && (
+        <div
+          role="menu"
+          className="absolute right-0 top-full mt-1.5 z-40 w-[300px] max-w-[calc(100vw-2rem)] rounded-xl sv-glass-float border border-[var(--sv-border-strong)] shadow-2xl overflow-hidden"
+        >
+          <div className="px-2.5 py-2 border-b border-[var(--sv-border)] flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold text-[var(--sv-ink-2)]">
+              Chọn nhóm để ghép nhanh
+            </span>
+            <span className="text-[10px] font-num tabular-nums text-[var(--sv-ink-3)]">
+              {groups.length} nhóm
+            </span>
+          </div>
+
+          {groups.length > 5 && (
+            <div className="p-2 border-b border-[var(--sv-border)]">
+              <div className="relative">
+                <Search className="w-3 h-3 text-[var(--sv-ink-3)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  autoFocus
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Tìm kênh cần ghép..."
+                  className="sv-input w-full h-7 pl-7 pr-2 rounded-md text-[11px]"
+                />
+              </div>
+            </div>
+          )}
+
+          <div className="max-h-60 overflow-y-auto py-1">
+            {visibleGroups.length === 0 ? (
+              <div className="px-3 py-4 text-center text-[11px] text-[var(--sv-ink-3)]">
+                Không tìm thấy kênh phù hợp
+              </div>
+            ) : (
+              visibleGroups.map((parts, gIdx) => {
+                const totalBytes = parts.reduce(
+                  (acc, p) => acc + (p.fileSizeBytes || 0),
+                  0
+                );
+                return (
+                  <button
+                    key={`${parts[0].channelId}-${parts[0].id}-${gIdx}`}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setOpen(false);
+                      setSearch("");
+                      onSelect(parts);
+                    }}
+                    className="w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-left hover:bg-[var(--sv-accent-soft)] transition-colors cursor-pointer group/qmi"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[11.5px] font-medium text-[var(--sv-ink)] truncate group-hover/qmi:text-[var(--sv-accent)]">
+                        {parts[0].channelName}
+                      </div>
+                      <div className="text-[10px] font-num tabular-nums text-[var(--sv-ink-3)]">
+                        {formatBytes(totalBytes)}
+                      </div>
+                    </div>
+                    <span className="shrink-0 inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-num tabular-nums font-medium bg-[var(--sv-glass-card)] border border-[var(--sv-border)] text-[var(--sv-ink-2)] group-hover/qmi:border-[var(--sv-accent-line)] group-hover/qmi:text-[var(--sv-accent)]">
+                      {parts.length} phần
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface LibraryViewProps {
   recordings: RecordingEntry[];
   previewPort: number;
   saveDir: string;
   discreetMode: boolean;
+  appLocked?: boolean;
   exportQueue?: EditorExportQueueJob[];
   cloudUploadQueue?: CloudUploadJob[];
   vodDownloadQueue?: VodDownloadJob[];
@@ -98,6 +257,7 @@ export function LibraryView({
   previewPort,
   saveDir,
   discreetMode,
+  appLocked = false,
   exportQueue = [],
   cloudUploadQueue = [],
   vodDownloadQueue = [],
@@ -185,19 +345,46 @@ export function LibraryView({
     [exportLocksByPath]
   );
 
+  const activeUploadByRecId = useMemo(() => {
+    const map = new Map<string, CloudUploadJob>();
+    for (const job of cloudUploadQueue) {
+      if (
+        job.status === "queued" ||
+        job.status === "uploading" ||
+        job.status === "verifying"
+      ) {
+        map.set(job.recordingId, job);
+      }
+    }
+    return map;
+  }, [cloudUploadQueue]);
+
   useEffect(() => {
     const valid = new Set(
-      recordings.filter((r) => !getExportLock(r)).map((r) => r.id)
+      recordings
+        .filter((r) => !getExportLock(r) && !activeUploadByRecId.has(r.id))
+        .map((r) => r.id)
     );
     setSelectedIds((prev) => {
       if (prev.size === 0) return prev;
       const next = new Set(Array.from(prev).filter((id) => valid.has(id)));
       return next.size === prev.size ? prev : next;
     });
-  }, [recordings, getExportLock]);
+  }, [recordings, getExportLock, activeUploadByRecId]);
 
   const closePlayer = useCallback(() => setPlayingEntry(null), []);
   useEscapeKey(playingEntry !== null, closePlayer);
+
+  useEffect(() => {
+    if (appLocked && playingEntry !== null) {
+      setPlayingEntry(null);
+    }
+  }, [appLocked, playingEntry]);
+
+  const availablePlatforms = useMemo(
+    () => Array.from(new Set(recordings.map((r) => r.platform))),
+    [recordings]
+  );
 
   // Close & pause library playback immediately when Boss Key hides the app.
   useEffect(() => {
@@ -282,20 +469,6 @@ export function LibraryView({
       isFiltering,
       filterSignature,
     });
-
-  const activeUploadByRecId = useMemo(() => {
-    const map = new Map<string, CloudUploadJob>();
-    for (const job of cloudUploadQueue) {
-      if (
-        job.status === "queued" ||
-        job.status === "uploading" ||
-        job.status === "verifying"
-      ) {
-        map.set(job.recordingId, job);
-      }
-    }
-    return map;
-  }, [cloudUploadQueue]);
 
   const activeVodCount = useMemo(
     () =>
@@ -436,7 +609,7 @@ export function LibraryView({
               <Download className="w-3.5 h-3.5 text-[var(--sv-accent)]" />
               <span>Tải video lẻ</span>
               {activeVodCount > 0 && (
-                <span className="px-1.5 rounded-full bg-teal-500/25 text-[var(--sv-accent)] text-[10px] font-mono">
+                <span className="sv-count-badge">
                   {activeVodCount}
                 </span>
               )}
@@ -446,7 +619,7 @@ export function LibraryView({
             <button
               type="button"
               onClick={onOpenCloudQueue}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-line)] text-xs font-medium text-[var(--sv-accent)] cursor-pointer"
+              className="sv-btn px-3 py-1.5 text-xs"
             >
               <Cloud className="w-3.5 h-3.5" />
               <span>Drive ({cloudUploadQueue.length})</span>
@@ -474,7 +647,7 @@ export function LibraryView({
               }
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
                 selectionMode
-                  ? "bg-[var(--sv-accent-soft)] border-teal-500/40 text-[var(--sv-accent)]"
+                  ? "sv-btn-active text-[var(--sv-ink)]"
                   : "bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border-[var(--sv-border)] text-[var(--sv-ink-2)]"
               }`}
             >
@@ -488,7 +661,7 @@ export function LibraryView({
       {/* Filter Toolbar */}
       {recordings.length > 0 && (
         <div className="flex items-center justify-between gap-3 flex-wrap">
-          <div className="inline-flex items-center gap-1 p-1 rounded-xl sv-glass-float border border-[var(--sv-border)] flex-wrap">
+          <div className="inline-flex items-center gap-0.5 p-[3px] rounded-full sv-well flex-wrap">
             {(
               [
                 { id: "all", label: "Tất cả", count: sourceCounts.all },
@@ -504,20 +677,20 @@ export function LibraryView({
                   key={tab.id}
                   type="button"
                   onClick={() => setSourceFilter(tab.id)}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                  className={`inline-flex items-center gap-1.5 h-[28px] px-3 rounded-full text-xs border transition-[background-color,border-color,color] duration-150 cursor-pointer whitespace-nowrap ${
                     active
-                      ? "bg-white/[0.1] text-[var(--sv-ink)] shadow-sm"
-                      : "text-[var(--sv-ink-3)] hover:text-[var(--sv-ink-2)] hover:bg-[var(--sv-glass-card)]"
+                      ? "bg-[var(--sv-glass-pill)] border-[var(--sv-border-strong)] text-[var(--sv-ink)] font-semibold"
+                      : "border-transparent text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] font-medium"
                   }`}
                 >
                   <span>{tab.label}</span>
                   <span
-                    className={`text-[10px] font-num tabular-nums px-1.5 rounded ${
+                    className={`text-[10.5px] font-num tabular-nums ${
                       active
-                        ? "bg-teal-500/20 text-[var(--sv-accent)]"
+                        ? "text-[var(--sv-accent)]"
                         : tab.id === "external" && tab.count > 0
-                        ? "bg-amber-500/15 text-[var(--sv-pend)]"
-                        : "bg-[var(--sv-glass-card)] text-[var(--sv-ink-3)]"
+                        ? "text-[var(--sv-pend)]"
+                        : "text-[var(--sv-ink-3)] opacity-75"
                     }`}
                   >
                     {tab.count}
@@ -558,7 +731,7 @@ export function LibraryView({
               className="rounded-lg sv-input text-xs text-[var(--sv-ink-2)]"
             >
               <option value="all">Tất cả nền tảng</option>
-              {Array.from(new Set(recordings.map((r) => r.platform))).map((p) => (
+              {availablePlatforms.map((p) => (
                 <option key={p} value={p}>
                   {platformMeta(p).label}
                 </option>
@@ -591,7 +764,7 @@ export function LibraryView({
 
       {/* List / Empty State */}
       {filtered.length === 0 ? (
-        <div className="rounded-[16px] border border-dashed border-[var(--sv-border-strong)] sv-glass-float/70 p-14 text-center">
+        <div className="rounded-[14px] border border-dashed border-[var(--sv-border-strong)] sv-well p-14 text-center">
           <div className="w-12 h-12 rounded-[16px] bg-[var(--sv-glass-card)] border border-[var(--sv-border)] flex items-center justify-center mx-auto mb-3.5">
             <Film className="w-6 h-6 text-[var(--sv-ink-3)]" />
           </div>
@@ -610,7 +783,7 @@ export function LibraryView({
         <div className="space-y-3">
           {dateGroups.map((group) => {
             const selectableGroupItems = group.items.filter(
-              (item) => !getExportLock(item)
+              (item) => !getExportLock(item) && !activeUploadByRecId.has(item.id)
             );
             const groupAllSelected =
               selectableGroupItems.length > 0 &&
@@ -673,29 +846,20 @@ export function LibraryView({
               allSelected={groupAllSelected}
               someSelected={groupSomeSelected}
               onToggleSelectAll={toggleGroupSelection}
+              headerAction={
+                multiPartGroups.length > 0 && onOpenQuickMerge ? (
+                  <QuickMergeGroupMenu
+                    groups={multiPartGroups}
+                    onSelect={onOpenQuickMerge}
+                  />
+                ) : undefined
+              }
             >
-              {multiPartGroups.length > 0 && (
-                <div className="flex items-center gap-2 flex-wrap px-1 pb-1">
-                  {multiPartGroups.map((parts, gIdx) => (
-                    <button
-                      key={`${parts[0].channelId}-${parts[0].id}-${gIdx}`}
-                      type="button"
-                      onClick={() => onOpenQuickMerge!(parts)}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--sv-accent-soft)] hover:bg-teal-500/25 border border-[var(--sv-accent-line)] text-[11px] font-medium text-[var(--sv-accent)] cursor-pointer"
-                    >
-                      <Layers className="w-3 h-3" />
-                      <span>
-                        Ghép nhanh {parts.length} phần ({parts[0].channelName})
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              )}
               {group.items.map((entry, itemIdx) => {
                 const pMeta = platformMeta(entry.platform);
                 const cornerTag = entry.isExternal ? "NGOÀI" : pMeta.label;
                 const cornerClass = entry.isExternal
-                  ? "bg-amber-500/20 text-[var(--sv-pend)] border-amber-500/35"
+                  ? "sv-status-chip text-[var(--sv-pend)]"
                   : pMeta.badgeClass;
                 const exportLock = getExportLock(entry);
                 const isSelected = !exportLock && selectedIds.has(entry.id);
@@ -726,7 +890,7 @@ export function LibraryView({
                       selectionMode && !exportLock ? "cursor-pointer" : ""
                     } ${
                       selectionMode && isSelected
-                        ? "border-teal-400/70 ring-1 ring-teal-400/40 bg-teal-500/[0.06]"
+                        ? "sv-card-selected"
                         : ""
                     }`}
                   >
@@ -752,8 +916,8 @@ export function LibraryView({
                             exportLock
                               ? "bg-[var(--sv-bg-well)] border-[var(--sv-border-strong)] opacity-40 cursor-not-allowed"
                               : isSelected
-                              ? "bg-teal-500 border-teal-400 text-zinc-950 cursor-pointer"
-                              : "bg-[var(--sv-glass-card)] border-white/[0.25] hover:border-teal-400/70 cursor-pointer"
+                              ? "bg-[var(--sv-accent)] border-[var(--sv-accent)] text-[var(--sv-ink-inv)] cursor-pointer"
+                              : "bg-[var(--sv-glass-card)] border-[var(--sv-border-strong)] hover:border-[var(--sv-accent)] cursor-pointer"
                           }`}
                         >
                           {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
@@ -777,15 +941,15 @@ export function LibraryView({
                               <span
                                 className={`relative z-10 inline-flex items-center justify-center w-8 h-8 rounded-full transition-[background-color,color,opacity,transform] duration-150 shadow-sm ${
                                   hasImage
-                                    ? "bg-black/50 backdrop-blur-[2px] text-white/90 opacity-80 group-hover/thumb:opacity-100 group-hover/thumb:bg-teal-500"
-                                    : "bg-[var(--sv-glass-pill)] group-hover/thumb:bg-teal-500 text-[var(--sv-ink-2)] group-hover/thumb:text-white"
+                                    ? "bg-black/62 text-white/95 opacity-85 group-hover/thumb:opacity-100 group-hover/thumb:bg-[var(--sv-accent)] group-hover/thumb:text-[var(--sv-ink-inv)]"
+                                    : "bg-[var(--sv-glass-pill)] group-hover/thumb:bg-[var(--sv-accent)] text-[var(--sv-ink-2)] group-hover/thumb:text-[var(--sv-ink-inv)]"
                                 }`}
                               >
                                 <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
                               </span>
                               <span
                                 className={`absolute top-1.5 left-1.5 z-10 max-w-[calc(100%-12px)] truncate text-[9.5px] font-medium px-1.5 py-0.5 rounded border ${
-                                  hasImage ? "backdrop-blur-sm bg-black/55 " : ""
+                                  hasImage ? "bg-black/72 " : ""
                                 }${cornerClass}`}
                               >
                                 {cornerTag}
@@ -805,11 +969,13 @@ export function LibraryView({
                             {entry.channelName}
                           </span>
                           {entry.isExternal ? (
-                            <span className="text-[11px] px-2 py-0.5 rounded-md bg-amber-500/15 text-[var(--sv-pend)] border border-amber-500/30 font-medium">
+                            <span className="sv-status-chip text-[11px]">
+                              <span className="w-1.5 h-1.5 rounded-full bg-[var(--sv-pend)]" />
                               Bên Ngoài
                             </span>
                           ) : entry.isEdited ? (
-                            <span className="text-[11px] px-2 py-0.5 rounded-md bg-violet-500/15 text-violet-300 border border-violet-500/25 font-medium">
+                            <span className="sv-status-chip text-[11px]">
+                              <span className="w-1.5 h-1.5 rounded-full bg-[var(--sv-ink-2)]" />
                               Đã chỉnh sửa
                             </span>
                           ) : (
@@ -818,7 +984,7 @@ export function LibraryView({
                             </span>
                           )}
                           {entry.isPinned && (
-                            <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-md bg-teal-500/15 text-[var(--sv-accent)] border border-teal-500/25 font-medium">
+                            <span className="sv-status-chip text-[11px]">
                               <Pin className="w-3 h-3" />
                               <span>Đã ghim</span>
                             </span>
@@ -826,14 +992,14 @@ export function LibraryView({
                           {entry.cloudSyncedAt && (
                             <span
                               title={entry.cloudRemotePath ?? "Đã đồng bộ Google Drive"}
-                              className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-md bg-emerald-500/15 text-[var(--sv-ok)] border border-emerald-500/25 font-medium"
+                              className="sv-status-chip text-[11px]"
                             >
                               <Cloud className="w-3 h-3" />
                               <span>Đã lên Drive</span>
                             </span>
                           )}
                           {activeUploadByRecId.has(entry.id) && (
-                            <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-md bg-sky-500/15 text-sky-300 border border-sky-500/30 font-num tabular-nums">
+                            <span className="sv-status-chip text-[11px] font-num tabular-nums">
                               <Loader2 className="w-3 h-3 animate-spin" />
                               <span>
                                 Drive {Math.round(activeUploadByRecId.get(entry.id)!.percent)}%
@@ -841,7 +1007,7 @@ export function LibraryView({
                             </span>
                           )}
                           {entry.resolution && (
-                            <span className="text-[11px] px-2 py-0.5 rounded-md bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] border border-teal-500/20 font-num">
+                            <span className="sv-status-chip text-[11px] font-num">
                               {entry.resolution}
                             </span>
                           )}
@@ -850,8 +1016,8 @@ export function LibraryView({
                               title={exportLock.tooltip}
                               className={`inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-md border font-medium font-num tabular-nums ${
                                 exportLock.status === "running"
-                                  ? "bg-sky-500/15 text-sky-300 border-sky-500/30"
-                                  : "bg-amber-500/15 text-[var(--sv-pend)] border-amber-500/30"
+                                  ? "sv-status-chip sv-status-chip-accent"
+                                  : "sv-status-chip sv-status-chip-warn"
                               }`}
                             >
                               {exportLock.status === "running" ? (
@@ -935,7 +1101,7 @@ export function LibraryView({
                           aria-label={`Đẩy lên Drive ${entry.fileName}`}
                           className={`p-1.5 rounded-lg border transition-colors cursor-pointer disabled:opacity-45 ${
                             entry.cloudSyncedAt
-                              ? "bg-emerald-500/12 border-emerald-500/30 text-[var(--sv-ok)]"
+                              ? "bg-[var(--sv-tag-bg)] border-[var(--sv-border-strong)] text-[var(--sv-ink)]"
                               : "bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border-[var(--sv-border)] text-[var(--sv-ink-2)]"
                           }`}
                         >
@@ -958,7 +1124,7 @@ export function LibraryView({
                           }
                           className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
                             entry.isPinned
-                              ? "bg-[var(--sv-accent-soft)] border-[var(--sv-accent-line)] text-[var(--sv-accent)]"
+                              ? "sv-btn-active"
                               : "bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border-[var(--sv-border)] text-[var(--sv-ink-2)]"
                           }`}
                         >
@@ -971,25 +1137,29 @@ export function LibraryView({
                       )}
                       <button
                         type="button"
-                        disabled={Boolean(exportLock)}
+                        disabled={Boolean(exportLock) || activeUploadByRecId.has(entry.id)}
                         onClick={() => {
-                          if (exportLock) return;
+                          if (exportLock || activeUploadByRecId.has(entry.id)) return;
                           onDelete(entry, true);
                         }}
                         title={
                           exportLock
                             ? exportLock.tooltip
+                            : activeUploadByRecId.has(entry.id)
+                            ? "Video đang tải lên Google Drive — hãy hủy upload trước khi xóa"
                             : "Xóa thẻ và xóa file video trên đĩa"
                         }
                         aria-label={
                           exportLock
                             ? `Không thể xóa video ${entry.fileName} khi đang xuất`
+                            : activeUploadByRecId.has(entry.id)
+                            ? `Không thể xóa video ${entry.fileName} khi đang tải lên Drive`
                             : "Xóa thẻ và xóa file video trên đĩa"
                         }
                         className={`p-1.5 rounded-lg border transition-colors ${
-                          exportLock
+                          exportLock || activeUploadByRecId.has(entry.id)
                             ? "bg-[var(--sv-bg-well)] border-[var(--sv-border)] text-zinc-600 opacity-45 cursor-not-allowed"
-                            : "bg-[var(--sv-glass-card)] border-[var(--sv-border)] hover:bg-rose-500/15 hover:border-rose-500/30 hover:text-[var(--sv-rec)] text-[var(--sv-ink-3)] cursor-pointer"
+                            : "bg-[var(--sv-glass-card)] border-[var(--sv-border)] hover:bg-[var(--sv-rec)] hover:border-[var(--sv-rec)] hover:text-white text-[var(--sv-ink-3)] cursor-pointer"
                         }`}
                       >
                         <Trash2 className="w-4 h-4" />
@@ -1005,7 +1175,7 @@ export function LibraryView({
       )}
 
       {selectionMode && (
-        <div className="sticky bottom-4 z-30 rounded-[16px] sv-glass-float backdrop-blur-md border border-[var(--sv-border-strong)] shadow-2xl px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
+        <div className="sticky bottom-4 z-30 rounded-[14px] sv-glass-float border border-[var(--sv-border-strong)] shadow-xl px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
           <div className="text-xs text-[var(--sv-ink-2)] flex items-center gap-2 flex-wrap">
             <span>
               Đã chọn{" "}
@@ -1050,7 +1220,7 @@ export function LibraryView({
                   onBulkUploadToDrive(selectedEntries);
                   exitSelectionMode();
                 }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--sv-accent-soft)] hover:bg-teal-500/25 border border-[var(--sv-accent-line)] disabled:opacity-45 text-xs font-medium text-[var(--sv-accent)] cursor-pointer"
+                className="sv-btn sv-btn-active px-3 py-1.5 text-xs disabled:opacity-45"
               >
                 <Cloud className="w-3.5 h-3.5" />
                 <span>Đẩy Drive ({selectedEntries.length})</span>
@@ -1060,7 +1230,7 @@ export function LibraryView({
               type="button"
               disabled={selectedEntries.length === 0 || bulkBusy}
               onClick={() => setBulkConfirmOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-45 text-xs font-semibold text-white cursor-pointer disabled:cursor-not-allowed"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[var(--sv-rec)] hover:opacity-90 disabled:opacity-45 text-xs font-semibold text-white cursor-pointer disabled:cursor-not-allowed"
             >
               <Trash2 className="w-3.5 h-3.5" />
               <span>Xóa đã chọn ({selectedEntries.length})</span>
@@ -1087,7 +1257,7 @@ export function LibraryView({
             role="dialog"
             aria-modal="true"
             aria-labelledby={playerTitleId}
-            className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex flex-col sv-backdrop-in"
+            className="fixed inset-0 z-50 bg-black/92 flex flex-col sv-backdrop-in"
           >
             <header
               onClick={(e) => e.stopPropagation()}
@@ -1097,7 +1267,7 @@ export function LibraryView({
                 <span
                   className={`text-[10px] font-medium px-1.5 py-0.5 rounded border whitespace-nowrap shrink-0 ${
                     playingEntry.isExternal
-                      ? "bg-amber-500/20 text-[var(--sv-pend)] border-amber-500/35"
+                      ? "sv-status-chip text-[var(--sv-pend)]"
                       : platformMeta(playingEntry.platform).badgeClass
                   }`}
                 >

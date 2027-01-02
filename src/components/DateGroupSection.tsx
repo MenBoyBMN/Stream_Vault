@@ -11,6 +11,7 @@ interface DateGroupSectionProps {
   allSelected?: boolean;
   someSelected?: boolean;
   onToggleSelectAll?: () => void;
+  headerAction?: ReactNode;
   children: ReactNode;
 }
 
@@ -27,6 +28,7 @@ export function DateGroupSection({
   allSelected = false,
   someSelected = false,
   onToggleSelectAll,
+  headerAction,
   children,
 }: DateGroupSectionProps) {
   return (
@@ -44,8 +46,8 @@ export function DateGroupSection({
             }}
             className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
               allSelected || someSelected
-                ? "bg-teal-500 border-teal-400 text-zinc-950"
-                : "bg-[var(--sv-glass-card)] border-white/[0.25] hover:border-teal-400/70"
+                ? "bg-[var(--sv-accent)] border-[var(--sv-accent)] text-[var(--sv-ink-inv)]"
+                : "bg-[var(--sv-glass-card)] border-[var(--sv-border-strong)] hover:border-[var(--sv-accent)]"
             }`}
           >
             {allSelected ? (
@@ -78,10 +80,10 @@ export function DateGroupSection({
             {label}
           </span>
           <span
-            className={`text-[10px] font-num tabular-nums px-1.5 py-px rounded border shrink-0 transition-colors ${
+            className={`sv-count-badge shrink-0 transition-colors ${
               expanded
-                ? "bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] border-teal-500/25"
-                : "bg-[var(--sv-glass-card)] text-[var(--sv-ink-3)] border-[var(--sv-border)] group-hover/datebar:text-[var(--sv-ink-2)] group-hover/datebar:border-[var(--sv-border-strong)]"
+                ? "text-[var(--sv-ink-2)] font-semibold"
+                : "text-[var(--sv-ink-3)] group-hover/datebar:text-[var(--sv-ink-2)]"
             }`}
           >
             {count}
@@ -90,11 +92,19 @@ export function DateGroupSection({
             aria-hidden="true"
             className={`h-px flex-1 transition-colors ${
               expanded
-                ? "bg-teal-500/20 group-hover/datebar:bg-teal-500/35"
-                : "bg-white/[0.07] group-hover/datebar:bg-white/[0.14]"
+                ? "bg-[var(--sv-border-strong)]"
+                : "bg-[var(--sv-border)] group-hover/datebar:bg-[var(--sv-border-strong)]"
             }`}
           />
         </button>
+        {headerAction && (
+          <div
+            className="shrink-0 relative"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {headerAction}
+          </div>
+        )}
       </div>
 
       {expanded && (

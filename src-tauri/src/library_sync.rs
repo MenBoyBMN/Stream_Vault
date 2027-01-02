@@ -482,10 +482,20 @@ pub async fn sync_recordings_with_save_dir(
         }
     }
 
+    let save_dir_canon = std::fs::canonicalize(save_dir_path).ok();
     let filtered = db
         .list_recordings()?
         .into_iter()
-        .filter(|rec| is_path_under_dir(Path::new(&rec.file_path), save_dir_path))
+        .filter(|rec| {
+            let p = Path::new(&rec.file_path);
+            if let Some(ref base_canon) = save_dir_canon {
+                std::fs::canonicalize(p)
+                    .map(|c| c.starts_with(base_canon))
+                    .unwrap_or(false)
+            } else {
+                is_path_under_dir(p, save_dir_path)
+            }
+        })
         .collect();
 
     Ok((filtered, changed))

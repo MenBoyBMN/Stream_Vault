@@ -385,6 +385,7 @@ pub struct ActiveSession {
     pub split_started_at: DateTime<Utc>,
     pub split_in_flight: bool,
     pub stop_in_flight: bool,
+    pub stop_done_rx: Option<tokio::sync::watch::Receiver<bool>>,
     pub feeder_exited_at: Option<DateTime<Utc>>,
     pub stream_title: Option<String>,
     pub peak_viewers: Option<u64>,
@@ -666,10 +667,12 @@ pub fn update_session_metrics_incremental(
         let mut max_plus_one: u32 = tracker.part_start_seg;
         let mut highest: Option<u32> = None;
         for (num, _, len) in &segs {
-            total_bytes = total_bytes.saturating_add(*len);
-            if *num >= tracker.part_start_seg {
-                part_bytes = part_bytes.saturating_add(*len);
+            // Skip pre-split segments already accounted for in `pruned_bytes` while awaiting deletion.
+            if *num < tracker.part_start_seg {
+                continue;
             }
+            total_bytes = total_bytes.saturating_add(*len);
+            part_bytes = part_bytes.saturating_add(*len);
             highest = Some(highest.map_or(*num, |h| h.max(*num)));
             if num.saturating_add(1) > max_plus_one {
                 max_plus_one = num.saturating_add(1);
@@ -713,19 +716,54 @@ pub fn update_session_metrics_incremental(
 
 /// Reads exact duration from `index.m3u8` `#EXTINF:` entries.
 /// Only call this after FFmpeg recording processes for `session_dir` have stopped.
+#[cfg(test)]
 pub fn read_playlist_duration_secs(session_dir: &Path) -> u64 {
+    read_playlist_duration_secs_from(session_dir, 0)
+}
+
+/// Reads exact duration from `index.m3u8` `#EXTINF:` entries, optionally filtering
+/// to segments numbered `>= min_seg_num` (so post-split tails exclude earlier parts).
+/// Only call this after FFmpeg recording processes for `session_dir` have stopped
+/// (or on an immutable Auto-Split staging directory).
+pub fn read_playlist_duration_secs_from(session_dir: &Path, min_seg_num: u32) -> u64 {
     let mut duration_secs_f64: f64 = 0.0;
     let playlist_path = session_dir.join("index.m3u8");
     if let Ok(content) = std::fs::read_to_string(&playlist_path) {
+        let mut pending_dur: Option<f64> = None;
         for line in content.lines() {
-            if let Some(rest) = line.strip_prefix("#EXTINF:") {
-                if let Some(dur_str) = rest.split(',').next() {
-                    if let Ok(d) = dur_str.trim().parse::<f64>() {
-                        if d.is_finite() && d > 0.0 {
-                            duration_secs_f64 += d;
-                        }
-                    }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("#EXTINF:") {
+                pending_dur = rest
+                    .split(',')
+                    .next()
+                    .and_then(|dur_str| dur_str.trim().parse::<f64>().ok())
+                    .filter(|d| d.is_finite() && *d > 0.0);
+                continue;
+            }
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some(d) = pending_dur.take() {
+                let included = if min_seg_num == 0 {
+                    true
+                } else {
+                    trimmed
+                        .strip_prefix("seg_")
+                        .and_then(|s| s.strip_suffix(".ts"))
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .is_some_and(|num| num >= min_seg_num)
+                };
+                if included {
+                    duration_secs_f64 += d;
                 }
+            }
+        }
+        if min_seg_num == 0 {
+            if let Some(d) = pending_dur {
+                duration_secs_f64 += d;
             }
         }
     }
@@ -1098,11 +1136,16 @@ pub fn build_ffmpeg_hls_args_with_ffmpeg(
 
     let hls_caps = cached_ffmpeg_hls_caps(ffmpeg_path);
 
+    let video_proxy = if stream.stream_url.starts_with("http://127.0.0.1:") {
+        None
+    } else {
+        proxy_url
+    };
     push_input_args_with_caps(
         &mut args,
         &stream.stream_url,
         &stream.http_headers,
-        proxy_url,
+        video_proxy,
         stream.is_hls,
         is_dual_input,
         hls_caps,
@@ -1117,11 +1160,16 @@ pub fn build_ffmpeg_hls_args_with_ffmpeg(
                 && !a_lower.ends_with(".webm")
                 && !a_lower.ends_with(".flv")
                 && !a_lower.ends_with(".ts"));
+        let audio_proxy = if audio_url.starts_with("http://127.0.0.1:") {
+            None
+        } else {
+            proxy_url
+        };
         push_input_args_with_caps(
             &mut args,
             audio_url,
             &stream.audio_headers,
-            proxy_url,
+            audio_proxy,
             audio_is_hls,
             true,
             hls_caps,
@@ -2323,6 +2371,41 @@ async fn rename_same_fs_with_retry(src: &Path, dst: &Path) -> Result<(), std::io
 /// Renames `src` to `dst` with exponential backoff on Windows file-lock errors
 /// (`os error 32` sharing violation, `33` lock violation, `5` access denied),
 /// falling back to copy + atomic sibling rename across volumes (`EXDEV`).
+async fn choose_remux_temp_path(
+    session_dir: &Path,
+    target_path: &Path,
+    idx: usize,
+    group_input_bytes: u64,
+    suffix: &str,
+) -> (PathBuf, bool) {
+    let target_parent = target_path.parent().unwrap_or_else(|| Path::new("."));
+    let session_root = session_dir
+        .ancestors()
+        .find(|p| p.parent().is_none())
+        .unwrap_or(session_dir);
+    let target_root = target_parent
+        .ancestors()
+        .find(|p| p.parent().is_none())
+        .unwrap_or(target_parent);
+    let different_drive = crate::library_sync::normalize_path_key(session_root)
+        != crate::library_sync::normalize_path_key(target_root);
+
+    if different_drive {
+        let needed = group_input_bytes
+            .saturating_mul(2)
+            .saturating_add(4 * 1024 * 1024 * 1024);
+        let (free_bytes, total_bytes) =
+            crate::tools::query_disk_space_async(&session_dir.to_string_lossy()).await;
+        if total_bytes > 0 && free_bytes < needed {
+            let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+            let dst_tmp = target_parent.join(format!(".remux_{}_g{}.{}", short_id, idx, suffix));
+            return (dst_tmp, true);
+        }
+    }
+
+    (session_dir.join(format!("remux_group_{}.{}", idx, suffix)), false)
+}
+
 pub async fn rename_with_windows_retry(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
     match rename_same_fs_with_retry(src, dst).await {
         Ok(()) => Ok(()),
@@ -3240,8 +3323,6 @@ pub async fn finalize_session_to_mp4_with_progress_from(
 
     for (idx, group) in groups.iter().enumerate() {
         let target_mp4 = make_group_output_path(output_mp4_path, idx);
-        let tmp_mp4 = session_dir.join(format!("remux_group_{}.tmp.mp4", idx));
-        let _ = tokio::fs::remove_file(&tmp_mp4).await;
         let group_run_paths = group.all_run_paths();
         let hls_playlist_path = session_dir.join(format!("remux_group_{}.m3u8", idx));
         write_hls_vod_playlist_for_group(&hls_playlist_path, &group_run_paths, &segment_durations)
@@ -3254,6 +3335,15 @@ pub async fn finalize_session_to_mp4_with_progress_from(
             .iter()
             .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
             .sum();
+        let (tmp_mp4, tmp_mp4_on_target) =
+            choose_remux_temp_path(session_dir, &target_mp4, idx, group_input_bytes, "tmp.mp4")
+                .await;
+        if tmp_mp4_on_target {
+            if let Some(ref mut guard) = write_guard {
+                guard.track(&tmp_mp4);
+            }
+        }
+        let _ = tokio::fs::remove_file(&tmp_mp4).await;
         let use_faststart = group_input_bytes <= FASTSTART_MAX_INPUT_BYTES;
         let max_cap_secs = compute_remux_max_timeout_secs(group_input_bytes);
         crate::activity_log::record(
@@ -3812,7 +3902,14 @@ pub async fn finalize_session_to_mp4_with_progress_from(
         });
 
         let target_mkv = target_mp4.with_extension("mkv");
-        let tmp_mkv = session_dir.join(format!("remux_group_{}.tmp.mkv", idx));
+        let (tmp_mkv, tmp_mkv_on_target) =
+            choose_remux_temp_path(session_dir, &target_mkv, idx, group_input_bytes, "tmp.mkv")
+                .await;
+        if tmp_mkv_on_target {
+            if let Some(ref mut guard) = write_guard {
+                guard.track(&tmp_mkv);
+            }
+        }
         let _ = tokio::fs::remove_file(&tmp_mkv).await;
         let (mut mkv_ok, mut mkv_err, mut mkv_probed) = match run_ffmpeg_remux_input(
             ffmpeg_path,
@@ -3871,9 +3968,11 @@ pub async fn finalize_session_to_mp4_with_progress_from(
             if let Some(ref mut guard) = write_guard {
                 guard.track(&target_mkv);
             }
-            rename_with_windows_retry(&tmp_mkv, &target_mkv)
-                .await
-                .map_err(|e| format!("Không hoàn tất đổi tên file MKV: {}", e))?;
+            if let Err(e) = rename_with_windows_retry(&tmp_mkv, &target_mkv).await {
+                let _ = tokio::fs::remove_file(&tmp_mkv).await;
+                let _ = tokio::fs::remove_file(&tmp_mp4).await;
+                return Err(format!("Không hoàn tất đổi tên file MKV: {}", e));
+            }
             let probed = mkv_probed.ok_or_else(|| {
                 "Không có metadata hợp lệ sau khi xác minh file MKV.".to_string()
             })?;
@@ -5223,6 +5322,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_playlist_duration_secs(&root), 6);
+        assert_eq!(read_playlist_duration_secs_from(&root, 0), 6);
+        assert_eq!(read_playlist_duration_secs_from(&root, 2), 6);
+        assert_eq!(read_playlist_duration_secs_from(&root, 3), 4);
+
+        let padded = root.join("padded");
+        std::fs::create_dir_all(&padded).unwrap();
+        std::fs::write(
+            padded.join("index.m3u8"),
+            "#EXTM3U\r\n#EXTINF:4.0,\r\nseg_00000.ts\r\n#EXTINF:4.0,\r\nseg_00001.ts\r\n#EXTINF:5.2,\r\nseg_00002.ts\r\n#EXTINF:6.8,\r\nseg_00003.ts\r\n",
+        )
+        .unwrap();
+        assert_eq!(read_playlist_duration_secs_from(&padded, 0), 20);
+        assert_eq!(read_playlist_duration_secs_from(&padded, 2), 12);
 
         let missing = root.join("does_not_exist");
         assert!(try_collect_non_empty_segments(&missing).is_err());

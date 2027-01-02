@@ -48,6 +48,8 @@ export function PreviewModal({
   const [loadingMsg, setLoadingMsg] = useState<string | null>(
     "Đang khởi tạo bộ đệm phát (4–8 giây đầu)..."
   );
+  const [playbackError, setPlaybackError] = useState<string | null>(null);
+  const [reloadSeq, setReloadSeq] = useState(0);
   const [clipToast, setClipToast] = useState<string | null>(null);
   const [replayBusy, setReplayBusy] = useState(false);
   const [mediaAspect, setMediaAspect] = useState<string>(
@@ -96,8 +98,9 @@ export function PreviewModal({
     };
   }, [channelId]);
 
+  const channelStatus = channel?.status ?? null;
   useEffect(() => {
-    if (!channel || channel.status !== "recording") return;
+    if (!channelId || channelStatus !== "recording") return;
     const onKey = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.altKey || e.metaKey) return;
       if (
@@ -106,14 +109,14 @@ export function PreviewModal({
         !(e.target instanceof HTMLTextAreaElement)
       ) {
         void api
-          .addLiveBookmark(channel.id)
+          .addLiveBookmark(channelId)
           .then((bm) => showClipToast(`Đã đánh dấu: ${bm.label}`))
           .catch((err) => showClipToast(formatError(err)));
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [channel]);
+  }, [channelId, channelStatus]);
 
   useEffect(() => {
     mutedRef.current = muted;
@@ -199,7 +202,8 @@ export function PreviewModal({
           if (data.fatal) {
             if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
               if (networkRetries >= MAX_NETWORK_RETRIES) {
-                setLoadingMsg(
+                setLoadingMsg(null);
+                setPlaybackError(
                   "Không thể tải luồng xem trước sau nhiều lần thử."
                 );
                 hls.destroy();
@@ -225,7 +229,8 @@ export function PreviewModal({
               lastRecoveryAt = now;
               lastFragOkAt = 0;
               if (mediaRecoveries >= MAX_MEDIA_RECOVERIES) {
-                setLoadingMsg("Luồng video gặp lỗi giải mã không thể phục hồi.");
+                setLoadingMsg(null);
+                setPlaybackError("Luồng video gặp lỗi giải mã không thể phục hồi.");
                 hls.destroy();
                 if (hlsRef.current === hls) hlsRef.current = null;
                 return;
@@ -237,7 +242,10 @@ export function PreviewModal({
               }
               hls.recoverMediaError();
             } else {
-              setLoadingMsg("Không thể phát luồng xem trước.");
+              setLoadingMsg(null);
+              setPlaybackError("Không thể phát luồng xem trước.");
+              hls.destroy();
+              if (hlsRef.current === hls) hlsRef.current = null;
             }
           }
         });
@@ -265,7 +273,7 @@ export function PreviewModal({
       video.removeAttribute("src");
       video.load();
     };
-  }, [channel?.activeSessionId, previewPort]);
+  }, [channel?.activeSessionId, previewPort, reloadSeq]);
 
   useEffect(() => {
     if (videoRef.current) {
@@ -303,7 +311,9 @@ export function PreviewModal({
     if (!v) return;
     const edge = getLiveEdge();
     if (edge > 0) {
-      setBehindLiveSecs(Math.max(0, Math.floor(edge - v.currentTime)));
+      const raw = Math.max(0, Math.floor(edge - v.currentTime));
+      const next = raw > 8 ? raw : 0;
+      setBehindLiveSecs((prev) => (prev === next ? prev : next));
     }
   };
 
@@ -341,7 +351,7 @@ export function PreviewModal({
         role="dialog"
         aria-modal="true"
         aria-label={`Xem trực tiếp ${channel.displayName}`}
-        className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex flex-col sv-backdrop-in"
+        className="fixed inset-0 z-50 bg-black/92 flex flex-col sv-backdrop-in"
       >
         {/* Header */}
         <header
@@ -401,11 +411,30 @@ export function PreviewModal({
                 className="absolute inset-0 w-full h-full object-contain"
               />
 
-              {loadingMsg && (
+              {loadingMsg && !playbackError && (
                 <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/55">
                   <div className="flex items-center gap-2.5 px-4 py-2.5 rounded-xl sv-glass-float border border-white/15 text-xs text-zinc-100 shadow-lg">
-                    <span className="w-3.5 h-3.5 rounded-full border-2 border-[var(--sv-accent-line)] border-t-teal-400 animate-spin" />
+                    <span className="w-3.5 h-3.5 rounded-full border-2 border-white/25 border-t-[var(--sv-accent)] animate-spin" />
                     <span>{loadingMsg}</span>
+                  </div>
+                </div>
+              )}
+
+              {playbackError && (
+                <div className="absolute inset-0 flex items-center justify-center bg-black/70 p-4">
+                  <div className="flex flex-col items-center gap-3 px-5 py-4 rounded-xl sv-glass-float border border-[var(--sv-rec-line)] text-xs text-zinc-100 shadow-lg max-w-sm text-center">
+                    <span className="text-[var(--sv-rec)] font-medium">{playbackError}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlaybackError(null);
+                        setLoadingMsg("Đang kết nối lại luồng xem trước...");
+                        setReloadSeq((n) => n + 1);
+                      }}
+                      className="sv-btn h-[30px] px-3 text-xs"
+                    >
+                      Thử tải lại
+                    </button>
                   </div>
                 </div>
               )}
@@ -446,7 +475,7 @@ export function PreviewModal({
 
           <div className="flex items-center gap-2 flex-wrap">
             {clipToast && (
-              <span className="px-2.5 py-1 rounded-full bg-amber-500/20 border border-amber-400/35 text-[11px] text-amber-200">
+              <span className="px-2.5 py-1 rounded-full bg-white/10 border border-white/20 text-[11px] text-white/90">
                 {clipToast}
               </span>
             )}
@@ -461,7 +490,7 @@ export function PreviewModal({
                       .catch((err) => showClipToast(formatError(err)));
                   }}
                   title="Đánh dấu mốc highlight để hiện trên timeline Editor (Phím B)"
-                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-xs text-amber-200 transition-colors cursor-pointer"
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/18 border border-white/20 text-xs text-white transition-colors cursor-pointer"
                 >
                   <Bookmark className="w-3.5 h-3.5" />
                   <span>Đánh dấu (B)</span>
@@ -479,7 +508,7 @@ export function PreviewModal({
                       .finally(() => setReplayBusy(false));
                   }}
                   title="Cắt nóng 60 giây vừa qua thành clip riêng trong Thư viện"
-                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-teal-500/15 hover:bg-teal-500/25 border border-teal-400/35 text-xs text-[var(--sv-accent)] transition-colors cursor-pointer disabled:opacity-50"
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/18 border border-white/20 text-xs text-white transition-colors cursor-pointer disabled:opacity-50"
                 >
                   <Scissors className="w-3.5 h-3.5" />
                   <span>Cắt 60s</span>
@@ -516,7 +545,7 @@ export function PreviewModal({
                 title="Nhảy trình phát về thời điểm đang quay mới nhất"
                 className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition-colors ${
                   behindLiveSecs > 8
-                    ? "bg-teal-500/20 border border-teal-400/40 text-[var(--sv-accent)] hover:bg-teal-500/30"
+                    ? "bg-white/20 border border-white/35 text-white hover:bg-white/25"
                     : "bg-white/10 hover:bg-white/15 text-[var(--sv-accent)] border border-white/10"
                 }`}
               >

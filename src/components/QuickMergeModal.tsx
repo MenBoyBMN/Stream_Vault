@@ -72,6 +72,11 @@ export function QuickMergeModal({
         setOutputTitle("");
         setDeleteSources(false);
         setFaststartMode("auto");
+      } else {
+        setItems([]);
+        setOutputTitle("");
+        setDeleteSources(false);
+        setFaststartMode("auto");
       }
       setError(null);
     }
@@ -89,7 +94,28 @@ export function QuickMergeModal({
     }
   }, [effectiveActiveJob, onMerged]);
 
-  useEscapeKey(open && !starting, onClose);
+  const handleClearAndReset = async () => {
+    try {
+      const cleared = await api.clearQuickMergeStatus();
+      onJobUpdated?.(cleared);
+      if (onQueueUpdated) {
+        const snap = await api.getQuickMergeQueue();
+        onQueueUpdated(snap);
+      }
+    } catch {
+      onJobUpdated?.(null);
+    }
+    setError(null);
+  };
+
+  const handleCloseDone = async () => {
+    if (effectiveActiveJob && !isRunning && queuedJobs.length === 0 && pausedJobs.length === 0) {
+      await handleClearAndReset();
+    }
+    onClose();
+  };
+
+  useEscapeKey(open && !starting, isRunning ? onClose : () => void handleCloseDone());
 
   if (!open) return null;
 
@@ -163,27 +189,6 @@ export function QuickMergeModal({
     }
   };
 
-  const handleClearAndReset = async () => {
-    try {
-      const cleared = await api.clearQuickMergeStatus();
-      onJobUpdated?.(cleared);
-      if (onQueueUpdated) {
-        const snap = await api.getQuickMergeQueue();
-        onQueueUpdated(snap);
-      }
-    } catch {
-      onJobUpdated?.(null);
-    }
-    setError(null);
-  };
-
-  const handleCloseDone = async () => {
-    if (effectiveActiveJob && !isRunning && queuedJobs.length === 0 && pausedJobs.length === 0) {
-      await handleClearAndReset();
-    }
-    onClose();
-  };
-
   const totalSize = items.reduce((s, i) => s + i.fileSizeBytes, 0);
   const totalDur = items.reduce((s, i) => s + i.durationSecs, 0);
   const isLargeMerge = totalSize > 2 * 1024 * 1024 * 1024;
@@ -199,7 +204,7 @@ export function QuickMergeModal({
   return (
     <div
       onClick={isRunning ? onClose : () => void handleCloseDone()}
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 sv-backdrop-in"
+      className="fixed inset-0 z-50 bg-[var(--sv-overlay)] flex items-center justify-center p-4 sv-backdrop-in"
     >
       <div
         onClick={(e) => e.stopPropagation()}
@@ -235,7 +240,7 @@ export function QuickMergeModal({
 
         <div className="p-5 space-y-4">
           {pausedJobs.length > 0 && (
-            <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3 flex items-center justify-between gap-3">
+            <div className="rounded-xl sv-banner sv-banner-pend p-3 flex items-center justify-between gap-3">
               <div className="text-xs text-[var(--sv-ink)]">
                 Có <strong className="text-[var(--sv-pend)]">{pausedJobs.length}</strong> đợt ghép bị gián đoạn từ phiên trước.
               </div>
@@ -313,7 +318,7 @@ export function QuickMergeModal({
                 </div>
 
                 {effectiveActiveJob.error && (
-                  <div className="rounded-lg bg-rose-500/12 border border-rose-500/30 px-3 py-2 text-xs text-[var(--sv-rec)]">
+                  <div className="rounded-lg sv-banner sv-banner-rec px-3 py-2 text-xs">
                     {effectiveActiveJob.error}
                   </div>
                 )}
@@ -356,7 +361,7 @@ export function QuickMergeModal({
                   <button
                     type="button"
                     onClick={() => void handleCancelJob()}
-                    className="px-3.5 py-2 rounded-lg bg-rose-500/12 hover:bg-rose-500/20 border border-rose-500/30 text-xs font-medium text-[var(--sv-rec)] cursor-pointer"
+                    className="sv-btn sv-btn-danger px-3.5 py-2 text-xs"
                   >
                     Hủy ghép
                   </button>
@@ -485,7 +490,7 @@ export function QuickMergeModal({
                       onClick={() => setFaststartMode(opt.id)}
                       className={`px-2 py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer ${
                         faststartMode === opt.id
-                          ? "bg-[var(--sv-accent-soft)] border-[var(--sv-accent-line)] text-[var(--sv-accent)]"
+                          ? "sv-chip-selected"
                           : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)]"
                       }`}
                     >
@@ -511,7 +516,7 @@ export function QuickMergeModal({
               </label>
 
               {error && (
-                <div className="rounded-xl bg-rose-500/12 border border-rose-500/30 px-3 py-2 text-xs text-[var(--sv-rec)]">
+                <div className="rounded-xl sv-banner sv-banner-rec px-3 py-2 text-xs">
                   {error}
                 </div>
               )}

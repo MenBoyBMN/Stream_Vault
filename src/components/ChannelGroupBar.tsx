@@ -253,7 +253,7 @@ export function ChannelGroupBar({
               onMouseDown={(e) => e.preventDefault()}
               onClick={commitRename}
               aria-label="Lưu tên nhóm"
-              className="p-1 rounded bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] cursor-pointer"
+              className="p-1 rounded bg-[var(--sv-glass-pill)] text-[var(--sv-ink)] cursor-pointer"
             >
               <Check className="w-3 h-3" />
             </button>
@@ -292,10 +292,8 @@ export function ChannelGroupBar({
                 {group.name}
               </span>
               <span
-                className={`text-[10px] font-num tabular-nums px-1.5 py-px rounded-full border shrink-0 transition-colors ${
-                  expanded
-                    ? "bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] border-[var(--sv-accent-line)]"
-                    : "sv-plat-tag"
+                className={`sv-count-badge shrink-0 transition-colors ${
+                  expanded ? "text-[var(--sv-ink-2)] font-semibold" : ""
                 }`}
               >
                 {channels.length}
@@ -303,14 +301,14 @@ export function ChannelGroupBar({
             </button>
 
             {recordingCount > 0 && (
-              <span className="inline-flex items-center gap-1 text-[10px] font-num tabular-nums px-1.5 py-px rounded-full bg-[var(--sv-rec-soft)] text-[var(--sv-rec)] border border-[var(--sv-rec-line)] shrink-0">
+              <span className="sv-status-chip text-[10px] font-num tabular-nums shrink-0">
                 <span className="w-1.5 h-1.5 rounded-full bg-[var(--sv-rec)] animate-pulse" />
                 {recordingCount} quay
               </span>
             )}
 
             {pendingCount > 0 && (
-              <span className="inline-flex items-center gap-1 text-[10px] font-num tabular-nums px-1.5 py-px rounded-full bg-[var(--sv-pend-soft)] text-[var(--sv-pend)] border border-[var(--sv-pend-line)] shrink-0">
+              <span className="sv-status-chip text-[10px] font-num tabular-nums shrink-0">
                 <span className="w-1.5 h-1.5 rounded-full bg-[var(--sv-pend)] animate-pulse" />
                 {pendingCount} duyệt
               </span>
@@ -341,7 +339,7 @@ export function ChannelGroupBar({
                     onClick={() => onMove(group.id, "up")}
                     title="Đưa nhóm lên trên"
                     aria-label={`Đưa nhóm ${group.name} lên trên`}
-                    className="w-5 h-5 rounded flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08] disabled:opacity-25 disabled:pointer-events-none cursor-pointer"
+                    className="w-5 h-5 rounded flex items-center justify-center text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] hover:bg-[var(--sv-glass-card-hover)] disabled:opacity-25 disabled:pointer-events-none cursor-pointer"
                   >
                     <ArrowUp className="w-3 h-3" />
                   </button>
@@ -351,7 +349,7 @@ export function ChannelGroupBar({
                     onClick={() => onMove(group.id, "down")}
                     title="Đưa nhóm xuống dưới"
                     aria-label={`Đưa nhóm ${group.name} xuống dưới`}
-                    className="w-5 h-5 rounded flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08] disabled:opacity-25 disabled:pointer-events-none cursor-pointer"
+                    className="w-5 h-5 rounded flex items-center justify-center text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] hover:bg-[var(--sv-glass-card-hover)] disabled:opacity-25 disabled:pointer-events-none cursor-pointer"
                   >
                     <ArrowDown className="w-3 h-3" />
                   </button>
@@ -369,7 +367,7 @@ export function ChannelGroupBar({
                     onClick={() => onDelete(group.id)}
                     title="Xóa nhóm (các kênh bên trong sẽ trở về danh sách tự do)"
                     aria-label={`Xóa nhóm ${group.name}`}
-                    className="w-5 h-5 rounded flex items-center justify-center text-zinc-400 hover:text-rose-300 hover:bg-rose-500/15 cursor-pointer"
+                    className="w-5 h-5 rounded flex items-center justify-center text-[var(--sv-ink-3)] hover:text-[var(--sv-rec)] hover:bg-[var(--sv-glass-card-hover)] cursor-pointer"
                   >
                     <Trash2 className="w-3 h-3" />
                   </button>
@@ -381,7 +379,7 @@ export function ChannelGroupBar({
                 onClick={() => onOpenPicker(group)}
                 title={`Thêm hoặc chọn kênh cho nhóm ${group.name}`}
                 aria-label={`Thêm kênh vào nhóm ${group.name}`}
-                className="w-5 h-5 rounded flex items-center justify-center text-zinc-400 hover:text-teal-300 hover:bg-teal-500/15 opacity-75 group-hover/groupbar:opacity-100 transition-colors cursor-pointer"
+                className="w-5 h-5 rounded flex items-center justify-center text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] hover:bg-[var(--sv-glass-card-hover)] opacity-75 group-hover/groupbar:opacity-100 transition-colors cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
               </button>
@@ -397,7 +395,7 @@ export function ChannelGroupBar({
             <div
               className={`rounded-[12px] border border-dashed px-3.5 py-2.5 flex items-center justify-between gap-3 transition-colors ${
                 isChannelDragOver
-                  ? "border-[var(--sv-accent-line)] bg-[var(--sv-accent-soft)] text-[var(--sv-accent)]"
+                  ? "sv-chip-selected"
                   : "border-[var(--sv-border-strong)] sv-well text-[var(--sv-ink-3)]"
               }`}
             >

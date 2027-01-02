@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import {
   CheckCircle2,
   Cloud,
@@ -9,6 +10,7 @@ import {
 } from "lucide-react";
 import { useEscapeKey } from "../hooks/useEscapeKey";
 import { formatBytes } from "../lib/format";
+import { ModalPortal } from "./ui/ModalPortal";
 import type { CloudUploadJob } from "../types";
 
 interface CloudUploadQueueDrawerProps {
@@ -28,8 +30,23 @@ export function CloudUploadQueueDrawer({
   onRetryJob,
   onClearFinished,
 }: CloudUploadQueueDrawerProps) {
+  const [pendingIds, setPendingIds] = useState<Set<string>>(new Set());
+  useEffect(() => {
+    setPendingIds((prev) => {
+      if (prev.size === 0) return prev;
+      return new Set();
+    });
+  }, [jobs]);
   useEscapeKey(open, onClose);
   if (!open) return null;
+
+  const markPending = (jobId: string) => {
+    setPendingIds((prev) => {
+      const next = new Set(prev);
+      next.add(jobId);
+      return next;
+    });
+  };
 
   const hasFinished = jobs.some(
     (j) =>
@@ -37,7 +54,8 @@ export function CloudUploadQueueDrawer({
   );
 
   return (
-    <div className="fixed bottom-4 right-4 z-40 w-[380px] max-w-[calc(100vw-2rem)] max-h-[60vh] flex flex-col rounded-2xl sv-glass-float border border-[var(--sv-border-strong)] shadow-2xl overflow-hidden sv-sheet-up">
+    <ModalPortal>
+    <div className="fixed bottom-4 right-4 z-50 w-[380px] max-w-[calc(100vw-2rem)] max-h-[60vh] flex flex-col rounded-2xl sv-glass-float border border-[var(--sv-border-strong)] shadow-2xl overflow-hidden sv-sheet-up">
       <div className="px-4 py-2.5 border-b border-[var(--sv-border)] flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-xs font-semibold text-[var(--sv-ink)]">
           <Cloud className="w-4 h-4 text-[var(--sv-accent)]" />
@@ -91,9 +109,14 @@ export function CloudUploadQueueDrawer({
                     {isActive && (
                       <button
                         type="button"
-                        onClick={() => onCancelJob(job.jobId)}
+                        disabled={pendingIds.has(job.jobId)}
+                        onClick={() => {
+                          if (pendingIds.has(job.jobId)) return;
+                          markPending(job.jobId);
+                          onCancelJob(job.jobId);
+                        }}
                         title="Hủy"
-                        className="p-1 rounded text-[var(--sv-ink-3)] hover:text-[var(--sv-rec)] cursor-pointer"
+                        className="p-1 rounded text-[var(--sv-ink-3)] hover:text-[var(--sv-rec)] disabled:opacity-40 cursor-pointer"
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>
@@ -101,9 +124,14 @@ export function CloudUploadQueueDrawer({
                     {(job.status === "failed" || job.status === "cancelled") && (
                       <button
                         type="button"
-                        onClick={() => onRetryJob(job.jobId)}
+                        disabled={pendingIds.has(job.jobId)}
+                        onClick={() => {
+                          if (pendingIds.has(job.jobId)) return;
+                          markPending(job.jobId);
+                          onRetryJob(job.jobId);
+                        }}
                         title="Thử lại"
-                        className="p-1 rounded text-[var(--sv-accent)] hover:bg-[var(--sv-accent-soft)] cursor-pointer"
+                        className="p-1 rounded text-[var(--sv-ink-2)] hover:text-[var(--sv-ink)] hover:bg-[var(--sv-glass-card-hover)] disabled:opacity-40 cursor-pointer"
                       >
                         <RotateCcw className="w-3.5 h-3.5" />
                       </button>
@@ -160,5 +188,6 @@ export function CloudUploadQueueDrawer({
         )}
       </div>
     </div>
+    </ModalPortal>
   );
 }

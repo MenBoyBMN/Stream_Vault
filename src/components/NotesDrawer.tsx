@@ -36,20 +36,20 @@ const TAG_META: {
   {
     id: "idea",
     label: "Ý tưởng",
-    pillClass: "bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] border-[var(--sv-accent-line)]",
-    activeClass: "bg-teal-500/22 text-[var(--sv-accent)] border-[var(--sv-accent-line)]",
+    pillClass: "bg-[var(--sv-tag-bg)] text-[var(--sv-ink-2)] border-[var(--sv-border)]",
+    activeClass: "sv-chip-selected",
   },
   {
     id: "bugfix",
     label: "Sửa lỗi",
-    pillClass: "bg-rose-500/12 text-[var(--sv-rec)] border-rose-500/30",
-    activeClass: "bg-rose-500/22 text-[var(--sv-rec)] border-rose-400/50",
+    pillClass: "bg-[var(--sv-tag-bg)] text-[var(--sv-ink-2)] border-[var(--sv-border)]",
+    activeClass: "sv-chip-selected",
   },
   {
     id: "channel",
     label: "Kênh",
-    pillClass: "bg-sky-500/12 text-sky-300 border-sky-500/30",
-    activeClass: "bg-sky-500/22 text-sky-200 border-sky-400/50",
+    pillClass: "bg-[var(--sv-tag-bg)] text-[var(--sv-ink-2)] border-[var(--sv-border)]",
+    activeClass: "sv-chip-selected",
   },
   {
     id: "general",
@@ -122,10 +122,21 @@ export function NotesDrawer({
   const [wide, setWide] = useState(false);
   const [search, setSearch] = useState("");
   const [tagFilter, setTagFilter] = useState<NoteTag | "all">("all");
-  const [copied, setCopied] = useState(false);
+  const [exported, setExported] = useState(false);
+  const [copiedNote, setCopiedNote] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const savedNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const exportedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copiedNoteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const closingRef = useRef(false);
+  const notesLoadedRef = useRef(false);
+  const notesRef = useRef<QuickNote[]>([]);
+  useEffect(() => {
+    notesRef.current = notes;
+  }, [notes]);
   const saveInFlightRef = useRef<Promise<QuickNote | null> | null>(null);
   const draftVersionRef = useRef(0);
   const activeIdRef = useRef<string | null>(activeId);
@@ -135,6 +146,23 @@ export function NotesDrawer({
   useEffect(() => {
     draftVersionRef.current += 1;
   }, [draftTitle, draftContent, draftTag, draftPinned]);
+  useEffect(() => {
+    if (open) closingRef.current = false;
+  }, [open]);
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      if (savedNoticeTimerRef.current) clearTimeout(savedNoticeTimerRef.current);
+      if (exportedTimerRef.current) clearTimeout(exportedTimerRef.current);
+      if (copiedNoteTimerRef.current) clearTimeout(copiedNoteTimerRef.current);
+      if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+    };
+  }, []);
+  useEffect(() => {
+    if (notesLoadedRef.current) {
+      onNotesCountChange?.(notes.length);
+    }
+  }, [notes.length, onNotesCountChange]);
 
   const hydrateDraft = useCallback((note: QuickNote | null) => {
     const nextId = note?.id ?? null;
@@ -153,8 +181,8 @@ export function NotesDrawer({
       setError(null);
       try {
         const list = sortNotes(await api.listNotes());
+        notesLoadedRef.current = true;
         setNotes(list);
-        onNotesCountChange?.(list.length);
         const targetId = selectId ?? activeIdRef.current;
         const found = targetId ? list.find((n) => n.id === targetId) : undefined;
         hydrateDraft(found ?? list[0] ?? null);
@@ -164,7 +192,7 @@ export function NotesDrawer({
         setLoading(false);
       }
     },
-    [hydrateDraft, onNotesCountChange]
+    [hydrateDraft]
   );
 
   useEffect(() => {
@@ -213,14 +241,13 @@ export function NotesDrawer({
           });
           setNotes((prev) => {
             const exists = prev.some((n) => n.id === saved.id);
-            const next = sortNotes(
+            return sortNotes(
               exists
                 ? prev.map((n) => (n.id === saved.id ? saved : n))
                 : [saved, ...prev]
             );
-            onNotesCountChange?.(next.length);
-            return next;
           });
+          notesLoadedRef.current = true;
           if (!targetId) {
             activeIdRef.current = saved.id;
             setActiveId(saved.id);
@@ -229,7 +256,8 @@ export function NotesDrawer({
             setDirty(false);
           }
           setSavedNotice(true);
-          setTimeout(() => setSavedNotice(false), 1400);
+          if (savedNoticeTimerRef.current) clearTimeout(savedNoticeTimerRef.current);
+          savedNoticeTimerRef.current = setTimeout(() => setSavedNotice(false), 1400);
           return saved;
         } catch (err) {
           setError(formatError(err));
@@ -247,7 +275,6 @@ export function NotesDrawer({
       draftContent,
       draftTag,
       draftPinned,
-      onNotesCountChange,
     ]
   );
 
@@ -264,10 +291,16 @@ export function NotesDrawer({
   }, [open, dirty, draftTitle, draftContent, draftTag, draftPinned, persistDraft]);
 
   const handleClose = useCallback(async () => {
-    if (dirty) {
-      await persistDraft();
+    if (closingRef.current) return;
+    closingRef.current = true;
+    try {
+      if (dirty) {
+        await persistDraft();
+      }
+      onClose();
+    } finally {
+      closingRef.current = false;
     }
-    onClose();
   }, [dirty, persistDraft, onClose]);
 
   useEscapeKey(open, () => {
@@ -293,13 +326,11 @@ export function NotesDrawer({
         tag: tagFilter === "all" ? "idea" : tagFilter,
         pinned: false,
       });
-      setNotes((prev) => {
-        const next = sortNotes([created, ...prev]);
-        onNotesCountChange?.(next.length);
-        return next;
-      });
+      notesLoadedRef.current = true;
+      setNotes((prev) => sortNotes([created, ...prev]));
       hydrateDraft(created);
-      setTimeout(() => textareaRef.current?.focus(), 20);
+      if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+      focusTimerRef.current = setTimeout(() => textareaRef.current?.focus(), 20);
     } catch (err) {
       setError(formatError(err));
     }
@@ -315,15 +346,11 @@ export function NotesDrawer({
     }
     try {
       await api.deleteNote(id);
-      let nextActive: QuickNote | null = null;
-      setNotes((prev) => {
-        const remaining = prev.filter((n) => n.id !== id);
-        nextActive = remaining[0] ?? null;
-        onNotesCountChange?.(remaining.length);
-        return remaining;
-      });
+      const remaining = notesRef.current.filter((n) => n.id !== id);
+      notesLoadedRef.current = true;
+      setNotes(remaining);
       if (activeIdRef.current === id) {
-        hydrateDraft(nextActive);
+        hydrateDraft(remaining[0] ?? null);
       }
     } catch (err) {
       setError(formatError(err));
@@ -336,7 +363,8 @@ export function NotesDrawer({
     const nextContent = `${draftContent}${prefix}- [ ] `;
     setDraftContent(nextContent);
     setDirty(true);
-    setTimeout(() => {
+    if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+    focusTimerRef.current = setTimeout(() => {
       if (textareaRef.current) {
         textareaRef.current.focus();
         textareaRef.current.selectionStart = nextContent.length;
@@ -384,8 +412,9 @@ export function NotesDrawer({
         return;
       }
       await api.exportNotesToFile(chosen, md);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
+      setExported(true);
+      if (exportedTimerRef.current) clearTimeout(exportedTimerRef.current);
+      exportedTimerRef.current = setTimeout(() => setExported(false), 1600);
       return;
     } catch (err) {
       setError(formatError(err));
@@ -412,7 +441,7 @@ export function NotesDrawer({
   return (
     <div
       onClick={() => void handleClose()}
-      className="fixed inset-0 z-50 bg-[var(--sv-overlay)] backdrop-blur-xs flex justify-end sv-backdrop-in"
+      className="fixed inset-0 z-50 bg-[var(--sv-overlay)] flex justify-end sv-backdrop-in"
     >
       <aside
         role="dialog"
@@ -458,10 +487,10 @@ export function NotesDrawer({
             <button
               type="button"
               onClick={handleExportMarkdown}
-              title="Copy toàn bộ ghi chú dạng Markdown (.md)"
+              title="Xuất toàn bộ ghi chú ra file Markdown (.md)"
               className="p-1.5 rounded-lg text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] hover:bg-[var(--sv-glass-card-hover)] cursor-pointer"
             >
-              {copied ? (
+              {exported ? (
                 <Check className="w-4 h-4 text-[var(--sv-ok)]" />
               ) : (
                 <Download className="w-4 h-4" />
@@ -492,7 +521,7 @@ export function NotesDrawer({
         </div>
 
         {error && (
-          <div className="mx-3 mt-2.5 rounded-lg bg-rose-500/15 border border-rose-500/30 px-3 py-2 text-xs text-[var(--sv-rec)]">
+          <div className="mx-3 mt-2.5 rounded-lg sv-banner sv-banner-rec px-3 py-2 text-xs">
             {error}
           </div>
         )}
@@ -571,7 +600,7 @@ export function NotesDrawer({
                   onClick={() => void handleSelectNote(n)}
                   className={`px-3.5 py-2 flex items-start justify-between gap-2 cursor-pointer transition-colors ${
                     selected
-                      ? "bg-[var(--sv-accent-soft)]"
+                      ? "bg-[var(--sv-glass-card-hover)]"
                       : "hover:bg-[var(--sv-bg-well)]"
                   }`}
                 >
@@ -600,7 +629,7 @@ export function NotesDrawer({
                       void handleDeleteNote(n.id);
                     }}
                     aria-label={`Xóa ghi chú ${n.title}`}
-                    className="p-1 rounded text-[var(--sv-ink-3)] hover:text-[var(--sv-rec)] hover:bg-rose-500/15 shrink-0 cursor-pointer"
+                    className="p-1 rounded text-[var(--sv-ink-3)] hover:text-[var(--sv-rec)] hover:bg-[var(--sv-glass-card-hover)] shrink-0 cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -635,7 +664,7 @@ export function NotesDrawer({
               aria-label={draftPinned ? "Bỏ ghim" : "Ghim lên đầu"}
               className={`p-2 rounded-lg border transition-colors cursor-pointer ${
                 draftPinned
-                  ? "bg-amber-500/15 border-amber-500/40 text-[var(--sv-pend)]"
+                  ? "sv-chip-selected"
                   : "bg-[var(--sv-glass-card)] border-[var(--sv-border)] text-[var(--sv-ink-3)] hover:text-[var(--sv-ink-2)]"
               }`}
             >
@@ -681,16 +710,24 @@ export function NotesDrawer({
                 type="button"
                 onClick={() => {
                   const text = `${draftTitle ? `# ${draftTitle}\n\n` : ""}${draftContent}`;
-                  void navigator.clipboard.writeText(text).then(() => {
-                    setCopied(true);
-                    setTimeout(() => setCopied(false), 1400);
-                  });
+                  void navigator.clipboard
+                    .writeText(text)
+                    .then(() => {
+                      setCopiedNote(true);
+                      if (copiedNoteTimerRef.current) clearTimeout(copiedNoteTimerRef.current);
+                      copiedNoteTimerRef.current = setTimeout(() => setCopiedNote(false), 1400);
+                    })
+                    .catch((err) => setError(formatError(err)));
                 }}
                 title="Copy ghi chú hiện tại"
                 className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[var(--sv-glass-card)] hover:bg-[var(--sv-glass-card-hover)] border border-[var(--sv-border)] text-[11px] text-[var(--sv-ink-2)] cursor-pointer"
               >
-                <Copy className="w-3 h-3 text-[var(--sv-ink-3)]" />
-                <span>Copy</span>
+                {copiedNote ? (
+                  <Check className="w-3 h-3 text-[var(--sv-ok)]" />
+                ) : (
+                  <Copy className="w-3 h-3 text-[var(--sv-ink-3)]" />
+                )}
+                <span>{copiedNote ? "Đã copy" : "Copy"}</span>
               </button>
             </div>
           </div>

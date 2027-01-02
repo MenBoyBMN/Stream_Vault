@@ -353,21 +353,50 @@ pub async fn resolve_channel_url_async(
     force_ipv4: bool,
 ) -> Result<ParsedChannel, String> {
     if let Some(model_url) = parse_camspanel_model_url(raw_url)? {
-        let mut builder = reqwest::Client::builder()
-            .use_native_tls()
-            .timeout(std::time::Duration::from_secs(8))
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
-        if force_ipv4 && !is_ipv6_proxy_url(effective_proxy) {
-            builder = builder.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-        }
-        if let Some(proxy_str) = effective_proxy.map(str::trim).filter(|s| !s.is_empty()) {
-            let proxy = reqwest::Proxy::all(proxy_str)
-                .map_err(|e| format!("Cấu hình Proxy chuyên dụng không hợp lệ: {}", e))?;
-            builder = builder.proxy(proxy);
-        }
-        let client = builder
-            .build()
-            .map_err(|e| format!("Không khởi tạo được HTTP client để đọc CamsPanel: {}", e))?;
+        type CamsPanelClientCache =
+            std::sync::Mutex<std::collections::HashMap<(Option<String>, bool), reqwest::Client>>;
+        static CLIENT_CACHE: std::sync::OnceLock<CamsPanelClientCache> =
+            std::sync::OnceLock::new();
+        let proxy_key = effective_proxy
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let key = (proxy_key.clone(), force_ipv4);
+        let cache = CLIENT_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let client = if let Ok(guard) = cache.lock() {
+            guard.get(&key).cloned()
+        } else {
+            None
+        };
+        let client = match client {
+            Some(c) => c,
+            None => {
+                let mut builder = reqwest::Client::builder()
+                    .use_native_tls()
+                    .timeout(std::time::Duration::from_secs(8))
+                    .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+                if force_ipv4 && !is_ipv6_proxy_url(effective_proxy) {
+                    builder = builder.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+                }
+                if let Some(ref proxy_str) = proxy_key {
+                    let proxy = reqwest::Proxy::all(proxy_str)
+                        .map_err(|e| format!("Cấu hình Proxy chuyên dụng không hợp lệ: {}", e))?;
+                    builder = builder.proxy(proxy);
+                } else {
+                    builder = builder.no_proxy();
+                }
+                let built = builder
+                    .build()
+                    .map_err(|e| format!("Không khởi tạo được HTTP client để đọc CamsPanel: {}", e))?;
+                if let Ok(mut guard) = cache.lock() {
+                    if guard.len() >= 16 {
+                        guard.clear();
+                    }
+                    guard.insert(key, built.clone());
+                }
+                built
+            }
+        };
         let resp = client.get(&model_url).send().await.map_err(|e| {
             format!(
                 "Không kết nối được tới CamsPanel ({}). Hãy thử bật WARP/VPN hoặc kiểm tra Proxy chuyên dụng.",
@@ -913,7 +942,8 @@ pub fn parse_channel_url(raw_url: &str) -> Result<ParsedChannel, String> {
                         "cams/",
                         "live/",
                     ] {
-                        if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+                        if s.get(..prefix.len())
+                            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
                         {
                             s = s[prefix.len()..].trim_start_matches('/');
                             break;
@@ -2021,5 +2051,11 @@ mod tests {
                 err
             );
         }
+    }
+
+    #[test]
+    fn parse_channel_url_handles_multibyte_mfc_fragment_without_panic() {
+        let _ = parse_channel_url("https://www.myfreecams.com/#đăng_nhập_mfc");
+        let _ = parse_channel_url("https://www.myfreecams.com/#môđun");
     }
 }

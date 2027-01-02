@@ -145,6 +145,7 @@ export function PrivacyBossPinSection({
           </div>
           <ToggleSwitch
             checked={bossEnabled}
+            disabled={savingBoss}
             onChange={(checked) => {
               setBossEnabled(checked);
               void handleSaveBossKey(checked, bossShortcut);
@@ -160,6 +161,12 @@ export function PrivacyBossPinSection({
                 type="text"
                 value={bossShortcut}
                 onChange={(e) => setBossShortcut(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void handleSaveBossKey();
+                  }
+                }}
                 placeholder="Ctrl+Shift+H"
                 className="w-44 rounded-lg bg-[var(--sv-bg-well)] border border-[var(--sv-border)] px-2.5 py-1.5 text-xs font-mono text-[var(--sv-ink)]"
               />
@@ -236,6 +243,12 @@ export function PrivacyBossPinSection({
                 onChange={(e) =>
                   setCurrentPin(e.target.value.replace(/\D/g, ""))
                 }
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void handleSetPin();
+                  }
+                }}
                 placeholder="••••"
                 className="w-full rounded-lg bg-[var(--sv-bg-well)] border border-[var(--sv-border)] px-2.5 py-1.5 text-xs font-mono text-[var(--sv-ink)]"
               />
@@ -251,6 +264,12 @@ export function PrivacyBossPinSection({
               maxLength={6}
               value={newPin}
               onChange={(e) => setNewPin(e.target.value.replace(/\D/g, ""))}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void handleSetPin();
+                }
+              }}
               placeholder="••••"
               className="w-full rounded-lg bg-[var(--sv-bg-well)] border border-[var(--sv-border)] px-2.5 py-1.5 text-xs font-mono text-[var(--sv-ink)]"
             />
@@ -314,7 +333,7 @@ export function PrivacyBossPinSection({
               type="button"
               disabled={savingPin || currentPin.length < 4}
               onClick={() => void handleDisablePin()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-500/12 border border-rose-500/30 text-xs text-[var(--sv-rec)] cursor-pointer disabled:opacity-50"
+              className="sv-btn sv-btn-danger px-3 py-1.5 text-xs disabled:opacity-50"
             >
               <Unlock className="w-3 h-3" />
               <span>Tắt khóa PIN</span>
@@ -327,8 +346,8 @@ export function PrivacyBossPinSection({
         <div
           className={`rounded-xl border px-3 py-2 text-xs ${
             feedback.type === "ok"
-              ? "bg-emerald-500/12 border-emerald-500/30 text-[var(--sv-ok)]"
-              : "bg-rose-500/12 border-rose-500/30 text-[var(--sv-rec)]"
+              ? "sv-banner sv-banner-ok"
+              : "sv-banner sv-banner-rec"
           }`}
         >
           {feedback.text}

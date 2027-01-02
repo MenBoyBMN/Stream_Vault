@@ -1,6 +1,5 @@
-import { useEffect, useState } from "react";
-import { Package } from "lucide-react";
-import { AnimatePresence, motion } from "motion/react";
+import { memo, useEffect, useState } from "react";
+import { Cloud, Download, Package } from "lucide-react";
 import { api } from "../lib/api";
 import { formatBytes } from "../lib/format";
 import type { EngineStatus, SystemPerfMetrics } from "../types";
@@ -10,6 +9,7 @@ import {
 } from "../hooks/useTheme";
 import {
   SvBellIcon,
+  SvChevronIcon,
   SvDiskIcon,
   SvEditorIcon,
   SvImportIcon,
@@ -62,7 +62,7 @@ interface SidebarProps {
   onToggleTheme?: () => void;
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   activeTab,
   onSelectTab,
   recordingCount,
@@ -96,6 +96,7 @@ export function Sidebar({
   onToggleTheme,
 }: SidebarProps) {
   const [polledPerf, setPolledPerf] = useState<SystemPerfMetrics | null>(null);
+  const [perfExpanded, setPerfExpanded] = useState(false);
   const systemPerf = systemPerfProp !== undefined ? systemPerfProp : polledPerf;
 
   useEffect(() => {
@@ -376,8 +377,8 @@ export function Sidebar({
   const storageSummaryContent = (
     <>
       {/* Tier 1: Video Storage Quota (Box / Warehouse icon) */}
-      <div className="space-y-1.5">
-        <div className="flex items-center justify-between gap-2 min-w-0">
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2 min-w-0 leading-[1.35]">
           <span className="flex items-center gap-1.5 min-w-0">
             <Package
               aria-hidden="true"
@@ -394,11 +395,7 @@ export function Sidebar({
             </span>
           </span>
           <span
-            className={`shrink-0 font-num tabular-nums text-[10.5px] font-semibold ${
-              storageTone === "normal"
-                ? "text-[var(--sv-accent)]"
-                : percentTextClass
-            }`}
+            className={`shrink-0 font-num tabular-nums text-[10.5px] font-semibold ${percentTextClass}`}
           >
             {rightMetaLabel}
           </span>
@@ -415,21 +412,18 @@ export function Sidebar({
           aria-valuemax={100}
           aria-valuenow={Math.min(100, Math.round(rawPercent))}
           className="w-full h-[4px] rounded-full overflow-hidden"
-          style={{
-            background: "var(--sv-track)",
-            boxShadow: "inset 0 0 0 0.5px rgba(255, 255, 255, 0.06)",
-          }}
+          style={{ background: "var(--sv-track)" }}
         >
           <div
-            className="h-full rounded-full transition-[width,background-color] duration-300 ease-out"
+            className="sv-progress-fill"
             style={{
-              width: `${clampedBarPercent}%`,
+              transform: `scaleX(${clampedBarPercent / 100})`,
               background: barColor,
             }}
           />
         </div>
 
-        <div className="flex items-baseline justify-between gap-1.5 min-w-0 text-[10px] font-num tabular-nums leading-none">
+        <div className="flex items-baseline justify-between gap-1.5 min-w-0 text-[10px] font-num tabular-nums leading-[1.35]">
           <span className={`truncate font-semibold ${primaryTextClass}`}>
             {formatBytes(usedBytes)}
             <span className="text-[var(--sv-ink-3)] font-normal">
@@ -453,46 +447,31 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* Hairline divider separating quota vs physical disk */}
+      {/* Hairline divider separating quota vs physical drives */}
       <div className="h-px bg-[var(--sv-border)]" aria-hidden="true" />
 
-      {/* Tier 2: Physical Disk Free Space (Hard drive icon) */}
-      <div className="flex items-center justify-between gap-1.5 min-w-0 leading-none">
-        <span className="flex items-center gap-1 min-w-0">
-          <SvDiskIcon
-            aria-hidden="true"
-            className={`w-3.5 h-3.5 shrink-0 transition-colors ${
-              diskBelowSafe
-                ? "text-[var(--sv-rec)]"
-                : "text-[var(--sv-ink-3)] group-hover:text-[var(--sv-ink-2)]"
-            }`}
-          />
-          <span
-            className={`text-[10.5px] font-semibold truncate ${
-              diskBelowSafe
-                ? "text-[var(--sv-rec)]"
-                : "text-[var(--sv-ink-3)]"
-            }`}
-          >
-            Ổ đĩa
-          </span>
-        </span>
-        <span className="flex items-center gap-1 shrink-0 min-w-0">
-          {scratchActive && (
+      {/* Tier 2: Physical Drives (separate clean rows so Vietnamese diacritics & SSD never crowd) */}
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between gap-2 min-w-0 leading-[1.4]">
+          <span className="flex items-center gap-1.5 min-w-0">
+            <SvDiskIcon
+              aria-hidden="true"
+              className={`w-3.5 h-3.5 shrink-0 transition-colors ${
+                diskBelowSafe
+                  ? "text-[var(--sv-rec)]"
+                  : "text-[var(--sv-ink-3)] group-hover:text-[var(--sv-ink-2)]"
+              }`}
+            />
             <span
-              data-testid="sidebar-ssd-badge"
-              title={`SSD tạm còn trống: ${formatBytes(scratchFreeBytes)} (ngưỡng ${scratchMinFreeGb} GB)`}
-              className={`px-1 py-[1px] rounded text-[9px] font-num tabular-nums font-semibold leading-tight border ${
-                scratchCriticalSpace
-                  ? "text-[var(--sv-rec)] bg-rose-500/12 border-rose-500/30"
-                  : scratchLowSpace
-                  ? "text-[var(--sv-pend)] bg-amber-500/12 border-amber-500/30"
-                  : "text-[var(--sv-accent)] bg-[var(--sv-accent-soft)] border-[var(--sv-accent)]/25"
+              className={`text-[10.5px] font-medium whitespace-nowrap ${
+                diskBelowSafe
+                  ? "text-[var(--sv-rec)]"
+                  : "text-[var(--sv-ink-3)]"
               }`}
             >
-              SSD: {formatCompactBytes(scratchFreeBytes)}
+              Ổ đĩa
             </span>
-          )}
+          </span>
           <span
             className={`shrink-0 text-[10.5px] font-num tabular-nums font-semibold whitespace-nowrap ${
               diskBelowSafe
@@ -502,7 +481,41 @@ export function Sidebar({
           >
             {formatBytes(diskFreeBytes)}
           </span>
-        </span>
+        </div>
+
+        {scratchActive && (
+          <div className="flex items-center justify-between gap-2 min-w-0 leading-[1.4]">
+            <span className="flex items-center gap-1.5 min-w-0">
+              <span
+                aria-hidden="true"
+                className="w-1.5 h-1.5 rounded-full shrink-0 ml-1 mr-0.5"
+                style={{
+                  background: scratchCriticalSpace
+                    ? "var(--sv-rec)"
+                    : scratchLowSpace
+                    ? "var(--sv-pend)"
+                    : "var(--sv-ok)",
+                }}
+              />
+              <span className="text-[10.5px] font-medium text-[var(--sv-ink-3)] whitespace-nowrap">
+                Bộ nhớ tạm
+              </span>
+            </span>
+            <span
+              data-testid="sidebar-ssd-badge"
+              title={`SSD tạm còn trống: ${formatBytes(scratchFreeBytes)} (ngưỡng ${scratchMinFreeGb} GB)`}
+              className={`shrink-0 text-[10.5px] font-num tabular-nums font-semibold whitespace-nowrap ${
+                scratchCriticalSpace
+                  ? "text-[var(--sv-rec)]"
+                  : scratchLowSpace
+                  ? "text-[var(--sv-pend)]"
+                  : "text-[var(--sv-ink-2)]"
+              }`}
+            >
+              SSD: {formatCompactBytes(scratchFreeBytes)}
+            </span>
+          </div>
+        )}
       </div>
     </>
   );
@@ -511,25 +524,16 @@ export function Sidebar({
     <aside className="w-[222px] shrink-0 rounded-[15px] sv-glass-sidebar flex flex-col justify-between p-3 select-none">
       <div>
         <div className="flex items-center gap-2.5 px-2 pt-1.5 pb-4">
-          <motion.div
-            whileHover={{ scale: 1.07, rotate: -5 }}
-            whileTap={{ scale: 0.93 }}
-            transition={{ type: "spring", stiffness: 420, damping: 20 }}
-            className="w-8 h-8 rounded-[10px] flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+          <div
+            className="w-8 h-8 rounded-[9px] flex items-center justify-center shrink-0 transition-transform duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:scale-[1.04] active:scale-95"
             style={{
               background:
-                recordingCount > 0
-                  ? "var(--sv-rec)"
-                  : "linear-gradient(145deg, var(--sv-accent), var(--sv-accent-2))",
-              color: "#ffffff",
-              boxShadow:
-                recordingCount > 0
-                  ? "0 6px 18px -6px var(--sv-rec)"
-                  : "var(--sv-accent-glow)",
+                recordingCount > 0 ? "var(--sv-rec)" : "var(--sv-accent)",
+              color: recordingCount > 0 ? "#ffffff" : "var(--sv-ink-inv)",
             }}
           >
-            <SvLogoIcon className="w-[18px] h-[18px]" />
-          </motion.div>
+            <SvLogoIcon className="w-[17px] h-[17px]" />
+          </div>
 
           <div className="min-w-0 flex-1">
             <div className="text-[14.5px] font-bold tracking-tight text-[var(--sv-ink)] leading-tight">
@@ -538,10 +542,8 @@ export function Sidebar({
             <div className="text-[10.5px] text-[var(--sv-ink-3)] flex items-center gap-1 mt-0.5 truncate">
               {discreetMode ? (
                 <>
-                  <SvShieldIcon className="w-3 h-3 text-[var(--sv-accent)] shrink-0" />
-                  <span className="truncate text-[var(--sv-accent)] font-medium">
-                    Chế độ kín đáo
-                  </span>
+                  <SvShieldIcon className="w-3 h-3 text-[var(--sv-ink-3)] shrink-0" />
+                  <span className="truncate">Chế độ kín đáo</span>
                 </>
               ) : recordingCount > 0 ? (
                 <span className="text-[var(--sv-rec)] font-medium font-num tabular-nums">
@@ -607,14 +609,14 @@ export function Sidebar({
 
                 {item.badge !== undefined && (
                   <span
-                    className={`relative z-10 text-[10.5px] font-num tabular-nums px-1.5 py-[1px] rounded-full border ${
+                    className={`relative z-10 text-[10.5px] font-num tabular-nums px-1.5 py-[1px] rounded-full ${
                       item.id === "channels" && recordingCount > 0
-                        ? "bg-[var(--sv-rec-soft)] text-[var(--sv-rec)] border-[var(--sv-rec-line)] font-semibold"
+                        ? "bg-[var(--sv-tag-bg)] text-[var(--sv-rec)] border border-[var(--sv-border-strong)] font-semibold"
                         : item.id === "logs" && !active && unreadLogErrorCount > 0
-                        ? "bg-[var(--sv-rec-soft)] text-[var(--sv-rec)] border-[var(--sv-rec-line)]"
+                        ? "bg-[var(--sv-tag-bg)] text-[var(--sv-rec)] border border-[var(--sv-border-strong)] font-semibold"
                         : active
-                        ? "bg-[var(--sv-accent-soft)] text-[var(--sv-accent)] border-[var(--sv-accent-line)]"
-                        : "bg-[var(--sv-bg-well)] text-[var(--sv-ink-3)] border-[var(--sv-border)]"
+                        ? "text-[var(--sv-ink-2)] font-semibold"
+                        : "text-[var(--sv-ink-3)]"
                     }`}
                   >
                     {item.badge}
@@ -628,22 +630,28 @@ export function Sidebar({
 
       <div className="space-y-2 pt-3 border-t border-[var(--sv-border)]">
         {(onOpenCloudQueue || onOpenVodModal) && (
-          <div className="grid grid-cols-2 gap-1.5">
+          <div className="grid grid-cols-2 p-0.5 rounded-[10px] sv-well gap-0.5">
             {onOpenCloudQueue && (
               <button
                 type="button"
                 onClick={onOpenCloudQueue}
                 title="Mở hàng đợi đẩy Google Drive"
-                className={`flex items-center justify-between gap-1 px-2 py-1.5 rounded-[9px] border text-[10.5px] font-medium cursor-pointer transition-colors ${
+                className={`flex items-center justify-between gap-1 px-2 py-1.5 rounded-[8px] text-[11px] font-medium cursor-pointer transition-colors ${
                   cloudUploadActiveCount > 0
-                    ? "bg-[var(--sv-accent-soft)] border-[var(--sv-accent-line)] text-[var(--sv-accent)]"
-                    : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] text-[var(--sv-ink-2)] hover:bg-[var(--sv-glass-pill)]"
+                    ? "bg-[var(--sv-glass-pill)] text-[var(--sv-ink)]"
+                    : "text-[var(--sv-ink-2)] hover:text-[var(--sv-ink)] hover:bg-[var(--sv-glass-pill)]"
                 }`}
               >
-                <span className="truncate">Drive</span>
-                <span className="font-num tabular-nums text-[10px]">
+                <span className="flex items-center gap-1.5 min-w-0">
+                  <Cloud className="w-3 h-3 text-[var(--sv-ink-3)] shrink-0" />
+                  <span className="truncate">Drive</span>
+                </span>
+                <span className="font-num tabular-nums text-[10px] text-[var(--sv-ink-3)] flex items-center gap-1">
+                  {cloudUploadActiveCount > 0 && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--sv-accent)] animate-pulse" />
+                  )}
                   {cloudUploadActiveCount > 0
-                    ? `${cloudUploadActiveCount}↻`
+                    ? cloudUploadActiveCount
                     : cloudUploadTotalCount > 0
                     ? cloudUploadTotalCount
                     : "—"}
@@ -655,16 +663,22 @@ export function Sidebar({
                 type="button"
                 onClick={onOpenVodModal}
                 title="Mở trình tải video lẻ / VOD"
-                className={`flex items-center justify-between gap-1 px-2 py-1.5 rounded-[9px] border text-[10.5px] font-medium cursor-pointer transition-colors ${
+                className={`flex items-center justify-between gap-1 px-2 py-1.5 rounded-[8px] text-[11px] font-medium cursor-pointer transition-colors ${
                   vodDownloadActiveCount > 0
-                    ? "bg-[var(--sv-accent-soft)] border-[var(--sv-accent-line)] text-[var(--sv-accent)]"
-                    : "bg-[var(--sv-bg-well)] border-[var(--sv-border)] text-[var(--sv-ink-2)] hover:bg-[var(--sv-glass-pill)]"
+                    ? "bg-[var(--sv-glass-pill)] text-[var(--sv-ink)]"
+                    : "text-[var(--sv-ink-2)] hover:text-[var(--sv-ink)] hover:bg-[var(--sv-glass-pill)]"
                 }`}
               >
-                <span className="truncate">VOD</span>
-                <span className="font-num tabular-nums text-[10px]">
+                <span className="flex items-center gap-1.5 min-w-0">
+                  <Download className="w-3 h-3 text-[var(--sv-ink-3)] shrink-0" />
+                  <span className="truncate">VOD</span>
+                </span>
+                <span className="font-num tabular-nums text-[10px] text-[var(--sv-ink-3)] flex items-center gap-1">
+                  {vodDownloadActiveCount > 0 && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--sv-accent)] animate-pulse" />
+                  )}
                   {vodDownloadActiveCount > 0
-                    ? `${vodDownloadActiveCount}↓`
+                    ? vodDownloadActiveCount
                     : vodDownloadTotalCount > 0
                     ? vodDownloadTotalCount
                     : "+"}
@@ -678,13 +692,13 @@ export function Sidebar({
           <button
             type="button"
             onClick={onClickPending}
-            className="w-full flex items-center justify-between text-xs px-3 py-2 rounded-[10px] sv-btn-pend cursor-pointer transition-[filter,transform] duration-150 active:scale-[0.98] hover:brightness-105"
+            className="w-full flex items-center justify-between text-xs px-3 py-2 rounded-[10px] sv-banner sv-banner-pend hover:bg-[var(--sv-glass-card-hover)] cursor-pointer transition-[background-color,transform] duration-150 active:scale-[0.98]"
           >
-            <span className="flex items-center gap-2 font-semibold">
-              <SvBellIcon className="w-3.5 h-3.5 sv-icon-wiggle-hover" />
+            <span className="flex items-center gap-2 font-semibold text-[var(--sv-ink)]">
+              <SvBellIcon className="w-3.5 h-3.5 text-[var(--sv-pend)] sv-icon-wiggle-hover" />
               <span>Chờ duyệt</span>
             </span>
-            <span className="font-num tabular-nums font-semibold">
+            <span className="font-num tabular-nums font-semibold text-[10.5px] px-1.5 py-[1px] rounded-full bg-[var(--sv-pend)] text-[var(--sv-pend-ink)] leading-tight">
               {pendingApprovalCount}
             </span>
           </button>
@@ -704,203 +718,280 @@ export function Sidebar({
           </button>
         )}
 
-        <div className="rounded-[12px] sv-well p-1.5 space-y-1.5 text-[10.5px]">
+        <div className="rounded-[11px] sv-well p-1.5 space-y-1 text-[10.5px]">
           {onOpenStorageSettings ? (
             <button
               type="button"
               onClick={onOpenStorageSettings}
               title={storageTooltip}
-              className="group block w-full text-left space-y-1.5 rounded-[8px] px-2 py-1.5 cursor-pointer transition-colors hover:bg-[var(--sv-glass-pill)] focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--sv-accent)]"
+              className="group block w-full text-left space-y-2 rounded-[8px] px-2.5 py-2 cursor-pointer transition-colors hover:bg-[var(--sv-glass-pill)] focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--sv-accent)]"
             >
               {storageSummaryContent}
             </button>
           ) : (
-            <div title={storageTooltip} className="group space-y-1.5 px-2 py-1.5">
+            <div title={storageTooltip} className="group space-y-2 px-2.5 py-2">
               {storageSummaryContent}
             </div>
           )}
 
-          {systemPerf && (
-            <>
-              <div className="h-px bg-[var(--sv-border)] mx-1" aria-hidden="true" />
-              <div
-                title={perfTooltip}
-                aria-label="Hiệu năng máy tính"
-                className="px-2 py-1 space-y-1.5"
-              >
-                <div className="grid grid-cols-2 gap-x-2.5 gap-y-1.5">
-                  {(
-                    [
-                      {
-                        label: "CPU",
-                        value: systemPerf.cpuPercent,
-                        text: `${Math.round(systemPerf.cpuPercent)}%`,
-                      },
-                      {
-                        label: "VGA",
-                        value: systemPerf.gpuPercent,
-                        text:
-                          systemPerf.gpuPercent !== null &&
-                          systemPerf.gpuPercent !== undefined
-                            ? `${Math.round(systemPerf.gpuPercent)}%`
-                            : "—",
-                      },
-                      {
-                        label: "Disk",
-                        value: systemPerf.diskPercent,
-                        text:
-                          systemPerf.diskPercent !== null &&
-                          systemPerf.diskPercent !== undefined
-                            ? `${Math.round(systemPerf.diskPercent)}%`
-                            : "—",
-                      },
-                      {
-                        label: "Net",
-                        value: systemPerf.netPercent,
-                        text:
-                          systemPerf.netPercent < 1 &&
-                          systemPerf.netRxBps + systemPerf.netTxBps > 0
-                            ? "<1%"
-                            : `${Math.round(systemPerf.netPercent)}%`,
-                      },
-                    ] as const
-                  ).map((metric) => {
-                    const widthPct =
-                      metric.value === null || metric.value === undefined
-                        ? 0
-                        : metric.value <= 0
-                        ? 0
-                        : Math.min(100, Math.max(4, Math.round(metric.value)));
-                    return (
-                      <div key={metric.label} className="space-y-0.5 min-w-0">
-                        <div className="flex items-center justify-between gap-1 text-[10px] leading-none">
-                          <span className="text-[var(--sv-ink-3)] font-medium">
-                            {metric.label}
-                          </span>
-                          <span
-                            className={`font-num tabular-nums font-semibold ${perfTextClass(
-                              metric.value
-                            )}`}
-                          >
-                            {metric.text}
-                          </span>
-                        </div>
-                        <div
-                          className="w-full h-[3px] rounded-full overflow-hidden"
-                          style={{ background: "var(--sv-track)" }}
-                        >
-                          <div
-                            className="h-full rounded-full transition-[width,background-color] duration-300 ease-out"
-                            style={{
-                              width: `${widthPct}%`,
-                              background: perfColor(metric.value),
-                            }}
-                          />
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
+          {(() => {
+            const missingRequiredEngine =
+              !engineStatus.ffmpegAvailable || !engineStatus.ytdlpAvailable;
+            const hasPerfDanger =
+              missingRequiredEngine ||
+              (systemPerf
+                ? [
+                    systemPerf.cpuPercent,
+                    systemPerf.gpuPercent,
+                    systemPerf.diskPercent,
+                    systemPerf.ramPercent,
+                  ].some((v) => typeof v === "number" && v >= 90)
+                : false);
+            const hasPerfWarn =
+              !hasPerfDanger &&
+              (systemPerf
+                ? [
+                    systemPerf.cpuPercent,
+                    systemPerf.gpuPercent,
+                    systemPerf.diskPercent,
+                    systemPerf.ramPercent,
+                  ].some((v) => typeof v === "number" && v >= 70)
+                : false);
+            const readyEngineCount =
+              (engineStatus.ffmpegAvailable ? 1 : 0) +
+              (engineStatus.ytdlpAvailable ? 1 : 0) +
+              (engineStatus.streamlinkAvailable ? 1 : 0);
 
-                <div className="flex items-center gap-2 leading-none pt-0.5">
-                  <span className="text-[9.5px] font-medium text-[var(--sv-ink-3)] shrink-0 w-6">
-                    RAM
-                  </span>
-                  <div
-                    className="flex-1 h-[3px] rounded-full overflow-hidden"
-                    style={{ background: "var(--sv-track)" }}
-                  >
-                    <div
-                      className="h-full rounded-full transition-[width,background-color] duration-300 ease-out"
+            return (
+              <>
+                <div className="h-px bg-[var(--sv-border)] mx-1" aria-hidden="true" />
+                <button
+                  type="button"
+                  aria-expanded={perfExpanded}
+                  onClick={() => setPerfExpanded((prev) => !prev)}
+                  className="w-full flex items-center justify-between gap-2 px-2 py-1 rounded-[7px] text-[10px] text-[var(--sv-ink-3)] hover:text-[var(--sv-ink)] hover:bg-[var(--sv-glass-pill)] transition-colors cursor-pointer"
+                >
+                  <span className="flex items-center gap-1.5 min-w-0 truncate">
+                    <span
+                      className="w-1.5 h-1.5 rounded-full shrink-0"
                       style={{
-                        width: `${
-                          systemPerf.ramPercent <= 0
-                            ? 0
-                            : Math.min(100, Math.max(4, Math.round(systemPerf.ramPercent)))
-                        }%`,
-                        background: perfColor(systemPerf.ramPercent),
+                        background: hasPerfDanger
+                          ? "var(--sv-rec)"
+                          : hasPerfWarn
+                          ? "var(--sv-pend)"
+                          : "var(--sv-ok)",
                       }}
                     />
-                  </div>
-                  <span
-                    className={`text-[10px] font-num tabular-nums font-semibold shrink-0 w-7 text-right ${perfTextClass(
-                      systemPerf.ramPercent
-                    )}`}
-                  >
-                    {Math.round(systemPerf.ramPercent)}%
+                    {systemPerf ? (
+                      <span className="font-num tabular-nums truncate">
+                        CPU {Math.round(systemPerf.cpuPercent)}% · RAM{" "}
+                        {Math.round(systemPerf.ramPercent)}%
+                      </span>
+                    ) : (
+                      <span className="truncate">
+                        {missingRequiredEngine
+                          ? "Thiếu công cụ ghi"
+                          : `Công cụ ${readyEngineCount}/3`}
+                      </span>
+                    )}
                   </span>
-                </div>
-              </div>
-            </>
-          )}
+                  <SvChevronIcon
+                    className={`w-3 h-3 shrink-0 transition-transform duration-200 ${
+                      perfExpanded ? "rotate-180" : ""
+                    }`}
+                  />
+                </button>
 
-          <div className="grid grid-cols-3 gap-1 pt-0.5">
-            {(
-              [
-                {
-                  label: "FF",
-                  ok: engineStatus.ffmpegAvailable,
-                  optional: false,
-                  title: engineStatus.ffmpegAvailable
-                    ? `FFmpeg sẵn sàng${
-                        engineStatus.ffmpegVersion
-                          ? ` (${engineStatus.ffmpegVersion})`
-                          : ""
-                      }`
-                    : "Thiếu FFmpeg",
-                },
-                {
-                  label: "yt-dlp",
-                  ok: engineStatus.ytdlpAvailable,
-                  optional: false,
-                  title: engineStatus.ytdlpAvailable
-                    ? `yt-dlp sẵn sàng${
-                        engineStatus.ytdlpVersion
-                          ? ` (${engineStatus.ytdlpVersion})`
-                          : ""
-                      }`
-                    : "Thiếu yt-dlp",
-                },
-                {
-                  label: "SL",
-                  ok: engineStatus.streamlinkAvailable,
-                  optional: true,
-                  title: engineStatus.streamlinkAvailable
-                    ? `Streamlink sẵn sàng${
-                        engineStatus.streamlinkVersion
-                          ? ` (${engineStatus.streamlinkVersion})`
-                          : ""
-                      }`
-                    : "Streamlink chưa cài (tùy chọn)",
-                },
-              ] as const
-            ).map((tool) => (
-              <span
-                key={tool.label}
-                title={tool.title}
-                className={`inline-flex items-center justify-center gap-1.5 h-[20px] rounded-[7px] border text-[10px] font-mono leading-none ${
-                  tool.ok
-                    ? "bg-[var(--sv-bg-well)] border-[var(--sv-border)] text-[var(--sv-ink-2)]"
-                    : tool.optional
-                    ? "bg-transparent border-[var(--sv-border)]/70 text-[var(--sv-ink-3)]/70"
-                    : "bg-[var(--sv-rec-soft)] border-[var(--sv-rec-line)] text-[var(--sv-rec)]"
-                }`}
-              >
-                <span
-                  className="w-1.5 h-1.5 rounded-full shrink-0"
-                  style={{
-                    background: tool.ok
-                      ? "var(--sv-ok)"
-                      : tool.optional
-                      ? "var(--sv-ink-3)"
-                      : "var(--sv-rec)",
-                    opacity: !tool.ok && tool.optional ? 0.45 : 1,
-                  }}
-                />
-                <span>{tool.label}</span>
-              </span>
-            ))}
-          </div>
+                <div
+                  className="sv-accordion"
+                  data-open={perfExpanded ? "true" : "false"}
+                >
+                  <div className="sv-accordion-inner space-y-1.5 px-1.5 pb-1">
+                    {systemPerf && (
+                      <div
+                        title={perfTooltip}
+                        aria-label="Hiệu năng máy tính"
+                        className="px-0.5 pt-1 space-y-1.5"
+                      >
+                        <div className="grid grid-cols-2 gap-x-2.5 gap-y-1.5">
+                          {(
+                            [
+                              {
+                                label: "CPU",
+                                value: systemPerf.cpuPercent,
+                                text: `${Math.round(systemPerf.cpuPercent)}%`,
+                              },
+                              {
+                                label: "VGA",
+                                value: systemPerf.gpuPercent,
+                                text:
+                                  systemPerf.gpuPercent !== null &&
+                                  systemPerf.gpuPercent !== undefined
+                                    ? `${Math.round(systemPerf.gpuPercent)}%`
+                                    : "—",
+                              },
+                              {
+                                label: "Disk",
+                                value: systemPerf.diskPercent,
+                                text:
+                                  systemPerf.diskPercent !== null &&
+                                  systemPerf.diskPercent !== undefined
+                                    ? `${Math.round(systemPerf.diskPercent)}%`
+                                    : "—",
+                              },
+                              {
+                                label: "Net",
+                                value: systemPerf.netPercent,
+                                text:
+                                  systemPerf.netPercent < 1 &&
+                                  systemPerf.netRxBps + systemPerf.netTxBps > 0
+                                    ? "<1%"
+                                    : `${Math.round(systemPerf.netPercent)}%`,
+                              },
+                            ] as const
+                          ).map((metric) => {
+                            const widthPct =
+                              metric.value === null || metric.value === undefined
+                                ? 0
+                                : metric.value <= 0
+                                ? 0
+                                : Math.min(100, Math.max(4, Math.round(metric.value)));
+                            return (
+                              <div key={metric.label} className="space-y-0.5 min-w-0">
+                                <div className="flex items-center justify-between gap-1 text-[10px] leading-[1.35]">
+                                  <span className="text-[var(--sv-ink-3)] font-medium">
+                                    {metric.label}
+                                  </span>
+                                  <span
+                                    className={`font-num tabular-nums font-semibold ${perfTextClass(
+                                      metric.value
+                                    )}`}
+                                  >
+                                    {metric.text}
+                                  </span>
+                                </div>
+                                <div
+                                  className="w-full h-[3px] rounded-full overflow-hidden"
+                                  style={{ background: "var(--sv-track)" }}
+                                >
+                                  <div
+                                    className="sv-progress-fill"
+                                    style={{
+                                      transform: `scaleX(${widthPct / 100})`,
+                                      background: perfColor(metric.value),
+                                    }}
+                                  />
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        <div className="flex items-center gap-2 leading-[1.35] pt-0.5">
+                          <span className="text-[9.5px] font-medium text-[var(--sv-ink-3)] shrink-0 w-6">
+                            RAM
+                          </span>
+                          <div
+                            className="flex-1 h-[3px] rounded-full overflow-hidden"
+                            style={{ background: "var(--sv-track)" }}
+                          >
+                            <div
+                              className="sv-progress-fill"
+                              style={{
+                                transform: `scaleX(${
+                                  (systemPerf.ramPercent <= 0
+                                    ? 0
+                                    : Math.min(
+                                        100,
+                                        Math.max(4, Math.round(systemPerf.ramPercent))
+                                      )) / 100
+                                })`,
+                                background: perfColor(systemPerf.ramPercent),
+                              }}
+                            />
+                          </div>
+                          <span
+                            className={`text-[10px] font-num tabular-nums font-semibold shrink-0 w-7 text-right ${perfTextClass(
+                              systemPerf.ramPercent
+                            )}`}
+                          >
+                            {Math.round(systemPerf.ramPercent)}%
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between gap-1 pt-1 border-t border-[var(--sv-border)]">
+                      {(
+                        [
+                          {
+                            label: "FF",
+                            ok: engineStatus.ffmpegAvailable,
+                            optional: false,
+                            title: engineStatus.ffmpegAvailable
+                              ? `FFmpeg sẵn sàng${
+                                  engineStatus.ffmpegVersion
+                                    ? ` (${engineStatus.ffmpegVersion})`
+                                    : ""
+                                }`
+                              : "Thiếu FFmpeg",
+                          },
+                          {
+                            label: "yt-dlp",
+                            ok: engineStatus.ytdlpAvailable,
+                            optional: false,
+                            title: engineStatus.ytdlpAvailable
+                              ? `yt-dlp sẵn sàng${
+                                  engineStatus.ytdlpVersion
+                                    ? ` (${engineStatus.ytdlpVersion})`
+                                    : ""
+                                }`
+                              : "Thiếu yt-dlp",
+                          },
+                          {
+                            label: "SL",
+                            ok: engineStatus.streamlinkAvailable,
+                            optional: true,
+                            title: engineStatus.streamlinkAvailable
+                              ? `Streamlink sẵn sàng${
+                                  engineStatus.streamlinkVersion
+                                    ? ` (${engineStatus.streamlinkVersion})`
+                                    : ""
+                                }`
+                              : "Streamlink chưa cài (tùy chọn)",
+                          },
+                        ] as const
+                      ).map((tool) => (
+                        <span
+                          key={tool.label}
+                          title={tool.title}
+                          className={`inline-flex items-center gap-1 text-[10px] font-mono leading-[1.35] px-1 py-0.5 ${
+                            tool.ok
+                              ? "text-[var(--sv-ink-2)]"
+                              : tool.optional
+                              ? "text-[var(--sv-ink-3)] opacity-60"
+                              : "text-[var(--sv-rec)] font-semibold"
+                          }`}
+                        >
+                          <span
+                            className="w-1.5 h-1.5 rounded-full shrink-0"
+                            style={{
+                              background: tool.ok
+                                ? "var(--sv-ok)"
+                                : tool.optional
+                                ? "var(--sv-ink-3)"
+                                : "var(--sv-rec)",
+                            }}
+                          />
+                          <span>{tool.label}</span>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </>
+            );
+          })()}
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -909,14 +1000,16 @@ export function Sidebar({
               type="button"
               onClick={onOpenNotes}
               title="Mở nhanh Ghi chú & Ý tưởng (Ctrl+Shift+N)"
-              className="sv-btn flex-1 h-[32px] px-2.5 text-xs justify-between"
+              className={`sv-btn flex-1 h-[32px] text-xs justify-center relative ${
+                notesCount > 0 ? "px-6" : "px-2.5"
+              }`}
             >
               <span className="flex items-center gap-1.5 min-w-0">
-                <SvNotesIcon className="w-3.5 h-3.5 text-[var(--sv-accent)] shrink-0" />
+                <SvNotesIcon className="w-3.5 h-3.5 text-[var(--sv-ink-3)] shrink-0" />
                 <span className="truncate">Ghi chú</span>
               </span>
               {notesCount > 0 && (
-                <span className="text-[10px] font-num tabular-nums text-[var(--sv-ink-3)]">
+                <span className="absolute right-2.5 text-[10px] font-num tabular-nums text-[var(--sv-ink-3)]">
                   {notesCount}
                 </span>
               )}
@@ -937,24 +1030,26 @@ export function Sidebar({
                   ? `Chuyển ${styleLabel} sang chế độ Sáng`
                   : `Chuyển ${styleLabel} sang chế độ Tối`
               }
-              className="sv-btn h-[32px] w-[34px] shrink-0 p-0 overflow-hidden"
+              className="sv-btn h-[32px] w-[34px] shrink-0 p-0 relative overflow-hidden"
             >
-              <AnimatePresence mode="wait" initial={false}>
-                <motion.span
-                  key={isDark ? "sun" : "moon"}
-                  initial={{ rotate: -80, scale: 0.5, opacity: 0 }}
-                  animate={{ rotate: 0, scale: 1, opacity: 1 }}
-                  exit={{ rotate: 80, scale: 0.5, opacity: 0 }}
-                  transition={{ type: "spring", stiffness: 440, damping: 24 }}
-                  className="flex items-center justify-center"
-                >
-                  {isDark ? (
-                    <SvSunIcon className="w-4 h-4 text-[var(--sv-ink-2)]" />
-                  ) : (
-                    <SvMoonIcon className="w-4 h-4 text-[var(--sv-ink-2)]" />
-                  )}
-                </motion.span>
-              </AnimatePresence>
+              <span
+                className={`absolute inset-0 flex items-center justify-center transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] ${
+                  isDark
+                    ? "opacity-100 rotate-0 scale-100"
+                    : "opacity-0 -rotate-45 scale-75"
+                }`}
+              >
+                <SvSunIcon className="w-4 h-4 text-[var(--sv-ink-2)]" />
+              </span>
+              <span
+                className={`absolute inset-0 flex items-center justify-center transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] ${
+                  isDark
+                    ? "opacity-0 rotate-45 scale-75"
+                    : "opacity-100 rotate-0 scale-100"
+                }`}
+              >
+                <SvMoonIcon className="w-4 h-4 text-[var(--sv-ink-2)]" />
+              </span>
             </button>
           )}
         </div>
@@ -981,4 +1076,4 @@ export function Sidebar({
       </div>
     </aside>
   );
-}
+});

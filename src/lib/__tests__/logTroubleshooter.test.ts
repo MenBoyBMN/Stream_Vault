@@ -122,6 +122,24 @@ describe("logTroubleshooter", () => {
       summary: "Tự cập nhật yt-dlp",
     });
     expect(healDiag.isSelfHealed).toBe(true);
+
+    for (const errCode of [
+      "SCRATCH_DISK_FULL",
+      "PROBE_TIMEOUT",
+      "PROBE_RETRY_FAIL",
+      "STREAMLINK_FAIL",
+      "STREAMLINK_EXEC_FAIL",
+      "CLOUD_UPLOAD_FAIL",
+    ]) {
+      const d = diagnoseLogItem({
+        level: "warn",
+        category: "system",
+        stage: "test",
+        errorCode: errCode,
+        summary: `Regression ${errCode}`,
+      });
+      expect(d.matchedRule, `Expected rule for ${errCode}`).toBe(true);
+    }
   });
 
   it("collapses consecutive identical entries while keeping distinct rows", () => {

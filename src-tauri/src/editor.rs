@@ -1309,9 +1309,10 @@ struct FlatSegment {
     sar: Option<String>,
 }
 
-static ENCODER_CACHE: std::sync::OnceLock<
-    tokio::sync::Mutex<HashMap<PathBuf, Vec<AvailableVideoEncoder>>>,
-> = std::sync::OnceLock::new();
+type EncoderCacheMap = HashMap<PathBuf, (std::time::Instant, Vec<AvailableVideoEncoder>)>;
+
+static ENCODER_CACHE: std::sync::OnceLock<tokio::sync::Mutex<EncoderCacheMap>> =
+    std::sync::OnceLock::new();
 
 static AMF_QVBR_CACHE: std::sync::OnceLock<
     tokio::sync::Mutex<HashMap<PathBuf, bool>>,
@@ -1355,6 +1356,47 @@ fn select_proxy_encoder(available: &[AvailableVideoEncoder]) -> ExportEncoder {
     ExportEncoder::Cpu
 }
 
+fn build_proxy_video_filter(source_fps: Option<f64>) -> String {
+    let skip_fps = source_fps.is_some_and(|f| f.is_finite() && f > 0.0 && f <= 25.0);
+    if skip_fps {
+        "scale='min(854,iw)':'min(480,ih)':force_original_aspect_ratio=decrease:flags=fast_bilinear,scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=fast_bilinear".to_string()
+    } else {
+        "fps=24,scale='min(854,iw)':'min(480,ih)':force_original_aspect_ratio=decrease:flags=fast_bilinear,scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=fast_bilinear".to_string()
+    }
+}
+
+fn proxy_hwaccel_input_args(encoder: ExportEncoder) -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        match encoder {
+            ExportEncoder::Nvenc => &["-hwaccel", "cuda"],
+            ExportEncoder::Amf | ExportEncoder::Qsv => &["-hwaccel", "d3d11va"],
+            ExportEncoder::Cpu | ExportEncoder::Auto => &[],
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = encoder;
+        &[]
+    }
+}
+
+fn can_copy_proxy_audio(acodec: Option<&str>) -> bool {
+    matches!(
+        acodec.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("aac" | "mp3")
+    )
+}
+
+fn compute_proxy_cpu_threads(is_recording_active: bool, logical_cores: usize) -> usize {
+    let cores = logical_cores.max(1);
+    if is_recording_active {
+        (cores / 2).clamp(2, 6)
+    } else {
+        (cores * 3 / 4).clamp(4, 12)
+    }
+}
+
 fn build_proxy_encoder_args(encoder: ExportEncoder) -> Vec<String> {
     let raw: &[&str] = match encoder {
         ExportEncoder::Amf => &[
@@ -1367,11 +1409,11 @@ fn build_proxy_encoder_args(encoder: ExportEncoder) -> Vec<String> {
             "-rc",
             "cqp",
             "-qp_i",
-            "26",
+            "28",
             "-qp_p",
-            "26",
+            "28",
             "-g",
-            "15",
+            "24",
             "-bf",
             "0",
             "-pix_fmt",
@@ -1385,11 +1427,11 @@ fn build_proxy_encoder_args(encoder: ExportEncoder) -> Vec<String> {
             "-rc",
             "vbr",
             "-cq",
-            "28",
+            "30",
             "-b:v",
             "0",
             "-g",
-            "15",
+            "24",
             "-bf",
             "0",
             "-pix_fmt",
@@ -1401,9 +1443,9 @@ fn build_proxy_encoder_args(encoder: ExportEncoder) -> Vec<String> {
             "-preset",
             "veryfast",
             "-global_quality",
-            "27",
+            "29",
             "-g",
-            "15",
+            "24",
             "-bf",
             "0",
             "-pix_fmt",
@@ -1417,11 +1459,11 @@ fn build_proxy_encoder_args(encoder: ExportEncoder) -> Vec<String> {
             "-tune",
             "fastdecode",
             "-crf",
-            "27",
+            "29",
             "-g",
-            "15",
+            "24",
             "-keyint_min",
-            "15",
+            "24",
             "-bf",
             "0",
             "-sc_threshold",
@@ -1716,8 +1758,11 @@ pub async fn detect_available_video_encoders(ffmpeg_path: &Path) -> Vec<Availabl
     let key = ffmpeg_path.to_path_buf();
     {
         let guard = cache.lock().await;
-        if let Some(cached) = guard.get(&key) {
-            return cached.clone();
+        if let Some((cached_at, cached)) = guard.get(&key) {
+            let has_hw = cached.iter().any(|e| e.hardware);
+            if has_hw || cached_at.elapsed() < std::time::Duration::from_secs(300) {
+                return cached.clone();
+            }
         }
     }
 
@@ -1807,7 +1852,7 @@ pub async fn detect_available_video_encoders(ffmpeg_path: &Path) -> Vec<Availabl
 
     if list_ok {
         let mut guard = cache.lock().await;
-        guard.insert(key, result.clone());
+        guard.insert(key, (std::time::Instant::now(), result.clone()));
     }
     result
 }
@@ -1866,6 +1911,7 @@ impl FlatSegment {
 
 struct FfmpegProgressContext<'a> {
     expected_secs: f64,
+    offset_secs: f64,
     job_id: &'a str,
     mode_label: &'a str,
     status_text: &'a str,
@@ -1882,6 +1928,7 @@ async fn run_ffmpeg_with_progress(
 ) -> Result<(), String> {
     let FfmpegProgressContext {
         expected_secs,
+        offset_secs,
         job_id,
         mode_label,
         status_text,
@@ -1928,6 +1975,7 @@ async fn run_ffmpeg_with_progress(
     let mut saw_progress_end = false;
     const STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
     let total_us = (expected_secs.max(0.2) * 1_000_000.0).max(1.0);
+    let offset_us = (offset_secs.max(0.0) * 1_000_000.0).max(0.0);
     let mut last_emit_at = std::time::Instant::now()
         .checked_sub(std::time::Duration::from_secs(1))
         .unwrap_or_else(std::time::Instant::now);
@@ -1996,7 +2044,7 @@ async fn run_ffmpeg_with_progress(
                 }
                 continue;
             }
-            if let Some(raw_pct) = parse_progress_line(&line, total_us) {
+            if let Some(raw_pct) = parse_progress_line_with_offset(&line, total_us, offset_us) {
                 let pct = (range_start + (raw_pct / 100.0) * range_span).clamp(0.0, 99.0);
                 let now_inst = std::time::Instant::now();
                 if (pct - last_emit_pct).abs() >= 1.0
@@ -2105,11 +2153,12 @@ async fn run_ffmpeg_with_progress(
     Ok(())
 }
 
-fn parse_progress_line(line: &str, total_us: f64) -> Option<f64> {
+fn parse_progress_line_with_offset(line: &str, total_us: f64, offset_us: f64) -> Option<f64> {
     let trimmed = line.trim();
     if let Some(val) = trimmed.strip_prefix("out_time_us=") {
         if let Ok(us) = val.parse::<f64>() {
-            return Some(((us / total_us) * 100.0).clamp(0.0, 99.0));
+            let rel = (us - offset_us).max(0.0);
+            return Some(((rel / total_us) * 100.0).clamp(0.0, 99.0));
         }
     }
     None
@@ -2313,11 +2362,12 @@ pub fn prune_proxy_cache_lru(temp_root: &str, max_bytes: u64, protected_paths: &
     freed
 }
 
-pub async fn create_preview_proxy_file_with_limit(
+pub async fn create_preview_proxy_file_with_options(
     ffmpeg_path: &Path,
     temp_root: &str,
     source_path: &Path,
     proxy_max_cache_gb: u64,
+    is_recording_active: bool,
     app: Option<&AppHandle>,
 ) -> Result<PathBuf, String> {
     let save_dir = temp_root;
@@ -2380,22 +2430,6 @@ pub async fn create_preview_proxy_file_with_limit(
         }
     }
 
-    let (free_bytes, _) =
-        crate::tools::query_disk_space_async(&base_dir.to_string_lossy()).await;
-    if free_bytes > 0 && free_bytes < 512 * 1024 * 1024 {
-        return Err(format!(
-            "Không đủ dung lượng trống để tạo bản xem trước mượt (còn {:.0} MB, cần tối thiểu 512 MB).",
-            free_bytes as f64 / (1024.0 * 1024.0)
-        ));
-    }
-
-    let probed = probe_media_file(ffmpeg_path, source_path).await.ok();
-    let source_has_audio = probed.as_ref().map(|p| p.has_audio).unwrap_or(true);
-    let total_dur_secs = probed
-        .as_ref()
-        .map(|p| p.duration_secs.max(1.0))
-        .unwrap_or(1.0);
-
     let cancel_key = normalize_path_key(source_path);
     let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
@@ -2410,32 +2444,84 @@ pub async fn create_preview_proxy_file_with_limit(
             if let Some(map) = PROXY_CANCEL_FLAGS.get() {
                 if let Ok(mut guard) = map.try_lock() {
                     guard.remove(&key);
+                } else {
+                    tokio::spawn(async move {
+                        if let Some(m) = PROXY_CANCEL_FLAGS.get() {
+                            m.lock().await.remove(&key);
+                        }
+                    });
                 }
             }
         }
     }
     let _cancel_cleanup = ProxyCancelCleanup(cancel_key.clone());
 
+    let (free_bytes, _) =
+        crate::tools::query_disk_space_async(&base_dir.to_string_lossy()).await;
+    if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("Đã hủy tạo bản xem trước mượt.".to_string());
+    }
+    if free_bytes > 0 && free_bytes < 512 * 1024 * 1024 {
+        return Err(format!(
+            "Không đủ dung lượng trống để tạo bản xem trước mượt (còn {:.0} MB, cần tối thiểu 512 MB).",
+            free_bytes as f64 / (1024.0 * 1024.0)
+        ));
+    }
+
+    let probed = probe_media_file(ffmpeg_path, source_path).await.ok();
+    if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("Đã hủy tạo bản xem trước mượt.".to_string());
+    }
+    let source_has_audio = probed.as_ref().map(|p| p.has_audio).unwrap_or(true);
+    let source_fps = probed.as_ref().map(|p| p.fps);
+    let source_acodec = probed.as_ref().and_then(|p| p.acodec.as_deref());
+    let total_dur_secs = probed
+        .as_ref()
+        .map(|p| p.duration_secs.max(1.0))
+        .unwrap_or(1.0);
+
     let available_encoders = detect_available_video_encoders(ffmpeg_path).await;
     let preferred_encoder = select_proxy_encoder(&available_encoders);
-    let attempt_order = if preferred_encoder == ExportEncoder::Cpu {
-        vec![ExportEncoder::Cpu]
+    let prefer_audio_copy = source_has_audio && can_copy_proxy_audio(source_acodec);
+    let mut attempt_order: Vec<(ExportEncoder, bool, bool)> = Vec::new();
+    if preferred_encoder != ExportEncoder::Cpu {
+        if !proxy_hwaccel_input_args(preferred_encoder).is_empty() {
+            attempt_order.push((preferred_encoder, true, prefer_audio_copy));
+        }
+        attempt_order.push((preferred_encoder, false, false));
+        attempt_order.push((ExportEncoder::Cpu, false, false));
+    } else if prefer_audio_copy {
+        attempt_order.push((ExportEncoder::Cpu, false, true));
+        attempt_order.push((ExportEncoder::Cpu, false, false));
     } else {
-        vec![preferred_encoder, ExportEncoder::Cpu]
-    };
+        attempt_order.push((ExportEncoder::Cpu, false, false));
+    }
+
+    let video_filter = build_proxy_video_filter(source_fps);
+    let logical_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let total_attempts = attempt_order.len();
 
     let tmp_path = base_dir.join(format!("proxy_{:016x}_{}.tmp.mp4", hash, Uuid::new_v4()));
     let src_path_str = source_path.to_string_lossy().to_string();
     let mut last_err = String::new();
     let mut succeeded = false;
 
-    for (attempt_idx, enc) in attempt_order.into_iter().enumerate() {
+    for (attempt_idx, (enc, use_hwaccel, copy_audio)) in attempt_order.into_iter().enumerate() {
         if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
             let _ = tokio::fs::remove_file(&tmp_path).await;
             return Err("Đã hủy tạo bản xem trước mượt.".to_string());
         }
         let _ = tokio::fs::remove_file(&tmp_path).await;
         let enc_label = encoder_short_name(enc).to_string();
+        let mode_display = if enc == ExportEncoder::Cpu {
+            "CPU".to_string()
+        } else if use_hwaccel {
+            format!("{} GPU", enc_label.to_uppercase())
+        } else {
+            format!("{} (SW decode)", enc_label.to_uppercase())
+        };
 
         if let Some(a) = app {
             let _ = a.emit(
@@ -2445,9 +2531,11 @@ pub async fn create_preview_proxy_file_with_limit(
                     percent: 0.0,
                     encoder_used: enc_label.clone(),
                     status_text: if attempt_idx == 0 {
-                        format!("Đang tạo Proxy 480p ({})...", enc_label.to_uppercase())
-                    } else {
+                        format!("Đang tạo Proxy 480p ({})...", mode_display)
+                    } else if enc == ExportEncoder::Cpu {
                         "GPU không khả dụng, đang thử lại bằng CPU...".to_string()
+                    } else {
+                        format!("Đang thử lại Proxy 480p ({})...", mode_display)
                     },
                 },
             );
@@ -2463,26 +2551,50 @@ pub async fn create_preview_proxy_file_with_limit(
             "pipe:1",
             "-nostats",
         ]);
+        if use_hwaccel {
+            let hw_args = proxy_hwaccel_input_args(enc);
+            if !hw_args.is_empty() {
+                cmd.args(hw_args);
+            }
+        }
         if enc == ExportEncoder::Cpu {
-            cmd.args(["-threads", "2"]);
+            let threads = compute_proxy_cpu_threads(is_recording_active, logical_cores);
+            cmd.args(["-threads", &threads.to_string()]);
+        } else if !use_hwaccel && is_recording_active {
+            let threads = compute_proxy_cpu_threads(true, logical_cores);
+            cmd.args(["-threads", &threads.to_string()]);
         }
         cmd.arg("-i").arg(source_path).args([
+            "-map",
+            "0:v:0",
             "-vf",
-            "scale='min(854,iw)':'min(480,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=24",
+            &video_filter,
         ]);
         cmd.args(build_proxy_encoder_args(enc));
         if source_has_audio {
-            cmd.args(["-af", "aresample=async=1", "-c:a", "aac", "-b:a", "96k"]);
+            cmd.args(["-map", "0:a:0?"]);
+            if copy_audio {
+                cmd.args(["-c:a", "copy"]);
+                if needs_aac_adtstoasc_bsf(source_path, source_acodec) {
+                    cmd.args(["-bsf:a", "aac_adtstoasc"]);
+                }
+            } else {
+                cmd.args(["-af", "aresample=async=1", "-c:a", "aac", "-b:a", "96k"]);
+            }
         } else {
             cmd.arg("-an");
         }
-        cmd.args(["-movflags", "+faststart"])
+        cmd.args(["-sn", "-dn", "-movflags", "+faststart"])
             .arg(&tmp_path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        crate::tools::apply_low_priority_no_window_tokio(&mut cmd);
+        if is_recording_active {
+            crate::tools::apply_low_priority_no_window_tokio(&mut cmd);
+        } else {
+            crate::tools::apply_no_window_tokio(&mut cmd);
+        }
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -2512,6 +2624,7 @@ pub async fn create_preview_proxy_file_with_limit(
             let app_opt = app.cloned();
             let sp = src_path_str.clone();
             let el = enc_label.clone();
+            let md = mode_display.clone();
             let lpa = Arc::clone(&last_progress_at);
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stdout).lines();
@@ -2532,7 +2645,7 @@ pub async fn create_preview_proxy_file_with_limit(
                                         encoder_used: el.clone(),
                                         status_text: format!(
                                             "Đang tạo Proxy 480p ({})... {}%",
-                                            el.to_uppercase(),
+                                            md,
                                             pct.round()
                                         ),
                                     },
@@ -2600,12 +2713,49 @@ pub async fn create_preview_proxy_file_with_limit(
             Ok(_) => {
                 last_err = format!(
                     "Tạo bản xem trước mượt thất bại ({}): {}",
-                    enc_label,
+                    mode_display,
                     err_msg.trim()
                 );
+                if attempt_idx + 1 < total_attempts {
+                    crate::activity_log::record(
+                        crate::activity_log::ActivityLogInput::new(
+                            crate::activity_log::LogLevel::Warn,
+                            crate::activity_log::LogCategory::Editor,
+                            "editor_proxy_attempt_fallback",
+                            format!(
+                                "Tạo Proxy 480p bằng {} thất bại — tự động thử phương án dự phòng",
+                                mode_display
+                            ),
+                        )
+                        .details(format!(
+                            "File: {}\nhwaccel={}\ncopy_audio={}\nLỗi: {}",
+                            src_path_str,
+                            use_hwaccel,
+                            copy_audio,
+                            err_msg.trim()
+                        )),
+                    );
+                }
             }
             Err(e) => {
-                last_err = e;
+                last_err = e.clone();
+                if attempt_idx + 1 < total_attempts {
+                    crate::activity_log::record(
+                        crate::activity_log::ActivityLogInput::new(
+                            crate::activity_log::LogLevel::Warn,
+                            crate::activity_log::LogCategory::Editor,
+                            "editor_proxy_attempt_fallback",
+                            format!(
+                                "Tạo Proxy 480p bằng {} gặp lỗi — tự động thử phương án dự phòng",
+                                mode_display
+                            ),
+                        )
+                        .details(format!(
+                            "File: {}\nhwaccel={}\ncopy_audio={}\nLỗi: {}",
+                            src_path_str, use_hwaccel, copy_audio, e
+                        )),
+                    );
+                }
             }
         }
     }
@@ -2660,6 +2810,110 @@ pub async fn run_editor_export(
         None,
     )
     .await
+}
+
+pub async fn resolve_editor_temp_subdir(
+    preferred_root: &str,
+    fallback_save_dir: &str,
+    rel_parts: &[&str],
+    min_free_bytes: u64,
+    purpose: &str,
+) -> Result<(String, PathBuf, bool), String> {
+    let join_rel = |base: &str| {
+        let mut p = PathBuf::from(base);
+        for part in rel_parts {
+            p.push(part);
+        }
+        p
+    };
+
+    let primary_trimmed = preferred_root.trim();
+    let fallback_trimmed = fallback_save_dir.trim();
+    let primary_root = if primary_trimmed.is_empty() {
+        fallback_trimmed
+    } else {
+        primary_trimmed
+    };
+    if primary_root.is_empty() {
+        return Err("Chưa cấu hình thư mục lưu video hoặc thư mục tạm.".to_string());
+    }
+
+    let has_distinct_fallback = !fallback_trimmed.is_empty()
+        && normalize_path_key(Path::new(primary_root))
+            != normalize_path_key(Path::new(fallback_trimmed));
+
+    if has_distinct_fallback {
+        if min_free_bytes > 0 {
+            let (mut free_bytes, total_bytes) =
+                crate::tools::query_disk_space_async(primary_root).await;
+            if total_bytes > 0 && free_bytes < min_free_bytes {
+                let prune_root = primary_root.to_string();
+                let freed = tokio::task::spawn_blocking(move || {
+                    prune_proxy_cache_lru(&prune_root, 0, &[])
+                })
+                .await
+                .unwrap_or(0);
+                if freed > 0 {
+                    crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+                        crate::activity_log::LogLevel::Info,
+                        crate::activity_log::LogCategory::Editor,
+                        "editor_scratch_proxy_prune",
+                        format!(
+                            "SSD tạm sắp đầy — đã tự động dọn {:.1} MB cache Proxy trước khi {}",
+                            freed as f64 / (1024.0 * 1024.0),
+                            purpose
+                        ),
+                    ));
+                    free_bytes = crate::tools::query_disk_space_async(primary_root).await.0;
+                }
+            }
+            if total_bytes > 0 && free_bytes < min_free_bytes {
+                crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Warn,
+                    crate::activity_log::LogCategory::Editor,
+                    "editor_scratch_spillover_hdd",
+                    format!(
+                        "SSD tạm còn trống {:.1} MB (< {:.1} MB) — tạm thời chuyển {} về HDD",
+                        free_bytes as f64 / (1024.0 * 1024.0),
+                        min_free_bytes as f64 / (1024.0 * 1024.0),
+                        purpose
+                    ),
+                ));
+                let fb_dir = join_rel(fallback_trimmed);
+                tokio::fs::create_dir_all(&fb_dir)
+                    .await
+                    .map_err(|e| format!("Không tạo được thư mục tạm: {}", e))?;
+                return Ok((fallback_trimmed.to_string(), fb_dir, true));
+            }
+        }
+
+        let primary_dir = join_rel(primary_root);
+        match tokio::fs::create_dir_all(&primary_dir).await {
+            Ok(()) => return Ok((primary_root.to_string(), primary_dir, false)),
+            Err(e) => {
+                crate::activity_log::record(crate::activity_log::ActivityLogInput::new(
+                    crate::activity_log::LogLevel::Warn,
+                    crate::activity_log::LogCategory::Editor,
+                    "editor_scratch_spillover_hdd",
+                    format!(
+                        "Không thể tạo thư mục tạm {} trên SSD ({}) — tạm thời chuyển về HDD: {}",
+                        purpose, primary_root, e
+                    ),
+                ));
+                let fb_dir = join_rel(fallback_trimmed);
+                tokio::fs::create_dir_all(&fb_dir)
+                    .await
+                    .map_err(|fe| format!("Không tạo được thư mục tạm: {}", fe))?;
+                return Ok((fallback_trimmed.to_string(), fb_dir, true));
+            }
+        }
+    }
+
+    let dir = join_rel(primary_root);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| format!("Không tạo được thư mục tạm: {}", e))?;
+    Ok((primary_root.to_string(), dir, false))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3217,6 +3471,7 @@ async fn encode_segment_batch(
         &base_args,
         FfmpegProgressContext {
             expected_secs: expected_output_secs,
+            offset_secs: 0.0,
             job_id,
             mode_label,
             status_text: status_label,
@@ -3460,26 +3715,6 @@ async fn run_editor_export_inner(
             min_required_bytes as f64 / (1024.0 * 1024.0)
         ));
     }
-    let effective_temp_root = temp_root_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(save_dir);
-    if is_chunked_reencode && !effective_temp_root.trim().is_empty() {
-        let tmp_root_norm = normalize_path_key(Path::new(effective_temp_root));
-        let out_dir_norm = normalize_path_key(&out_dir);
-        if tmp_root_norm != out_dir_norm {
-            let (tmp_free_bytes, _) =
-                crate::tools::query_disk_space_async(effective_temp_root).await;
-            if tmp_free_bytes > 0 && tmp_free_bytes < min_required_bytes {
-                return Err(format!(
-                    "Không đủ dung lượng tạm để xuất nhiều đoạn (còn {:.1} MB, cần tối thiểu {:.1} MB).",
-                    tmp_free_bytes as f64 / (1024.0 * 1024.0),
-                    min_required_bytes as f64 / (1024.0 * 1024.0)
-                ));
-            }
-        }
-    }
-
     let out_path = build_unique_output_path(&out_dir, &req.output_file_name);
     let _write_guard = active_write_paths.map(|set| ActiveWriteGuard::new(Arc::clone(set), &[&out_path]));
     let job_id = job_id_override
@@ -3492,12 +3727,41 @@ async fn run_editor_export_inner(
         .unwrap_or("edited");
     let tmp_out_path = out_dir.join(format!(".{}.{}.tmp.mp4", out_stem, short_id));
     let _ = tokio::fs::remove_file(&tmp_out_path).await;
-    let tmp_dir = PathBuf::from(effective_temp_root)
-        .join(".tmp_editor")
-        .join(&job_id);
-    tokio::fs::create_dir_all(&tmp_dir)
-        .await
-        .map_err(|e| format!("Không tạo được thư mục tạm: {}", e))?;
+
+    let preferred_temp_root = temp_root_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(save_dir);
+    let min_tmp_free = if is_chunked_reencode {
+        min_required_bytes
+    } else {
+        0
+    };
+    let (effective_temp_root, tmp_dir, fell_back_to_hdd) = resolve_editor_temp_subdir(
+        preferred_temp_root,
+        save_dir,
+        &[".tmp_editor", &job_id],
+        min_tmp_free,
+        "xuất video",
+    )
+    .await?;
+
+    if is_chunked_reencode && !effective_temp_root.trim().is_empty() {
+        let tmp_root_norm = normalize_path_key(Path::new(&effective_temp_root));
+        let out_dir_norm = normalize_path_key(&out_dir);
+        if tmp_root_norm != out_dir_norm && (fell_back_to_hdd || tmp_root_norm == normalize_path_key(Path::new(save_dir))) {
+            let (tmp_free_bytes, tmp_total_bytes) =
+                crate::tools::query_disk_space_async(&effective_temp_root).await;
+            if tmp_total_bytes > 0 && tmp_free_bytes < min_required_bytes {
+                let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+                return Err(format!(
+                    "Không đủ dung lượng tạm để xuất nhiều đoạn (còn {:.1} MB, cần tối thiểu {:.1} MB).",
+                    tmp_free_bytes as f64 / (1024.0 * 1024.0),
+                    min_required_bytes as f64 / (1024.0 * 1024.0)
+                ));
+            }
+        }
+    }
 
     let mode_label = if can_fast_copy { "fastCopy" } else { "reencode" };
     emit_progress(
@@ -3517,11 +3781,17 @@ async fn run_editor_export_inner(
     let exec_result: Result<(), String> = if can_fast_copy {
         if flat_segments.len() == 1 {
             let seg = &flat_segments[0];
+            let copyts_active = seg.start_secs > 0.05 && seg.is_trimmed();
+            let copyts_base = if copyts_active {
+                seg.source_start_time_secs.max(0.0)
+            } else {
+                0.0
+            };
             let mut args = vec!["-y".to_string()];
             if seg.start_secs > 0.05 {
                 args.push("-ss".to_string());
                 args.push(format!("{:.3}", seg.start_secs));
-                if seg.is_trimmed() {
+                if copyts_active {
                     // Keep input timestamps with -to so keyframe snap does not truncate the tail.
                     args.push("-copyts".to_string());
                 }
@@ -3529,9 +3799,9 @@ async fn run_editor_export_inner(
             args.push("-i".to_string());
             args.push(seg.file_path.to_string_lossy().to_string());
             if seg.is_trimmed() {
-                if seg.start_secs > 0.05 {
+                if copyts_active {
                     args.push("-to".to_string());
-                    args.push(format!("{:.3}", seg.start_secs + seg.duration_secs));
+                    args.push(format!("{:.3}", copyts_base + seg.start_secs + seg.duration_secs));
                 } else {
                     args.push("-t".to_string());
                     args.push(format!("{:.3}", seg.duration_secs));
@@ -3545,6 +3815,12 @@ async fn run_editor_export_inner(
                 "-c".to_string(),
                 "copy".to_string(),
             ]);
+            if matches!(
+                first_info.vcodec.as_deref().map(|s| s.to_ascii_lowercase()).as_deref(),
+                Some("hevc") | Some("h265")
+            ) {
+                args.extend(["-tag:v".to_string(), "hvc1".to_string()]);
+            }
             if needs_aac_adtstoasc_bsf(&seg.file_path, first_info.acodec.as_deref()) {
                 args.extend(["-bsf:a".to_string(), "aac_adtstoasc".to_string()]);
             }
@@ -3568,6 +3844,11 @@ async fn run_editor_export_inner(
                 &args,
                 FfmpegProgressContext {
                     expected_secs: expected_output_secs,
+                    offset_secs: if copyts_active {
+                        copyts_base + seg.start_secs
+                    } else {
+                        0.0
+                    },
                     job_id: &job_id,
                     mode_label,
                     status_text: "Đang cắt giữ nguyên chất lượng gốc...",
@@ -3646,6 +3927,7 @@ async fn run_editor_export_inner(
                 &args,
                 FfmpegProgressContext {
                     expected_secs: expected_output_secs,
+                    offset_secs: 0.0,
                     job_id: &job_id,
                     mode_label,
                     status_text: "Đang ghép các đoạn thành MP4...",
@@ -3909,6 +4191,7 @@ async fn run_editor_export_inner(
                         &concat_args,
                         FfmpegProgressContext {
                             expected_secs: expected_output_secs,
+                            offset_secs: 0.0,
                             job_id: &job_id,
                             mode_label,
                             status_text: "Đang ghép các phần thành MP4...",
@@ -5003,7 +5286,7 @@ mod tests {
         let amf_args = build_proxy_encoder_args(ExportEncoder::Amf);
         assert!(amf_args.contains(&"h264_amf".to_string()));
         assert!(amf_args.contains(&"-g".to_string()));
-        assert!(amf_args.contains(&"15".to_string()));
+        assert!(amf_args.contains(&"24".to_string()));
         assert!(amf_args.contains(&"-bf".to_string()));
         assert!(amf_args.contains(&"0".to_string()));
 
@@ -5014,6 +5297,45 @@ mod tests {
             hardware: false,
         }];
         assert_eq!(select_proxy_encoder(&cpu_only), ExportEncoder::Cpu);
+    }
+
+    #[test]
+    fn proxy_video_filter_drops_fps_before_fast_bilinear_scale() {
+        let f60 = build_proxy_video_filter(Some(60.0));
+        assert!(f60.starts_with("fps=24,"));
+        assert!(f60.find("fps=24").unwrap() < f60.find("scale=").unwrap());
+        assert!(f60.contains("flags=fast_bilinear"));
+
+        let f_unknown = build_proxy_video_filter(None);
+        assert!(f_unknown.starts_with("fps=24,"));
+        assert!(f_unknown.contains("flags=fast_bilinear"));
+
+        let f24 = build_proxy_video_filter(Some(24.0));
+        assert!(!f24.contains("fps="));
+        assert!(f24.contains("flags=fast_bilinear"));
+
+        let f25 = build_proxy_video_filter(Some(25.0));
+        assert!(!f25.contains("fps="));
+    }
+
+    #[test]
+    fn proxy_audio_copy_and_cpu_thread_scaling() {
+        assert!(can_copy_proxy_audio(Some("aac")));
+        assert!(can_copy_proxy_audio(Some(" AAC ")));
+        assert!(can_copy_proxy_audio(Some("mp3")));
+        assert!(!can_copy_proxy_audio(Some("opus")));
+        assert!(!can_copy_proxy_audio(Some("pcm_s16le")));
+        assert!(!can_copy_proxy_audio(None));
+
+        assert_eq!(compute_proxy_cpu_threads(false, 2), 4);
+        assert_eq!(compute_proxy_cpu_threads(false, 8), 6);
+        assert_eq!(compute_proxy_cpu_threads(false, 16), 12);
+        assert_eq!(compute_proxy_cpu_threads(false, 32), 12);
+
+        assert_eq!(compute_proxy_cpu_threads(true, 2), 2);
+        assert_eq!(compute_proxy_cpu_threads(true, 8), 4);
+        assert_eq!(compute_proxy_cpu_threads(true, 16), 6);
+        assert_eq!(compute_proxy_cpu_threads(true, 32), 6);
     }
 
     #[test]
@@ -5050,5 +5372,51 @@ mod tests {
         assert!(p_prot.exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn resolve_editor_temp_subdir_falls_back_to_save_dir_when_scratch_missing() {
+        let hdd_root = std::env::temp_dir().join(format!("sv_hdd_fb_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&hdd_root).unwrap();
+        let hdd_str = hdd_root.to_string_lossy().to_string();
+
+        // Simulate disconnected external USB drive (or unwritable path).
+        let missing_scratch = r"Z:\__streamvault_nonexistent_usb_drive__";
+        let (chosen_root, chosen_dir, fell_back) = resolve_editor_temp_subdir(
+            missing_scratch,
+            &hdd_str,
+            &[".tmp_editor", "job_fb_test"],
+            0,
+            "xuất video",
+        )
+        .await
+        .unwrap();
+
+        assert!(fell_back);
+        assert_eq!(chosen_root, hdd_str);
+        assert_eq!(chosen_dir, hdd_root.join(".tmp_editor").join("job_fb_test"));
+        assert!(chosen_dir.is_dir());
+
+        // When scratch directory IS reachable, it must be preferred without fallback.
+        let ssd_root = std::env::temp_dir().join(format!("sv_ssd_ok_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ssd_root).unwrap();
+        let ssd_str = ssd_root.to_string_lossy().to_string();
+        let (chosen_root2, chosen_dir2, fell_back2) = resolve_editor_temp_subdir(
+            &ssd_str,
+            &hdd_str,
+            &[".tmp_editor", "proxies"],
+            0,
+            "tạo proxy",
+        )
+        .await
+        .unwrap();
+
+        assert!(!fell_back2);
+        assert_eq!(chosen_root2, ssd_str);
+        assert_eq!(chosen_dir2, ssd_root.join(".tmp_editor").join("proxies"));
+        assert!(chosen_dir2.is_dir());
+
+        let _ = std::fs::remove_dir_all(&hdd_root);
+        let _ = std::fs::remove_dir_all(&ssd_root);
     }
 }

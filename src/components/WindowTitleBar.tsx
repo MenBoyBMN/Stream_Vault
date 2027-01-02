@@ -22,6 +22,7 @@ export function WindowTitleBar({
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | null = null;
+    let resizeTimer: number | null = null;
     try {
       const win = getCurrentWindow();
       win
@@ -32,12 +33,16 @@ export function WindowTitleBar({
         .catch(() => {});
       win
         .onResized(() => {
-          win
-            .isMaximized()
-            .then((m) => {
-              if (active) setIsMaximized(m);
-            })
-            .catch(() => {});
+          if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+          resizeTimer = window.setTimeout(() => {
+            resizeTimer = null;
+            win
+              .isMaximized()
+              .then((m) => {
+                if (active) setIsMaximized(m);
+              })
+              .catch(() => {});
+          }, 100);
         })
         .then((fn) => {
           if (active) {
@@ -52,6 +57,7 @@ export function WindowTitleBar({
     }
     return () => {
       active = false;
+      if (resizeTimer !== null) window.clearTimeout(resizeTimer);
       if (unlisten) unlisten();
     };
   }, []);
@@ -119,28 +125,19 @@ export function WindowTitleBar({
         {recordingCount > 0 && (
           <span
             data-tauri-drag-region
-            className="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-full text-[9.5px] font-num font-semibold border"
-            style={{
-              background: "var(--sv-rec-soft)",
-              borderColor: "var(--sv-rec-line)",
-              color: "var(--sv-rec)",
-            }}
+            className="inline-flex items-center gap-1.5 px-2 py-[1px] rounded-full text-[10px] font-num font-semibold border border-[var(--sv-border)] bg-[var(--sv-tag-bg)] text-[var(--sv-ink)]"
           >
             <span className="w-1.5 h-1.5 rounded-full bg-[var(--sv-rec)] animate-pulse" />
-            REC · {recordingCount}
+            REC {recordingCount}
           </span>
         )}
 
         {pendingApprovalCount > 0 && (
           <span
             data-tauri-drag-region
-            className="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-full text-[9.5px] font-num font-semibold border"
-            style={{
-              background: "var(--sv-pend-soft)",
-              borderColor: "var(--sv-pend-line)",
-              color: "var(--sv-pend)",
-            }}
+            className="inline-flex items-center gap-1.5 px-2 py-[1px] rounded-full text-[10px] font-num font-medium border border-[var(--sv-border)] bg-[var(--sv-tag-bg)] text-[var(--sv-ink-2)]"
           >
+            <span className="w-1.5 h-1.5 rounded-full bg-[var(--sv-pend)]" />
             {pendingApprovalCount} chờ duyệt
           </span>
         )}

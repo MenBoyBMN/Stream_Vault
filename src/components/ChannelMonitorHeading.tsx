@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
+import { useEscapeKey } from "../hooks/useEscapeKey";
 import { Eye, MoreHorizontal } from "lucide-react";
 import {
   SvExportIcon,
@@ -27,7 +28,7 @@ export interface ChannelMonitorHeadingProps {
   onAddChannel: () => void;
 }
 
-export function ChannelMonitorHeading({
+export const ChannelMonitorHeading = memo(function ChannelMonitorHeading({
   totalChannels,
   recordingCount,
   stoppableCount,
@@ -46,6 +47,7 @@ export function ChannelMonitorHeading({
 }: ChannelMonitorHeadingProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuContainerRef = useRef<HTMLDivElement | null>(null);
+  useEscapeKey(menuOpen, () => setMenuOpen(false));
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -57,16 +59,9 @@ export function ChannelMonitorHeading({
         setMenuOpen(false);
       }
     };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setMenuOpen(false);
-      }
-    };
     document.addEventListener("mousedown", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown);
     return () => {
       document.removeEventListener("mousedown", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown);
     };
   }, [menuOpen]);
 
@@ -114,9 +109,7 @@ export function ChannelMonitorHeading({
                 : `Bắt đầu quay tiếp tất cả ${pausedCount} luồng đang bị ngừng`
             }
             className={`sv-btn h-[32px] px-2.5 text-xs whitespace-nowrap ${
-              resumeDisabled
-                ? ""
-                : "text-[var(--sv-ok)] bg-[var(--sv-ok-soft)] border-[var(--sv-ok-line)] hover:bg-[var(--sv-ok-soft)] hover:border-[var(--sv-ok)]"
+              resumeDisabled ? "" : "sv-btn-ok"
             }`}
           >
             {resumingAll ? (
@@ -191,7 +184,7 @@ export function ChannelMonitorHeading({
             <div
               role="menu"
               aria-label="Thao tác danh sách kênh"
-              className="absolute right-0 top-full mt-1.5 w-48 rounded-[12px] sv-glass-float p-1 z-40"
+              className="absolute right-0 top-full mt-1.5 w-48 rounded-[12px] sv-glass-float sv-popover-in p-1 z-40"
             >
               <button
                 type="button"
@@ -233,4 +226,4 @@ export function ChannelMonitorHeading({
       </div>
     </div>
   );
-}
+});
